@@ -146,6 +146,16 @@ install_path() {
 # and no assignment.  Trailing newlines are stripped exactly as the former
 # command substitution did.  Validation order is unchanged: lint is checked
 # before type_check, so the first invalid value is the one reported.
+suite_path_matches() {
+    python3 - "$CONFIG" "$1" "$CODE_PATHS" <<'PYMATCH'
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+from suite_lanes import path_matches
+raise SystemExit(0 if path_matches(sys.argv[2], sys.argv[3].splitlines()) else 1)
+PYMATCH
+}
+
 extract_cmds() {
     local config="$1"
     local assignments
@@ -200,12 +210,18 @@ for key, variable in (("lint", "LINT_CMD"), ("type_check", "TYPE_CHECK_CMD"),
         raise SystemExit(1)
     assignments.append(f"{variable}={shlex.quote(value)}")
 # SPEC-NS-KIT-004 R2: optional commands.code_paths (list of globs, relative to the
-# project root).  Unset/empty keeps every gate as before.
-code_paths = commands.get("code_paths")
-if code_paths is None:
-    code_paths = []
-if not isinstance(code_paths, list) or not all(isinstance(item, str) and item.strip() for item in code_paths):
-    print("[nightshift pre-commit] Cannot parse config.yaml: commands.code_paths must be a list of non-empty strings", file=sys.stderr)
+# project root). Unset derives suite inputs; explicit empty preserves all gates.
+from pathlib import Path
+sys.path.insert(0, str(Path(config_path).resolve().parent))
+try:
+    from suite_lanes import derived_code_paths, resolve_catalog_configuration, read_catalog_in_root
+    config = resolve_catalog_configuration(config, lambda path: read_catalog_in_root(Path.cwd(), path))
+    code_paths = derived_code_paths(config)
+except (ImportError, ValueError) as error:
+    detail = str(error)
+    if detail == "code_paths_malformed":
+        detail += " (commands.code_paths must be a list of non-empty strings)"
+    print(f"[nightshift pre-commit] Cannot derive code paths: {detail}", file=sys.stderr)
     raise SystemExit(1)
 joined = "\n".join(item.strip().replace("\0", "") for item in code_paths)
 assignments.append(f"CODE_PATHS={shlex.quote(joined)}")
@@ -272,24 +288,63 @@ classify_unavailable() {
 
 NOT_RUN=""
 
-# run_gate <TITLE> <key> <command> <probe> [<display-command>]
-# Runs a lint/type_check command from the project root and reports the outcome:
-# findings reject the commit; "tool unavailable" follows commands.on_tool_unavailable.
-run_gate() {
-    local title="$1" key="$2" cmd="$3" probe="$4" status=0 errfile="" reason="" unavailable=0
+# BUG-NS-KIT-322: only fixed internal callbacks cross this private boundary.
+# Git advertises names, never values. Validate the complete list before unsetting
+# anything; a failed preparation never runs a configured probe/analysis command.
+# This subshell preserves the hook's original repository/index and exports.
+# Callback results are closed internal outcomes, not native command exit codes:
+# 0 pass, 1 refusal/unavailable, 2 warn/not-run; 3 belongs to preparation only.
+with_configured_child_context() (
+    local child_cwd="$1" child_callback="$2" child_names child_name
+    shift 2
+    if ! child_names=$(git rev-parse --local-env-vars 2>/dev/null); then
+        echo "[nightshift pre-commit] CHILD CONTEXT SETUP FAILED — command not run (Git name lookup)" >&2
+        return 3
+    fi
+    if [ -z "$child_names" ]; then
+        echo "[nightshift pre-commit] CHILD CONTEXT SETUP FAILED — command not run (empty Git name list)" >&2
+        return 3
+    fi
+    while IFS= read -r child_name; do
+        case "$child_name" in
+            GIT_*) case "$child_name" in *[!A-Za-z0-9_]*) child_name="" ;; esac ;;
+            *) child_name="" ;;
+        esac
+        if [ -z "$child_name" ]; then
+            echo "[nightshift pre-commit] CHILD CONTEXT SETUP FAILED — command not run (invalid Git name list)" >&2
+            return 3
+        fi
+    done <<< "$child_names"
+    while IFS= read -r child_name; do
+        if ! unset -v "$child_name" || declare -p "$child_name" >/dev/null 2>&1; then
+            echo "[nightshift pre-commit] CHILD CONTEXT SETUP FAILED — command not run (Git context unset)" >&2
+            return 3
+        fi
+    done <<< "$child_names"
+    if ! cd -- "$child_cwd"; then
+        echo "[nightshift pre-commit] CHILD CONTEXT SETUP FAILED — command not run (project directory)" >&2
+        return 3
+    fi
+    "$child_callback" "$@"
+)
+
+# The callback keeps each native exit intact until the existing classifier has
+# consumed it. Thus a genuine probe125 or analysis3/125 cannot impersonate setup.
+_run_gate_child() {
+    local title="$1" key="$2" cmd="$3" probe="$4" capture_dir="$5" status=0 errfile="" reason="" unavailable=0
     if [ -n "$probe" ]; then
-        if ! (cd -- "$PROJECT_ROOT" && eval "$probe") >/dev/null 2>&1; then
+        if ! (eval "$probe") >/dev/null 2>&1; then
             unavailable=1
             reason="probe failed: $probe"
         fi
     fi
     if [ "$unavailable" -eq 0 ]; then
-        errfile=$(mktemp "${TMPDIR:-/tmp}/nightshift-gate.XXXXXX" 2>/dev/null) || errfile=""
+        errfile=$(mktemp "$capture_dir/nightshift-gate.XXXXXX" 2>/dev/null) || errfile=""
         if [ -n "$errfile" ]; then
-            (cd -- "$PROJECT_ROOT" && eval "$cmd") 2>"$errfile" || status=$?
+            (eval "$cmd") 2>"$errfile" || status=$?
             cat "$errfile" >&2
         else
-            (cd -- "$PROJECT_ROOT" && eval "$cmd") || status=$?
+            (eval "$cmd") || status=$?
         fi
         if [ "$status" -ne 0 ]; then
             if reason=$(classify_unavailable "$cmd" "$status" "$errfile"); then unavailable=1; fi
@@ -298,22 +353,40 @@ run_gate() {
     fi
     if [ "$unavailable" -eq 1 ]; then
         local prefix=""
-        if [ "$ON_TOOL_UNAVAILABLE" = "warn" ]; then prefix="WARNING "; else FAILED=1; fi
+        if [ "$ON_TOOL_UNAVAILABLE" = "warn" ]; then prefix="WARNING "; fi
         echo "${prefix}[nightshift pre-commit] $title TOOL UNAVAILABLE ($reason): $cmd"
         echo "[nightshift pre-commit] Install the tool, correct commands.$key, or set commands.on_tool_unavailable: warn to continue without this gate."
-        if [ "$ON_TOOL_UNAVAILABLE" = "warn" ]; then
-            NOT_RUN="${NOT_RUN:+$NOT_RUN, }$title ($PROJECT_ROOT)"
-        fi
+        if [ "$ON_TOOL_UNAVAILABLE" = "warn" ]; then return 2; fi
+        return 1
     elif [ "$status" -ne 0 ]; then
         echo "[nightshift pre-commit] $title FAILED — commit rejected"
-        FAILED=1
+        return 1
     fi
+    return 0
+}
+
+# Parent aggregation is distinct from this gate's native outcome. Later passes
+# cannot clear an earlier failure or warning, and setup always refuses, even warn.
+run_gate() {
+    local result=0 capture_dir="${TMPDIR:-/tmp}"
+    # mktemp originally ran at the hook cwd, outside the configured command's
+    # project subshell. Keep that location for relative TMPDIR without changing
+    # the caller's environment or allocating anything before the probe passes.
+    case "$capture_dir" in /*) ;; *) capture_dir="${PWD%/}/$capture_dir" ;; esac
+    # The fifth private argument is always our capture path, never a historical
+    # optional display-command argument supplied after the four gate arguments.
+    with_configured_child_context "$PROJECT_ROOT" _run_gate_child "$1" "$2" "$3" "$4" "$capture_dir" || result=$?
+    case "$result" in
+        0) ;;
+        2) NOT_RUN="${NOT_RUN:+$NOT_RUN, }$1 ($PROJECT_ROOT)" ;;
+        *) FAILED=1 ;;
+    esac
 }
 
 # --check-tools (R6): read-only report of every configured gate command per
 # install and whether its tool is usable.  Runs no lint/type command against
 # project code and writes nothing.
-tool_usable() {
+_tool_usable_child() {
     local cmd="$1" probe="$2" w1="" w2="" w3="" rest="$1"
     if [ -n "$probe" ]; then
         if eval "$probe" >/dev/null 2>&1; then return 0; fi
@@ -341,6 +414,12 @@ tool_usable() {
         fi
     fi
     return 0
+}
+
+# Keep the existing caller's per-install cwd; preparation failure remains a
+# nonzero observational result and never executes the project analysis command.
+tool_usable() {
+    with_configured_child_context . _tool_usable_child "$@"
 }
 
 check_tools() {
@@ -491,6 +570,7 @@ fi
 # R2: a commit whose staged files span more than one install runs each
 # touched install's checks against that install's own config.yaml (Approach A
 # — see the BUG-338 comment block at the top of this file).
+CONFIG_CACHE=()
 for INSTALL_ROOT in "${INSTALL_ROOTS[@]}"; do
     PROJECT_ROOT=${INSTALL_ROOT%/*}
     if [ "$PROJECT_ROOT" = "$INSTALL_ROOT" ]; then PROJECT_ROOT="."; fi
@@ -504,9 +584,11 @@ for INSTALL_ROOT in "${INSTALL_ROOTS[@]}"; do
     TYPE_CHECK_PROBE=""
     LINT_EXCLUDE=""
     ON_TOOL_UNAVAILABLE="block"
+    # Parse once, retain safely quoted assignments for the second phase.
     if ! extract_cmds "$CONFIG"; then
-        exit 1
+        FAILED=1
     fi
+    CONFIG_CACHE+=("$(declare -p LINT_CMD TYPE_CHECK_CMD CODE_PATHS LINT_STAGED_CMD LINT_PROBE TYPE_CHECK_PROBE LINT_EXCLUDE ON_TOOL_UNAVAILABLE)")
 
     SCANNER=$(install_path "$INSTALL_ROOT" ".nightshift/scanner.py")
     if [ -f "$SCANNER" ]; then
@@ -516,6 +598,20 @@ for INSTALL_ROOT in "${INSTALL_ROOTS[@]}"; do
             FAILED=1
         fi
     fi
+
+    # SPEC300: validate the actual index, including new owner-reference files.
+    # Human edits remain possible; worker/verifier write scope independently refuses it.
+    KNOWN_FLAKY=$(install_path "$INSTALL_ROOT" ".nightshift/known_flaky.py")
+    KNOWN_FLAKY_REGISTER=$(install_path "$INSTALL_ROOT" ".nightshift/known-flaky.yaml")
+    for staged_path in "${STAGED_ALL[@]+"${STAGED_ALL[@]}"}"; do
+        if [ "$staged_path" = "$KNOWN_FLAKY_REGISTER" ]; then
+            if [ ! -f "$KNOWN_FLAKY" ] || ! python3 "$KNOWN_FLAKY" validate --repo "$PROJECT_ROOT" --staged; then
+                echo "[nightshift pre-commit] KNOWN-FLAKY REGISTER VALIDATION FAILED — commit rejected"
+                FAILED=1
+            fi
+            break
+        fi
+    done
 
     # SPEC-378: only a staged path under THIS install's own specs/ or
     # reports/ subdirectory is spec/artifact-shaped and warrants full
@@ -560,6 +656,25 @@ for INSTALL_ROOT in "${INSTALL_ROOTS[@]}"; do
         fi
     fi
 
+done
+
+# All installs finish cheap diagnostics before any tool probe or costly command.
+# In particular, an early install cannot build before a later scanner refuses.
+if [ "$FREEZE_REFUSED" -ne 0 ]; then FAILED=1; fi
+if [ "$FAILED" -ne 0 ]; then
+    echo "[nightshift pre-commit] Fix the above errors and try again."
+    exit 1
+fi
+
+CONFIG_INDEX=0
+for INSTALL_ROOT in "${INSTALL_ROOTS[@]}"; do
+    PROJECT_ROOT=${INSTALL_ROOT%/*}
+    if [ "$PROJECT_ROOT" = "$INSTALL_ROOT" ]; then PROJECT_ROOT="."; fi
+    CONFIG=$(install_path "$INSTALL_ROOT" ".nightshift/config.yaml")
+    # Only shell-generated declare output is evaluated; values stay quoted.
+    eval "${CONFIG_CACHE[CONFIG_INDEX]}"
+    CONFIG_INDEX=$((CONFIG_INDEX + 1))
+
     if [ "$KIT_ONLY" -eq 1 ] && { [ -n "$LINT_CMD" ] || [ -n "$TYPE_CHECK_CMD" ]; }; then
         echo "[nightshift pre-commit] Kit-only commit ($STAGED_COUNT staged path(s) under .nightshift/): project lint/type-check skipped"
         LINT_CMD=""
@@ -568,18 +683,14 @@ for INSTALL_ROOT in "${INSTALL_ROOTS[@]}"; do
 
     # SPEC-NS-KIT-004 R2: with commands.code_paths configured, a commit whose
     # staged paths match none of the globs (docs-only) skips type_check only;
-    # lint, scanner and spec validation above/below still run.  Unset = no change.
+    # lint, scanner and spec validation above/below still run. No inputs = no skip.
     if [ -n "$CODE_PATHS" ] && [ -n "$TYPE_CHECK_CMD" ] && [ "$STAGED_COUNT" -gt 0 ]; then
         CODE_TOUCHED=0
-        while IFS= read -r code_glob; do
-            [ -n "$code_glob" ] || continue
-            for staged_path in "${STAGED_ALL[@]}"; do
-                rel_path="$staged_path"
-                if [ "$PROJECT_ROOT" != "." ]; then rel_path="${staged_path#"$PROJECT_ROOT"/}"; fi
-                # shellcheck disable=SC2254
-                case "$rel_path" in $code_glob) CODE_TOUCHED=1 ;; esac
-            done
-        done <<< "$CODE_PATHS"
+        for staged_path in "${STAGED_ALL[@]}"; do
+            rel_path="$staged_path"
+            if [ "$PROJECT_ROOT" != "." ]; then rel_path="${staged_path#"$PROJECT_ROOT"/}"; fi
+            if suite_path_matches "$rel_path"; then CODE_TOUCHED=1; break; fi
+        done
         if [ "$CODE_TOUCHED" -eq 0 ]; then
             echo "[nightshift pre-commit] No staged path matches commands.code_paths: type check skipped"
             TYPE_CHECK_CMD=""
@@ -612,11 +723,7 @@ for INSTALL_ROOT in "${INSTALL_ROOTS[@]}"; do
             done <<< "$LINT_EXCLUDE"
             if [ "$skip" -eq 0 ] && [ -n "$CODE_PATHS" ]; then
                 skip=1
-                while IFS= read -r code_glob; do
-                    [ -n "$code_glob" ] || continue
-                    # shellcheck disable=SC2254
-                    case "$rel_path" in $code_glob) skip=0 ;; esac
-                done <<< "$CODE_PATHS"
+                if suite_path_matches "$rel_path"; then skip=0; fi
             fi
             [ "$skip" -eq 0 ] || continue
             LINT_FILES+="${LINT_FILES:+ }$(printf '%q' "$rel_path")"

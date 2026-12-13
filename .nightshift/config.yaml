@@ -1,5 +1,7 @@
-schema_version: "3.2.0"
-kit_version: "3.26.12"
+# Optional bounded project rule files are disabled until declared.
+project_spec_rules: null
+schema_version: "3.5.0"
+kit_version: "3.29.0"
 
 project:
   name: "shipyard"
@@ -221,3 +223,19 @@ watcher:
   idle_timeout_min: 30            # Stop if no new commits for this long
   review_file: "WATCHER-REVIEW.md"
   lens: "general"                 # general | code | security | ux | legal | performance
+
+---
+
+# Change-derived risk is additive to every existing structural gate.
+# Low is disabled unless the owner explicitly enables it and supplies a positive
+# clean_runs_required count. No numeric threshold is inferred or invented.
+# Sensitive defaults always remain active; this list only adds owner paths.
+risk_tiers:
+  enable_low: false
+  sensitive_paths: []
+  # clean_runs_required: <owner-selected positive integer; required for enable_low>
+
+---
+
+# Optional project verification is disabled until configured by its owner.
+verifier: null

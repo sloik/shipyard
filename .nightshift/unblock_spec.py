@@ -1629,7 +1629,7 @@ def _economics_callback_guard(root: Path, packet: Mapping[str, Any], *, automati
     if any(issued.get(key) != packet.get(key) for key in ("packet_id", "run_id", "fingerprint", "issuance_id")):
         raise UnblockError("economics callback controller issuance mismatch")
     try:
-        history = economics._history(spec_artifacts.reports_root_for_spec_path(selected), [str(packet["spec_id"])])
+        history = economics.lineage_history(selected)
     except ValueError as error:
         raise UnblockError(f"economics callback history invalid: {error}") from error
     bound = [row for row in history if row.get("controller") == {
@@ -1643,6 +1643,15 @@ def _economics_callback_guard(root: Path, packet: Mapping[str, Any], *, automati
     unresolved = latest not in continued and any(
         row["recommendation"] == "review_needed" and digest not in continued
         for digest, row in decisions.items())
+    all_decisions = {row['record_digest']: row for row in history if 'disposition' not in row}
+    all_continued = {row['disposition']['decision_digest'] for row in history
+                     if row.get('disposition', {}).get('kind') == 'continue'}
+    latest_all = next(reversed(all_decisions), None)
+    if latest_all is not None and all_decisions[latest_all]['recommendation'] == 'review_needed' and latest_all not in all_continued:
+        unresolved = True
+    active_control = next((row.get('owner_control') for row in reversed(history) if row.get('owner_control')), None)
+    if active_control and latest_all not in all_continued:
+        unresolved = True
     if automatic and outcome != "skipped" and unresolved:
         raise UnblockError("verification economics review_needed prevents automatic action")
     return str(eligibility)
@@ -1671,8 +1680,8 @@ def _economics_boundary(root: Path, selected: Path, run_id: str, packet: dict[st
         # retain their immutable recovery record_digest and never enter retry callbacks.
         controller = ({"packet_id": packet["packet_id"], "issuance_id": packet["issuance_id"]}
                       if action == "recovery_retry" else None)
-        summary = economics.checkpoint(root, selected, run_id=run_id, proposal=proposal,
-                                       context=context, policy=policy, controller=controller)
+        summary = economics.admit_launch(root, selected, run_id=run_id, proposal=proposal,
+                                       context=context, policy=policy, controller=controller, phase='sample')
     except ValueError as error:
         raise UnblockError(f"verification economics invalid: {error}") from error
     packet["verification_economics"] = summary

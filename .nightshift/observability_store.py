@@ -13,6 +13,8 @@ import json
 import os
 import re
 import subprocess
+import stat
+from contextlib import contextmanager
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -131,6 +133,251 @@ class StoreContext:
     project_id: str
     common_fingerprint: str
     checkout_fingerprint: str
+
+
+def _capture_outbox(repo: Path) -> tuple[Path, str]:
+    """Owned existing outbox boundary shared by capture checkpoints and seals."""
+    raw = os.environ.get("NIGHTSHIFT_OUTBOX_ROOT")
+    if not raw or not Path(raw).is_absolute():
+        raise ObservabilityStoreError("capture outbox is unconfigured")
+    path = Path(raw)
+    if path.is_symlink() or not path.is_dir():
+        raise ObservabilityStoreError("capture outbox is unavailable")
+    mode = path.stat()
+    if mode.st_uid != os.getuid() or mode.st_mode & 0o022:
+        raise ObservabilityStoreError("capture outbox ownership is unsafe")
+    repo = Path(repo).resolve()
+    common = Path(_git(repo, "rev-parse", "--git-common-dir"))
+    common = (common if common.is_absolute() else repo/common).resolve()
+    path = path.resolve()
+    if any(_is_relative_to(path, protected) or _is_relative_to(protected, path) for protected in (repo, common)):
+        raise ObservabilityStoreError("capture outbox overlaps Git source")
+    root = os.environ.get("NIGHTSHIFT_DROPBOX_ROOT")
+    if not root or not Path(root).is_absolute() or _is_relative_to(path, Path(root).resolve()) or _is_relative_to(Path(root).resolve(), path):
+        raise ObservabilityStoreError("capture outbox and private root must be independent")
+    return path/"nightshift-observability-outbox", fingerprint(common)
+
+
+def _capture_dirs(paths, *, create=False):
+    for path in paths:
+        if create and not path.exists() and not path.is_symlink():
+            path.mkdir(mode=0o700)
+        mode = path.lstat()
+        if not stat.S_ISDIR(mode.st_mode) or mode.st_uid != os.getuid() or mode.st_mode & 0o022:
+            raise ObservabilityStoreError("capture directory ownership or type is unsafe")
+
+
+def _capture_file(path: Path) -> dict:
+    if path.is_symlink():
+        raise ObservabilityStoreError("capture checkpoint is not regular")
+    mode = path.stat()
+    if not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.getuid() or mode.st_mode & 0o022 or mode.st_size > 2 * 1024 * 1024:
+        raise ObservabilityStoreError("capture checkpoint ownership or size is unsafe")
+    try:
+        value = json.loads(path.read_text())
+        if set(value) != {"body", "sha256"}:
+            raise ValueError("closed checkpoint")
+        body = value["body"]
+        if value["sha256"] != hashlib.sha256(_canonical(body)).hexdigest():
+            raise ValueError("digest")
+        return body
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ObservabilityStoreError("capture checkpoint is corrupt") from exc
+
+
+def _replace_capture_file(path: Path, body: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.parent.is_symlink() or (path.exists() and path.is_symlink()):
+        raise ObservabilityStoreError("capture checkpoint path is unsafe")
+    data = _canonical({"body": body, "sha256": hashlib.sha256(_canonical(body)).hexdigest()})
+    fd, name = tempfile.mkstemp(prefix=".checkpoint-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data); handle.flush(); os.fsync(handle.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+@contextmanager
+def capture_lock(repo: Path, stream: str):
+    """Serialize online/offline domain capture without creating a Dropbox root."""
+    import fcntl
+    outbox, common = _capture_outbox(repo)
+    folder = outbox/"checkpoints"/common
+    _capture_dirs((outbox, outbox/"checkpoints", folder), create=True)
+    path = folder/(_safe_component(stream)+".lock")
+    fd = os.open(path, os.O_RDWR|os.O_CREAT|getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "a+b") as handle:
+        mode = os.fstat(handle.fileno())
+        if not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.getuid() or mode.st_mode & 0o022:
+            raise ObservabilityStoreError("capture lock ownership is unsafe")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def capture_context(config: Path, repo: Path, *, coverage_key: str | None = None) -> tuple[StoreContext, bool, bool]:
+    """Enroll online or recover a previously enrolled, exact private binding.
+
+    Call under capture_lock. Cached enrollment is a recovery checkpoint, never
+    retrospective evidence or permission to invent a new project during outage.
+    """
+    if coverage_key is not None and (not isinstance(coverage_key, str) or not re.fullmatch(r"[0-9a-f]{64}", coverage_key)):
+        raise ObservabilityStoreError("capture coverage key must be an immutable digest")
+    if load_observability_sink(config) != PRIVATE_DROPBOX:
+        raise ObservabilityStoreError("capture disabled")
+    outbox, common = _capture_outbox(repo)
+    raw_root = Path(os.environ["NIGHTSHIFT_DROPBOX_ROOT"])
+    if raw_root.is_symlink():
+        raise ObservabilityStoreError("capture root is symlinked")
+    binding = {"schema_version": 1, "common_fingerprint": common,
+               "root_fingerprint": fingerprint(raw_root.resolve()),
+               "config_sha256": hashlib.sha256(Path(config).read_bytes()).hexdigest()}
+    path = outbox/"checkpoints"/common/"enrollment.json"
+    created = not path.exists()
+    if raw_root.is_dir():
+        if not created:
+            old = _capture_file(path)
+            if any(old.get(k) != v for k,v in binding.items()):
+                raise ObservabilityStoreError("capture enrollment binding changed")
+        context = enroll(config, repo)
+        if path.exists():
+            old = _capture_file(path)
+            if old != {**binding, "project_id": context.project_id}:
+                raise ObservabilityStoreError("capture enrollment binding changed")
+        else:
+            _replace_capture_file(path, {**binding, "project_id": context.project_id})
+        return context, True, created
+    if not path.exists():
+        # No project UUID or historical outcome is knowable during first-use
+        # outage. Retain that absence before any later enrollment can start an
+        # apparently clean first-attempt population. This is coverage metadata,
+        # not a fabricated workflow event or permission to qualify a source.
+        folder = path.parent/"coverage-gaps"
+        _capture_dirs((folder,), create=True)
+        gap_id = str(uuid.uuid4())
+        gap = {**binding, "gap_id": gap_id, "reason": "enrollment_unavailable",
+               "observed_at": datetime.now(UTC).isoformat(), "coverage_key": coverage_key}
+        _atomic_create(folder/(gap_id+".json"), _canonical({"body": gap, "sha256": hashlib.sha256(_canonical(gap)).hexdigest()}))
+    try:
+        cached = _capture_file(path)
+        if {k: cached[k] for k in binding} != binding or set(cached) != {*binding, "project_id"}:
+            raise ValueError("binding")
+        uuid.UUID(cached["project_id"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ObservabilityStoreError("offline capture enrollment unavailable") from exc
+    return StoreContext(raw_root.resolve(), Path(repo).resolve(), cached["project_id"], common, fingerprint(Path(repo).resolve())), False, False
+
+
+def read_capture_gaps(context: StoreContext) -> list[dict]:
+    """Read append-only, pre-enrollment coverage gaps without inventing events."""
+    outbox, common = _capture_outbox(context.repo)
+    folder = outbox/"checkpoints"/common/"coverage-gaps"
+    if not folder.exists() and not folder.is_symlink():
+        return []
+    _capture_dirs((outbox, outbox/"checkpoints", folder.parent, folder))
+    paths = []
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if len(paths) >= 4096:
+                raise ObservabilityStoreError("coverage gap inventory is oversized")
+            paths.append(Path(entry.path))
+    result = []
+    for path in sorted(paths):
+        body = _capture_file(path)
+        try:
+            uuid.UUID(body["gap_id"])
+            datetime.fromisoformat(body["observed_at"])
+            if (body["schema_version"] != 1 or path.name != body["gap_id"]+".json" or body["common_fingerprint"] != common
+                    or body["reason"] != "enrollment_unavailable"
+                    or set(body) != {"schema_version", "common_fingerprint", "root_fingerprint", "config_sha256", "gap_id", "reason", "observed_at", "coverage_key"}
+                    or any(not re.fullmatch(r"[0-9a-f]{64}", body[key]) for key in ("root_fingerprint", "config_sha256"))
+                    or (body["coverage_key"] is not None and not re.fullmatch(r"[0-9a-f]{64}", body["coverage_key"]))):
+                raise ValueError("binding")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ObservabilityStoreError("coverage gap marker is invalid") from exc
+        result.append(body)
+    return result
+
+
+def _validate_capture_checkpoint(value) -> None:
+    """Reject malformed/unsafe derived metadata before either read or write."""
+    if not isinstance(value, dict):
+        raise ObservabilityStoreError("capture checkpoint must be a closed mapping")
+    if (set(value) != {"sequence", "event_hash", "attempts", "seal_digest", "operations"}
+            or type(value["sequence"]) is not int or value["sequence"] < 0
+            or (value["event_hash"] is not None and (not isinstance(value["event_hash"], str) or not re.fullmatch(r"[0-9a-f]{64}", value["event_hash"])))
+            or (value["sequence"] == 0) != (value["event_hash"] is None)
+            or not isinstance(value["operations"], list) or len(value["operations"]) > 4096
+            or any(not isinstance(op, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", op) for op in value["operations"])
+            or len(set(value["operations"])) != len(value["operations"])
+            or not isinstance(value["attempts"], dict) or len(value["attempts"]) > 4096
+            or any(not isinstance(k, str) or not re.fullmatch(r"(?:passive|controlled):[0-9a-f]{64}", k) or type(v) is not int or v < 1 for k,v in value["attempts"].items())
+            or (value["seal_digest"] is not None and (not isinstance(value["seal_digest"], str) or not re.fullmatch(r"[0-9a-f]{64}", value["seal_digest"])))):
+        raise ObservabilityStoreError("capture stream checkpoint shape is invalid")
+
+
+def capture_checkpoint(context: StoreContext, stream: str, value: Mapping[str, Any] | None = None) -> dict:
+    """Read/replace a derived stream tail; original events remain in store/seals."""
+    outbox, common = _capture_outbox(context.repo)
+    _capture_dirs((outbox, outbox/"checkpoints", outbox/"checkpoints"/common))
+    path = outbox/"checkpoints"/common/(_safe_component(stream)+".json")
+    identity = {"project_id": context.project_id, "root_fingerprint": fingerprint(context.root)}
+    if value is None:
+        try:
+            body = _capture_file(path)
+        except FileNotFoundError as exc:
+            if (path.parent/"enrollment.json").exists():
+                raise ObservabilityStoreError("known capture stream checkpoint is missing") from exc
+            raise
+        if any(body.get(k) != v for k,v in identity.items()):
+            raise ObservabilityStoreError("capture stream checkpoint binding changed")
+        value = body["checkpoint"]
+        _validate_capture_checkpoint(value)
+        return value
+    _validate_capture_checkpoint(value)
+    _replace_capture_file(path, {**identity, "checkpoint": dict(value)})
+    return dict(value)
+
+
+def read_capture_seals(context: StoreContext) -> list[dict]:
+    """Verify immutable sealed records read-only; imported seals are retained."""
+    outbox, _ = _capture_outbox(context.repo)
+    folder = outbox/context.project_id
+    if not folder.exists() and not folder.is_symlink():
+        return []
+    _capture_dirs((outbox, folder))
+    records = []
+    total = 0
+    paths = []
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if len(paths) >= 4096 or not re.fullmatch(r"[0-9a-f]{64}\.json", entry.name):
+                raise ObservabilityStoreError("sealed outbox inventory is unsafe or oversized")
+            paths.append(Path(entry.path))
+    for path in sorted(paths):
+        mode = path.lstat()
+        total += mode.st_size
+        if len(records) >= 4096 or total > 64 * 1024 * 1024 or not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.getuid() or mode.st_mode & 0o022:
+            raise ObservabilityStoreError("sealed outbox inventory is unsafe or oversized")
+        with path.open('rb') as handle:
+            raw = handle.read(16 * 1024 * 1024 + 1)
+        if len(raw) > 16 * 1024 * 1024:
+            raise ObservabilityStoreError("sealed outbox record is oversized")
+        if hashlib.sha256(raw).hexdigest()+".json" != path.name:
+            raise ObservabilityStoreError("sealed outbox digest mismatch")
+        try:
+            value = json.loads(raw)
+            if value["payload"]["project_id"] != context.project_id or value["kind"] not in ARTIFACT_KINDS:
+                raise ValueError("identity")
+            uuid.UUID(value["artifact_id"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ObservabilityStoreError("sealed outbox record is invalid") from exc
+        records.append({**value, "_seal_digest": path.stem})
+    return records
 
 
 def enroll(config_path: Path, repo: Path, *, now: datetime | None = None) -> StoreContext:
@@ -390,6 +637,7 @@ def project_run(
     events: list[Mapping[str, Any]],
     kit_version: str = "unknown",
     schema_version: int = SCHEMA_VERSION,
+    install_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Project a complete, hash-only run contract into the private store.
 
@@ -406,6 +654,19 @@ def project_run(
     for kind, path in sorted(evidence.items()):
         evidence_ref = _relative_evidence_ref(Path(path).as_posix())
         source = context.repo / evidence_ref
+        # Keep logical repo-relative references in the privacy-safe manifest,
+        # but hash the real shared telemetry bytes when state-dir is selected.
+        from telemetry_state import telemetry_path, is_run_telemetry
+        pieces = Path(evidence_ref).parts
+        for index, component in enumerate(pieces):
+            if component in {"metrics", "runs"}:
+                inferred_install = context.repo.joinpath(*pieces[:index])
+                if install_dir is not None and inferred_install.resolve() != Path(install_dir).resolve():
+                    raise ObservabilityStoreError("telemetry evidence belongs to a different install")
+                relative = Path(*pieces[index:])
+                if is_run_telemetry(relative):
+                    source = telemetry_path(inferred_install, relative)
+                break
         if source.is_symlink() or not source.is_file():
             raise ObservabilityStoreError("run evidence must be a regular file")
         entries.append({
@@ -413,6 +674,14 @@ def project_run(
             "evidence_ref": evidence_ref,
             "content_hash": hashlib.sha256(source.read_bytes()).hexdigest(),
         })
+        original_source = context.repo / evidence_ref
+        if (original_source != source and original_source.is_file()
+                and not original_source.is_symlink()
+                and original_source.read_bytes() != source.read_bytes()):
+            # A tracked preterminal stream plus ignored postcommit observations
+            # is one logical run. Retain both hashes without exposing host paths.
+            entries.append({"kind": kind, "evidence_ref": evidence_ref,
+                            "storage": "tracked", "content_hash": hashlib.sha256(original_source.read_bytes()).hexdigest()})
     approved_events = []
     from loop_events import RECOVERY_EVENT_TYPES, validate_recovery_event
     for event in events:
@@ -451,7 +720,10 @@ def reconcile_outbox(context: StoreContext) -> dict[str, int]:
     for item in sorted(folder.glob("*.json")) if folder.exists() else []:
         if item.is_symlink() or not item.is_file():
             raise ObservabilityStoreError("outbox contains invalid partial artifact")
-        payload = json.loads(item.read_text(encoding="utf-8"))
+        raw_record = item.read_bytes()
+        if hashlib.sha256(raw_record).hexdigest() + ".json" != item.name:
+            raise ObservabilityStoreError("sealed outbox digest mismatch")
+        payload = json.loads(raw_record)
         artifact_id = str(payload.get("artifact_id", ""))
         kind = str(payload.get("kind", "event"))
         if not artifact_id:

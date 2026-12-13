@@ -401,3 +401,12 @@ The reviewer does not tell the agent to "fix the code again." Fix the system, co
 ---
 
 > The goal is not to catch every bug — it's to improve the system so bugs are less likely next time.
+
+### Exact candidate risk acknowledgement (SPEC-NS-KIT-285)
+
+A high-tier `risk_policy` additionally requires the owner's exact-head/tier
+sign-off and explicit acknowledgement that the evidence was read. The shared
+indexed owner-decision route records it; a worker claim or approval for another
+head/tier cannot substitute. Deployment approvals remain separate, and neither
+approval overrides a scored-confidence or finding/persona hold. See the
+[shared risk preparation contract](SPEC-GUIDE.md#preparing-change-derived-risk-reviews-spec-ns-kit-285).

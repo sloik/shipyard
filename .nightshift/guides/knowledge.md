@@ -109,3 +109,57 @@ repeat digest/run capture and identical review reuse records; changed bytes link
 Optional source_project/source_spec/source_run preserve a helper's actual origin when its
 review belongs to another spec. Unknown historical run/availability stays not_reported.
 Version identity binds the predecessor, so reverting bytes preserves an unambiguous chain.
+
+
+## Fleet feedback report
+
+From the kit repository, run `python3 canonical/fleet_feedback.py report` or add
+`--json` for the same controlled findings. The canonical-only reader uses
+`canonical/reports/_wip/fleet-metrics-snapshot.json`; `--snapshot` overrides the
+input, and `--registry` selects the existing collector registry. The default
+registry is the repository's `.nightshift/projects-registry.json`.
+
+The report always displays the snapshot's reported `collected_at` and age.
+Past seven days it suggests `--refresh`, but never refreshes automatically.
+Explicit `--refresh` calls the existing bounded collector and replaces its owned
+canonical WIP cache only; consumer project trees remain read-only. A failed
+collection is missing evidence and available cached findings remain visible.
+Missing projects are listed, never silently counted as healthy.
+
+Recurrences use the snapshot's own `cross_project` and `repeated_single_project`
+scopes, excluding healthy `done` and `noop` outcomes. They rank by distinct
+projects, then most recent observation. Raw event volume does not rank first.
+Every evidence-quality rate shows its numerator and eligible denominator;
+missing/zero eligible samples stay `no eligible sample`. Unclassified blocked
+runs and unknown outcome/validation gaps are candidate improvements themselves.
+Staged DevKB counts come only from `.md` filenames under each install's
+`knowledge/devkb-updates/`, grouped by filename stack prefix. Lesson contents
+are never opened and symlinked lesson files/directories are not followed.
+Use the existing `devkb_sweep.py` to review/promote lessons separately.
+
+There is no queue or automatic proposal/spec/protocol/project write. Use the
+normal `/nightshift spec` flow for each improvement the owner selects, naming
+what the change removes. Finer sources and owner-routed recurrence candidates
+belong to the separately commissioned SPEC-NS-KIT-299-001. The report is not
+an Argo `/evolve` change or a causal improvement/coverage claim.
+
+## Controlled fleet recurrence (SPEC-NS-KIT-299-001)
+The coarse `fleet_feedback.py` report stays evidence-only. Explicitly collect fine
+recurrences with `python3 canonical/fleet_feedback.py collect-recurrences
+--project-root <kit-repository> --specs-dir canonical/specs --registry <registry>
+--threshold 3 --window-days 30`. The aggregator and fleet queue writes are canonical-only.
+Only closed codes/IDs/states, original-propose destination and source-bound occurrence
+time cross project boundaries. Project identities are opaque; unknown time/class
+is skipped. Harvest, collection, disposition and file clocks are not occurrence time.
+The same private SQLite9 insight queue preserves transcript FK/receipt/span rules
+and adds an exclusive fleet partition without fabricated transcript identities.
+Recollection is idempotent; discarded fleet candidates reopen only to proposed on
+a greater distinct current-window project span. An accepted snapshot stays frozen
+until a fresh indexed owner selection changes it; new observations grant no authority.
+Use the existing insight route/export commands. A fleet nightshift_followup requires
+`--fleet-proposal <file>` containing title, complete288 proposal and parent profile.
+Nonempty removes, pinned sources and applicable independently bound adherence pair
+remain required. The supported helper selects a stub ID in a proposal artifact only.
+Fleet project recurrence never claims288 same-board eligibility or writes specs,
+protocol or foreign projects. Export adds accepted fleet candidates only; existing
+accepted AND(argo_evolve OR protocol_friction) behavior remains exact for old kinds.

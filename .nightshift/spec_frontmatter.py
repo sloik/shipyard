@@ -17,7 +17,7 @@ Design notes
 * Atomic writes: the new contents are written to a sibling temp file and
   swapped into place with ``os.replace`` so a crash mid-write cannot leave a
   half-rewritten spec.
-* ``yaml.safe_dump`` is used with ``sort_keys=False`` and
+* A ``yaml.SafeDumper`` is used with ``sort_keys=False`` and
   ``allow_unicode=True`` to keep ordering stable and avoid mojibake.
 * Overflow of ``prior_attempts`` past the configured cap rotates the oldest
   entries to ``<spec-stem>.attempts-archive.json`` as an append-only list —
@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,6 +79,7 @@ _FALLBACK_SPEC_STATUSES = frozenset({
     "blocked",
     "done",
     "superseded",
+    "closed",
     "active",    # type: nfr specs only — constraint is in effect
     "retired",   # type: nfr specs only — constraint no longer applies
 })
@@ -119,6 +121,147 @@ def is_nfr_family(frontmatter: Dict[str, Any] | None) -> bool:
     return (
         isinstance(spec_id, str) and spec_id.startswith("NFR-")
     ) or spec_type == "nfr"
+
+
+# -- SPEC-NS-KIT-352: the `superseded_by` pointer --------------------------------------------
+#
+# One parser for every consumer (validator, run-state explanation, board, transition tool,
+# replacement). It never raises: a malformed value is returned as an `error` string.
+
+SUPERSEDED_BY_FIELD = "superseded_by"
+_SUPERSEDED_BY_MAX_ID_LENGTH = 128
+_SPEC_ID_MENTION_RE = re.compile(r"\b[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-[0-9]+\b")
+
+
+def is_spec_id_shape(value: Any) -> bool:
+    """A spec-shaped ID (`SPEC-190-001`, `FART-TEST-001`, `BUG-NS-KIT-006`), checked in linear time.
+
+    Segments are split on `-`: the first starts with an uppercase letter, every segment is
+    uppercase letters/digits, and the last is all digits. This is the anchored form of the
+    ID shape `lifecycle` already extracts, without a backtracking regular expression.
+    """
+    if not isinstance(value, str) or not value or len(value) > _SUPERSEDED_BY_MAX_ID_LENGTH:
+        return False
+    parts = value.split("-")
+    if len(parts) < 2 or not parts[0][:1].isascii() or not parts[0][:1].isupper():
+        return False
+    allowed = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+    if any(not part or not set(part) <= allowed for part in parts):
+        return False
+    return parts[-1].isdigit()
+
+
+@dataclass(frozen=True)
+class SupersededBy:
+    """The parsed `superseded_by` value.
+
+    `targets` is an ordered tuple of `(project or None, spec)` pairs; a local ID has project
+    `None` and a qualified entry an upper-cased project name (the `requires_specs` convention).
+    `error` is set (and `targets` empty) when the value does not parse; `mentioned_ids`
+    lists spec-shaped IDs found in a malformed value, for a suggested fix.
+    """
+
+    present: bool
+    targets: Tuple[Tuple[Optional[str], str], ...] = ()
+    error: Optional[str] = None
+    mentioned_ids: Tuple[str, ...] = ()
+
+
+def _superseded_by_mentions(value: Any) -> Tuple[str, ...]:
+    try:
+        text = json.dumps(value, default=str) if not isinstance(value, str) else value
+    except (TypeError, ValueError):
+        text = ""
+    return tuple(dict.fromkeys(_SPEC_ID_MENTION_RE.findall(text[:2000])))[:8]
+
+
+def parse_superseded_by_value(value: Any) -> SupersededBy:
+    """Parse one present `superseded_by` value (a local ID, or a non-empty list of IDs/mappings)."""
+    def bad(message: str) -> SupersededBy:
+        return SupersededBy(True, (), message, _superseded_by_mentions(value))
+
+    try:
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return bad("superseded_by is empty")
+            if not is_spec_id_shape(text):
+                return bad("superseded_by must be a spec ID or a list of spec IDs / {project, spec} mappings, "
+                           "not free text")
+            return SupersededBy(True, ((None, text),))
+        if not isinstance(value, list):
+            kind = "null" if value is None else type(value).__name__
+            return bad(f"superseded_by must be a spec ID or a non-empty list, got {kind}")
+        if not value:
+            return bad("superseded_by list is empty")
+        targets: list[Tuple[Optional[str], str]] = []
+        for index, entry in enumerate(value):
+            if isinstance(entry, str):
+                text = entry.strip()
+                if not is_spec_id_shape(text):
+                    return bad(f"superseded_by[{index}] must be a spec ID, not {entry!r}"[:240])
+                targets.append((None, text))
+                continue
+            if not isinstance(entry, Mapping):
+                return bad(f"superseded_by[{index}] must be a spec ID or a {{project, spec}} mapping")
+            unknown = sorted(str(key) for key in entry if key not in ("project", "spec"))
+            if unknown:
+                return bad(f"superseded_by[{index}] has unknown key(s): {', '.join(unknown)}")
+            project, spec = entry.get("project"), entry.get("spec")
+            if not isinstance(project, str) or not project.strip():
+                return bad(f"superseded_by[{index}].project must be a non-empty string")
+            if not isinstance(spec, str) or not is_spec_id_shape(spec.strip()):
+                return bad(f"superseded_by[{index}].spec must be a spec ID")
+            targets.append((project.strip().upper(), spec.strip()))
+        return SupersededBy(True, tuple(targets))
+    except Exception as exc:  # noqa: BLE001 - the parser never raises
+        return SupersededBy(True, (), f"superseded_by could not be read: {type(exc).__name__}")
+
+
+def parse_superseded_by(frontmatter: Mapping[str, Any] | None) -> SupersededBy:
+    """Parse `superseded_by` from a frontmatter mapping; absence is `present=False`."""
+    if not isinstance(frontmatter, Mapping) or SUPERSEDED_BY_FIELD not in frontmatter:
+        return SupersededBy(False)
+    return parse_superseded_by_value(frontmatter.get(SUPERSEDED_BY_FIELD))
+
+
+def superseded_by_allowed(frontmatter: Mapping[str, Any] | None, status: Any = None) -> bool:
+    """The pointer belongs on `superseded` specs, and on NFR-family `retired` specs (Q3)."""
+    status = frontmatter.get("status") if status is None and isinstance(frontmatter, Mapping) else status
+    if status == "superseded":
+        return True
+    return status == "retired" and is_nfr_family(dict(frontmatter) if isinstance(frontmatter, Mapping) else None)
+
+
+def superseded_by_text(target: Tuple[Optional[str], str]) -> str:
+    project, spec = target
+    return f"{project}:{spec}" if project else spec
+
+
+def superseded_by_payload(targets: Iterable[Tuple[Optional[str], str]]) -> list[dict[str, Any]]:
+    """The normalised targets as JSON rows (transition payloads, board projection)."""
+    return [{"project": project, "spec": spec} for project, spec in targets]
+
+
+def superseded_by_frontmatter_value(targets: Iterable[Tuple[Optional[str], str]]) -> Any:
+    """The value written to frontmatter: a scalar for one local ID, else a list."""
+    rows = list(targets)
+    if len(rows) == 1 and rows[0][0] is None:
+        return rows[0][1]
+    return [spec if project is None else {"project": project, "spec": spec} for project, spec in rows]
+
+
+def parse_superseded_by_cli(values: Iterable[str]) -> SupersededBy:
+    """`--superseded-by ID` or `PROJECT:ID` (repeatable) to the parsed pointer."""
+    entries: list[Any] = []
+    for raw in values:
+        text = str(raw).strip()
+        if ":" in text:
+            project, _, spec = text.partition(":")
+            entries.append({"project": project.strip(), "spec": spec.strip()})
+        else:
+            entries.append(text)
+    return parse_superseded_by_value(entries)
 
 
 def allowed_statuses_for_spec(frontmatter: Dict[str, Any] | None) -> frozenset:
@@ -723,6 +866,13 @@ def parse_spec_file(spec_file: Path) -> ParsedSpec:
     )
 
 
+class _IndentedSafeDumper(yaml.SafeDumper):
+    """Keep sequence entries inside their mapping field for small kit readers."""
+
+    def increase_indent(self, flow=False, indentless=False):
+        return super().increase_indent(flow, indentless=False)
+
+
 def _serialise_frontmatter(data: Dict[str, Any]) -> str:
     """Serialise a frontmatter dict back to YAML text.
 
@@ -730,14 +880,29 @@ def _serialise_frontmatter(data: Dict[str, Any]) -> str:
     humans reviewing diffs. ``allow_unicode=True`` keeps Polish diacritics and
     emoji readable in the file (safe_dump would otherwise escape them).
     """
-    text = yaml.safe_dump(
+    text = yaml.dump(
         data,
+        Dumper=_IndentedSafeDumper,
         sort_keys=False,
         allow_unicode=True,
         default_flow_style=False,
         width=10_000,  # prevent line-wrap of long strings (e.g., event summaries)
     )
-    # yaml.safe_dump terminates with "\n" — keep that; the outer reassembly
+    # The small projection reader recognizes a standalone mapping header. Keep
+    # that header even for an empty/scalar value so malformed declarations reach
+    # its existing refusal path rather than disappearing as an absent field.
+    lines = text.splitlines(keepends=True)
+    prefix = "verifier_evidence_projection:"
+    for index, line in enumerate(lines):
+        if line.startswith(prefix) and line[len(prefix):].strip():
+            end = index + 1
+            while end < len(lines) and (not lines[end].strip() or lines[end].startswith(" ")):
+                end += 1
+            value = line[len(prefix):].lstrip()
+            lines[index:end] = [prefix + "\n", "  " + value] + ["  " + item for item in lines[index + 1:end]]
+            text = "".join(lines)
+            break
+    # The safe dumper terminates with "\n" — keep that; the outer reassembly
     # adds the closing --- on the next line.
     return text
 
@@ -780,9 +945,15 @@ def write_spec_frontmatter(
     post-write state without a second read.
     """
     parsed = parse_spec_file(spec_file)
+    from project_spec_rules import capture_for_spec, verify_current
+    project_policy = capture_for_spec(spec_file)
+    policy_spec_bytes = spec_file.read_bytes() if project_policy.enabled else None
     new_fm = mutator(dict(parsed.frontmatter))
     if not isinstance(new_fm, dict):
         raise FrontmatterError("mutator must return a dict")
+    risk_findings = risk_tier_field_findings(new_fm)
+    if risk_findings:
+        raise FrontmatterError('; '.join(risk_findings))
 
     # This is the write boundary shared by lifecycle and coordinator helpers.
     # Refuse before serialisation or atomic replacement so every supported
@@ -795,14 +966,42 @@ def write_spec_frontmatter(
     if refusal:
         raise FrontmatterError(refusal)
 
+    if 'attested_evidence' in new_fm or 'attested_evidence' in parsed.frontmatter:
+        from validate_specs import validate_attested_evidence
+        findings = validate_attested_evidence(new_fm, parsed.body, spec_file,
+                                              previous_frontmatter=parsed.frontmatter)
+        if findings:
+            raise FrontmatterError('; '.join(findings))
+
     if new_fm.get("status") in {"planned", "ready"} and new_fm.get("status") != parsed.frontmatter.get("status"):
-        from validate_specs import validate_state_rationale_admission
+        from validate_specs import validate_state_rationale_admission, validate_draft_formats
         findings = validate_state_rationale_admission(new_fm, parsed.body, spec_file)
+        from ac_literal_pins import findings as ac_pin_findings
+        findings = list(dict.fromkeys(findings + validate_draft_formats(new_fm, parsed.body, spec_file, promotion=True)))
+        findings = list(dict.fromkeys(findings + ac_pin_findings(new_fm, parsed.body, promotion=True)))
         fatal = [finding for finding in findings if not finding.startswith("WARNING: ")]
         if fatal:
             raise FrontmatterError("; ".join(fatal))
 
     fm_text = _serialise_frontmatter(new_fm)
+    if parsed.end_delim_trailing_newline:
+        new_content = f"---\n{fm_text}---\n{parsed.body}"
+    else:
+        new_content = f"---\n{fm_text}---{parsed.body}"
+
+    from validate_specs import validate_project_spec_rules, parse_frontmatter_and_body
+    policy_fm, policy_body = new_fm, parsed.body
+    if project_policy.enabled:
+        policy_fm, policy_body, prospective_errors, _ = parse_frontmatter_and_body(new_content)
+        if prospective_errors:
+            raise FrontmatterError('project-spec-rule-invalid: prospective spec cannot be parsed')
+    policy_findings = verify_current(project_policy, spec_file.parent.parent / "config.yaml")
+    policy_findings += validate_project_spec_rules(policy_fm, policy_body, spec_file, policy_bundle=project_policy,
+        current_content=new_content,
+        promotion=new_fm.get("status") in {"planned", "ready"} and new_fm.get("status") != parsed.frontmatter.get("status"))
+    fatal_policy = [item for item in policy_findings if not item.startswith("WARNING: ")]
+    if fatal_policy:
+        raise FrontmatterError("; ".join(fatal_policy))
 
     fingerprint_metadata = os.environ.get("NIGHTSHIFT_SOURCE_FINGERPRINTS")
     if fingerprint_metadata:
@@ -818,14 +1017,11 @@ def write_spec_frontmatter(
                 f"evidence={detail.get('evidence')} suggested_fix={detail.get('suggested_fix')}"
             )
 
-    # Reassemble:
-    #   ---\n<fm_text>---\n<body>
-    # fm_text already ends with \n.
-    if parsed.end_delim_trailing_newline:
-        new_content = f"---\n{fm_text}---\n{parsed.body}"
-    else:
-        new_content = f"---\n{fm_text}---{parsed.body}"
-
+    policy_changed = verify_current(project_policy, spec_file.parent.parent / "config.yaml")
+    if policy_spec_bytes is not None and spec_file.read_bytes() != policy_spec_bytes:
+        policy_changed.append("project-spec-rule-source-changed: spec changed during mutation")
+    if policy_changed:
+        raise FrontmatterError("; ".join(policy_changed))
     _atomic_write(spec_file, new_content)
 
     return ParsedSpec(
@@ -839,6 +1035,14 @@ def write_spec_frontmatter(
 # ---------------------------------------------------------------------------
 # prior_attempts helpers
 # ---------------------------------------------------------------------------
+
+
+def risk_tier_field_findings(frontmatter: Mapping[str, Any]) -> list[str]:
+    """Validate optional floor/hint syntax without assigning risk from author fields."""
+    allowed = ('low', 'medium', 'high')
+    return [field + ': expected low, medium, high or null'
+            for field in ('risk_tier_floor', 'risk_tier') if frontmatter.get(field) is not None
+            and (type(frontmatter[field]) is not str or frontmatter[field] not in allowed)]
 
 
 def tracking_enabled(frontmatter: Dict[str, Any]) -> bool:
@@ -963,3 +1167,162 @@ def load_attempts_history(spec_file: Path) -> List[Dict[str, Any]]:
         in_spec = []
 
     return archived + [entry for entry in in_spec if isinstance(entry, dict)]
+
+
+# SPEC281: source-role declarations only. Approval and runtime admission remain
+# separate parent-owned checks; successfully parsing a block grants no waiver.
+ATTESTATION_REASONS = frozenset({
+    'not_a_git_repository', 'mutable', 'directory_bounds_exceeded',
+    'untracked_member', 'symlink', 'report_root', 'declaration_not_identical',
+    'host_only_state', 'live_session',
+})
+ATTESTED_EVIDENCE_FIELDS = frozenset({'ac', 'clause', 'source', 'reason', 'artifact'})
+
+
+class AttestedEvidenceError(ValueError):
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+
+
+def attested_ac_texts(spec_text: str) -> dict[str, str]:
+    """Return exact AC entries, including continuation lines, outside code fences.
+
+    This is structural extraction, not a claim about semantic independence.
+    No wording or checkbox is rewritten. Duplicate IDs refuse rather than pick
+    one possible contractual meaning.
+    """
+    import re
+    active = False
+    fence = None
+    current = None
+    rows: dict[str, list[str]] = {}
+    for line in spec_text.splitlines(keepends=True):
+        marker = re.match(r'^\s*(`{3,}|~{3,})', line)
+        if marker:
+            token = marker.group(1)
+            if fence is None:
+                fence = token
+            elif token[0] == fence[0] and len(token) >= len(fence):
+                fence = None
+            if active and current:
+                rows[current].append(line)
+            continue
+        if fence is not None:
+            if active and current:
+                rows[current].append(line)
+            continue
+        if re.match(r'^##\s+Acceptance Criteria\s*$', line.rstrip()):
+            if active or rows:
+                raise AttestedEvidenceError('attestation_declaration_invalid', 'acceptance criteria are ambiguous')
+            active = True
+            continue
+        if active and re.match(r'^##\s', line):
+            break
+        if not active:
+            continue
+        item = re.match(r'^[-*]\s+\[[ xX]\]\s*(?:\*\*)?(AC[1-9][0-9]*)\b', line)
+        if item:
+            current = item.group(1)
+            if current in rows:
+                raise AttestedEvidenceError('attestation_declaration_invalid', 'acceptance criterion identity is ambiguous')
+            rows[current] = [line]
+        elif current:
+            rows[current].append(line)
+    return {key: ''.join(lines) for key, lines in rows.items()}
+
+
+def _attested_relative_path(value: Any) -> bool:
+    import re
+    from pathlib import PurePosixPath
+    return (isinstance(value, str) and bool(value) and value == value.strip()
+            and not any(c in value for c in ('\\', '\0', '\n', '\r', '$'))
+            and not value.startswith(('/', '~')) and not re.match(r'^[A-Za-z]:', value)
+            and all(part not in ('', '.', '..') for part in value.split('/'))
+            and PurePosixPath(value).as_posix() == value)
+
+
+def attested_source_is_portable(source: Any) -> bool:
+    """Accept identifiers or one existing path_vars root anchor, never host paths."""
+    import re
+    if not isinstance(source, str):
+        return False
+    if source.startswith('{{'):
+        import path_vars
+        match = re.fullmatch(r'\{\{([A-Z_]+)\}\}(?:/(.+))?', source)
+        if match is None or match[1] not in path_vars.ANCHOR_NAMES:
+            return False
+        suffix = match[2]
+        return suffix is None or (_attested_relative_path(suffix)
+            and not any(character in suffix for character in '{}:'))
+    return (_attested_relative_path(source) and not source.lower().startswith('file:')
+        and re.fullmatch(r'[\w.][\w./:@-]*', source, re.UNICODE) is not None)
+
+
+def normalize_attested_evidence(frontmatter: Mapping[str, Any], spec_text: str) -> tuple[dict[str, str], ...]:
+    """Validate the closed declaration without reading any source/artifact body.
+
+    Missing is the unused lane. Explicit null/scalar input is malformed; it must
+    not disappear into the absent path. Canonical order and exact clause bytes
+    remain stable for the separately bound owner approval.
+    """
+    import re
+    if 'attested_evidence' not in frontmatter:
+        return ()
+    declared = frontmatter['attested_evidence']
+    if not isinstance(declared, list):
+        raise AttestedEvidenceError('attestation_declaration_invalid', 'attested_evidence must be a list')
+    if not declared:
+        return ()
+    from verification_report import is_verifier_report_path
+    acs = attested_ac_texts(spec_text)
+    result = []
+    seen = set()
+    testing = re.compile(r'(?<![^\W_])(?:tests?|testing|suites?|samples?|pytest|junit|xctest|unittest)(?![^\W_])', re.I)
+    native_name = re.compile(r'(?:pytest|junit|xctest|test[-_ ]?results?|test[-_ ]?reports?)', re.I)
+    for entry in declared:
+        if (not isinstance(entry, Mapping) or set(entry) != ATTESTED_EVIDENCE_FIELDS
+                or any(not isinstance(entry[key], str) or not entry[key].strip()
+                       or '\0' in entry[key] for key in ATTESTED_EVIDENCE_FIELDS)):
+            raise AttestedEvidenceError('attestation_declaration_invalid', 'use the closed attested evidence entry shape')
+        ac = entry['ac']
+        if ac not in acs or entry['clause'] not in acs[ac]:
+            raise AttestedEvidenceError('attestation_declaration_invalid', 'attested clause must belong to the exact existing AC text')
+        source = entry['source']
+        # Identifiers may contain a named anchor, but no absolute/home/env path
+        # or file URL is permitted in a stored spec. Actual host bindings stay
+        # parent-private and must be validated by the later admission boundary.
+        if not attested_source_is_portable(source):
+            raise AttestedEvidenceError('attestation_declaration_invalid', 'source must be a non-host identifier or anchored relative path')
+        artifact = entry['artifact']
+        if (not _attested_relative_path(artifact) or ':' in artifact
+                or is_verifier_report_path(artifact)):
+            raise AttestedEvidenceError('attestation_declaration_invalid', 'artifact must be a project-relative non-report path')
+        if entry['reason'] not in ATTESTATION_REASONS:
+            raise AttestedEvidenceError('attestation_declaration_invalid', 'unknown attestation reason')
+        if testing.search(acs[ac]) or native_name.search(artifact):
+            raise AttestedEvidenceError('attested_test_evidence', 'test evidence cannot be attested')
+        row = {key: entry[key] for key in sorted(ATTESTED_EVIDENCE_FIELDS)}
+        identity = tuple(row.items())
+        if identity in seen:
+            raise AttestedEvidenceError('attestation_declaration_invalid', 'duplicate attestation entry')
+        seen.add(identity)
+        result.append(row)
+    return tuple(result)
+
+
+def attested_evidence_sha256(declaration: Iterable[Mapping[str, str]]) -> str:
+    """Canonical JSON identity for a previously normalized declaration block."""
+    import hashlib
+    try:
+        values = list(declaration)
+        if any(not isinstance(row, Mapping) for row in values):
+            raise TypeError()
+        rows = [dict(row) for row in values]
+    except (TypeError, ValueError) as error:
+        raise AttestedEvidenceError('attestation_declaration_invalid', 'hash input must be normalized declaration entries') from error
+    if any(set(row) != ATTESTED_EVIDENCE_FIELDS or any(not isinstance(v, str) for v in row.values()) for row in rows):
+        raise AttestedEvidenceError('attestation_declaration_invalid', 'hash input must be normalized declaration entries')
+    body = json.dumps(rows, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode('utf-8')
+    return hashlib.sha256(body).hexdigest()

@@ -88,6 +88,7 @@ REASONS = frozenset({
     "spec_wrong_home",
     "malformed_target",
     "no_active_spec",
+    "project_owned_known_flaky_register",
 })
 
 _IMPLICIT_KIT_GLOBS = (
@@ -253,6 +254,50 @@ _SCOPE_AMENDMENTS_HEADING_RE = re.compile(
 _SCOPE_AMENDMENTS_SEPARATOR_RE = re.compile(r"^\|[\s:|-]*\|?$")
 _AMENDMENT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _HUMAN_APPROVAL_RE = re.compile(r"^human(:.+)?$")
+
+
+def merge_source_intake_inventory(surface: Path, paths: Iterable[str], *,
+                                  env: dict[str, str] | None = None,
+                                  refs: dict[str, str] | None = None) -> list[str]:
+    """Retain original source names while optional bodies are withheld (BUG316).
+
+    Only the same parent-generated, regular metadata blob at both immutable arm
+    refs is read. Normal dispatch binds it into identity; final verdict checks
+    still own expected identity/footprints. This helper grants no write scope.
+    """
+    relative = ".nightshift-verifier-intake.json"
+    bodies = []
+    for arm in ("baseline", "head"):
+        ref = refs[arm] if refs is not None else f"verifier-{arm}"
+        shown = subprocess.run(["git", "-C", str(surface), "show", f"{ref}:{relative}"],
+                               capture_output=True, env=env)
+        if shown.returncode:
+            bodies.append(None)
+            continue
+        entry = subprocess.run(["git", "-C", str(surface), "ls-tree", ref, "--", relative],
+                               capture_output=True, text=True, env=env)
+        if entry.returncode or not entry.stdout.startswith("100644 blob "):
+            raise ValueError("document intake metadata is not a regular committed file")
+        bodies.append(shown.stdout)
+    if bodies == [None, None]:
+        return sorted(set(paths))
+    if bodies[0] is None or bodies[0] != bodies[1]:
+        raise ValueError("document intake metadata differs across assigned arms")
+    data = json.loads(bodies[0])
+    keys = {"schema_version", "spec_id", "baseline_revision_digest", "candidate_revision_digest",
+            "source_changed_paths", "documents"}
+    if (not isinstance(data, dict) or set(data) != keys or type(data["schema_version"]) is not int
+            or data["schema_version"] != 1 or not isinstance(data["spec_id"], str)
+            or not isinstance(data["documents"], list)
+            or any(not isinstance(data[key], str) or not re.fullmatch(r"[0-9a-f]{64}", data[key])
+                   for key in ("baseline_revision_digest", "candidate_revision_digest"))):
+        raise ValueError("document intake scope metadata is malformed")
+    names = data["source_changed_paths"]
+    if (not isinstance(names, list) or any(not isinstance(p, str) or not p or p.startswith("/")
+            or ".." in p.split("/") or p == relative for p in names)
+            or names != sorted(set(names))):
+        raise ValueError("document intake source inventory is malformed")
+    return sorted((set(paths) - {relative}) | set(names))
 
 
 def _spec_status_from_text(spec_text: str) -> str | None:
@@ -441,6 +486,190 @@ def _widening_date_resolver(
     return date_of
 
 
+def normalize_scope_amendment_path(cell: str) -> str:
+    """One optional Markdown code-span pair; all other backticks are invalid.
+
+    BUG-NS-KIT-304: the widening resolver, pinned check6 and authoring validator
+    use this same cell rule. This does not normalize scope.write or grant access.
+    """
+    path = cell.strip()
+    if path.startswith("`") and path.endswith("`") and len(path) >= 2:
+        path = path[1:-1].strip()
+    if not path or "`" in path:
+        raise ValueError("path cell must be bare or wrapped in one pair of backticks")
+    return path
+
+
+def amendment_path_matches_write(path: str, write: list[str]) -> bool:
+    """Use existing literal/glob matching in either direction, not glob algebra.
+
+    An amendment may name a file inside a declared directory, or cover several
+    declared entries. Matching one entry does not authorize any other path;
+    actual scope/deny/date/approval enforcement remains with the existing gate.
+    """
+    return any(isinstance(entry, str) and
+               (_glob_match(path, entry) or _glob_match(entry, path)) for entry in write)
+
+
+# ---------------------------------------------------------------------------
+# BUG-NS-KIT-329 -- several entries in one Scope Amendments path cell
+# ---------------------------------------------------------------------------
+
+# One shared classification of a ``Path or glob`` cell for the authoring
+# validator, the widening reconciliation and pinned check 6 (the 'Classify'
+# step of SPEC-NS-KIT-327's formal/scope_authoring model). It only explains:
+# it never enters the grant computation (normalize_scope_amendment_path,
+# _valid_amendment_rows, _covered_by_amendment), so a row grants exactly what
+# it granted before.
+SCOPE_AMENDMENT_CELL_KINDS = ("single", "multi_entry", "ambiguous", "invalid")
+_AMENDMENT_ENTRY_SEPARATOR_RE = re.compile(r"[,;]|\s")
+_AMENDMENT_CODE_SPAN_RE = re.compile(r"`[^`]+`")
+
+
+def _amendment_cell_entries(cell: str) -> list[str]:
+    """The entries a cell names: its code spans, or its separated tokens."""
+    spans = _AMENDMENT_CODE_SPAN_RE.findall(cell)
+    if len(spans) >= 2:
+        return [span[1:-1].strip() for span in spans]
+    try:
+        path = normalize_scope_amendment_path(cell)
+    except ValueError:
+        return []
+    return [token for token in _AMENDMENT_ENTRY_SEPARATOR_RE.split(path) if token]
+
+
+def classify_scope_amendment_cell(cell: str, write: list[str],
+                                  exists: Callable[[str], bool] | None = None) -> str:
+    """``single``, ``multi_entry``, ``ambiguous`` or ``invalid`` for one path cell.
+
+    Two or more code spans, or a comma/semicolon/whitespace-separated list
+    whose every entry matches a declared scope.write entry, is ``multi_entry``;
+    a separated list naming anything undeclared is ``ambiguous``. A cell that
+    is exactly a declared scope.write entry, or an existing file (``exists``),
+    stays one ``single`` literal path even with spaces, commas or semicolons.
+    A cell BUG-NS-KIT-304 cannot normalize is ``invalid``. Nothing is ever
+    split into grants.
+    """
+    if len(_AMENDMENT_CODE_SPAN_RE.findall(cell)) >= 2:
+        return "multi_entry"
+    try:
+        path = normalize_scope_amendment_path(cell)
+    except ValueError:
+        return "invalid"
+    if not _AMENDMENT_ENTRY_SEPARATOR_RE.search(path):
+        return "single"
+    declared = [entry for entry in write if isinstance(entry, str)]
+    if path in declared or (exists is not None and exists(path)):
+        return "single"
+    entries = [token for token in _AMENDMENT_ENTRY_SEPARATOR_RE.split(path) if token]
+    if len(entries) >= 2 and all(amendment_path_matches_write(entry, declared) for entry in entries):
+        return "multi_entry"
+    return "ambiguous"
+
+
+def explain_scope_amendment_cell(kind: str, cell: str) -> str:
+    """The one reason text and correction every consumer prints for a cell."""
+    entries = _amendment_cell_entries(cell)
+    named = ", ".join(entries)
+    if kind == "multi_entry":
+        return (f"multiple_entries: names {len(entries)} entries ({named}); a row grants exactly one "
+                "path or glob, so this row grants none of them. Put each entry in its own row, "
+                "with its own Date and Approved by")
+    if kind == "ambiguous":
+        return (f"ambiguous_entries: separated into {len(entries)} parts ({named}) that are not all "
+                "declared scope.write entries, and the cell is neither one declared scope.write entry "
+                "nor an existing file, so it grants nothing as written. For several paths put each in "
+                "its own row; for one literal path declare it exactly in scope.write (or create the "
+                "file first) and keep it in one row")
+    raise ValueError(f"no explanation for amendment cell kind {kind!r}")
+
+
+@dataclass(frozen=True)
+class AmendmentCellDiagnostic:
+    """A ``## Scope Amendments`` row whose path cell names several entries."""
+
+    row: int  # 1-based, over the table's data rows
+    cell: str
+    kind: str
+    explanation: str
+
+
+def scope_amendment_path_exists(root: Path) -> Callable[[str], bool]:
+    """Whether a literal project-relative path exists under ``root`` (explanation only)."""
+    base = Path(root)
+
+    def exists(path: str) -> bool:
+        parts = path.replace("\\", "/").split("/")
+        if not path or path.startswith("/") or ".." in parts:
+            return False
+        try:
+            return os.path.lexists(base / path)
+        except (OSError, ValueError):
+            return False
+
+    return exists
+
+
+def scope_amendment_cell_diagnostics(spec_text: str, write: list[str],
+                                     exists: Callable[[str], bool] | None = None,
+                                     ) -> list[AmendmentCellDiagnostic]:
+    """Every five-cell row whose path cell is ``multi_entry`` or ``ambiguous``.
+
+    Rows are numbered as the authoring validator reads the table: every
+    non-separator data row after the ``Date`` header, from 1.
+    """
+    match = _SCOPE_AMENDMENTS_HEADING_RE.search(spec_text)
+    if not match:
+        return []
+    found: list[AmendmentCellDiagnostic] = []
+    number = 0
+    for line in match.group(1).split("\n"):
+        stripped = line.strip()
+        if not stripped.startswith("|") or _SCOPE_AMENDMENTS_SEPARATOR_RE.match(stripped):
+            continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if not any(cells) or cells[0] == "Date":
+            continue
+        number += 1
+        if len(cells) < 5:
+            continue
+        kind = classify_scope_amendment_cell(cells[1], write, exists)
+        if kind in ("multi_entry", "ambiguous"):
+            found.append(AmendmentCellDiagnostic(number, cells[1], kind,
+                                                 explain_scope_amendment_cell(kind, cells[1])))
+    return found
+
+
+def _rolled_back_items(current: Scope, effective: Scope) -> list[str]:
+    """What a reconciliation dropped (write/read) or restored (deny), per field."""
+    items = [f"write {g}" for g in current.write if g not in effective.write]
+    if not current.write and effective.write:
+        items.append("write ** (project-root default)")
+    items += [f"deny {g}" for g in effective.deny if g not in current.deny]
+    if isinstance(current.read, list) and isinstance(effective.read, list):
+        items += [f"read {g}" for g in current.read if g not in effective.read]
+    elif current.read == "unrestricted" and effective.read != "unrestricted":
+        items.append("read unrestricted")
+    return items
+
+
+def _explain_ineffective_amendments(repo: Path, spec_relpath: str, spec_text_main: str,
+                                    current: Scope, effective: Scope) -> None:
+    """BUG-NS-KIT-329: say why a widening was rolled back when a row lists several entries.
+
+    Writes to stderr only. The effective scope is already decided; this
+    changes nothing it returns.
+    """
+    rolled = _rolled_back_items(current, effective)
+    if not rolled:
+        return
+    for note in scope_amendment_cell_diagnostics(spec_text_main, current.write,
+                                                 scope_amendment_path_exists(repo)):
+        print(f"scope_guard: {spec_relpath}: scope widening rolled back ({'; '.join(rolled)}); "
+              f"## Scope Amendments row {note.row} Path or glob {note.cell!r}: {note.explanation}",
+              file=sys.stderr)
+
+
 def _valid_amendment_rows(spec_text: str) -> list[tuple[str, str]]:
     """``(date, glob)`` pairs from every ``## Scope Amendments`` row with a
     parseable ``Date`` and a human ``Approved by`` (mirrors
@@ -466,6 +695,10 @@ def _valid_amendment_rows(spec_text: str) -> list[tuple[str, str]]:
         if not _AMENDMENT_DATE_RE.match(date):
             continue
         if not _HUMAN_APPROVAL_RE.match(approved_by):
+            continue
+        try:
+            glob = normalize_scope_amendment_path(glob)
+        except ValueError:
             continue
         rows.append((date, glob))
     return rows
@@ -594,7 +827,10 @@ def _reconcile_scope_widening(
     else:
         read = current.read
 
-    return Scope(write=write, deny=deny, read=read)
+    effective = Scope(write=write, deny=deny, read=read)
+    # BUG-NS-KIT-329: explain (stderr only) a rollback that a several-entry row caused.
+    _explain_ineffective_amendments(repo, spec_relpath, spec_text_main, current, effective)
+    return effective
 
 
 def active_spec(env: dict | None, branch_name: str | None) -> str | None:
@@ -936,6 +1172,16 @@ def classify_write(
     if _is_malformed(path_str):
         return Decision(False, "malformed_target", path_str)
 
+    # SPEC300: owner register edits use human validation, never worker/verifier scope.
+    registries = {Path(kit_dir).resolve() / 'known-flaky.yaml',
+                  (Path(project_root).resolve() / '.nightshift').resolve() / 'known-flaky.yaml'}
+    target = Path(path_str)
+    if (scope is not None or spec_path is not None) and (
+        (not target.is_absolute() and ((Path(project_root) / target).parent.resolve() / target.name) in registries)
+        or (target.is_absolute() and (target.parent.resolve() / target.name) in registries)
+    ):
+        return Decision(False, 'project_owned_known_flaky_register', path_str)
+
     is_spec_self = (
         scope is not None
         and spec_path is not None
@@ -1189,6 +1435,353 @@ def _locate_spec_file(project_root: Path, spec: str) -> Path | None:
     return None
 
 
+# ----------------------------------------------------------------------------- BUG-NS-KIT-328
+# Comparison-context classifier: is the supplied worker baseline still the right
+# comparison point for the head, or has the head merged main history the
+# baseline lacks? Every preparation/scope consumer calls this one function and
+# maps a refusal through the reasons and exit class below (no other copy).
+# Conforms to formal/scope_authoring (SPEC-NS-KIT-327), part "baseline".
+#
+# Git ancestry carries no main/worker label, so the model's labels are read off
+# the graph: worker-only commits are those of head --not main; the head is stale
+# when it is outside main and holds main history beyond the baseline. A
+# candidate is named only when ancestry proves the split: every worker-only
+# commit has a parent that is worker-only or in the baseline's history.
+# Otherwise the decision is stale_no_candidate and the unprovable paths are
+# reported as unattributed (stricter than the model for a worker that
+# fast-forwarded onto main and kept committing, or main-absorbed worker history).
+# One shape is not refused: a head inside main. Ancestry cannot tell main's own
+# history from the worker's merged work there, so the pair proceeds unchanged
+# and the original, unfiltered checks run (the model calls it stale).
+
+COMPARISON_CONTEXT_EXIT = 2  # the shared invalid-intake exit class (prepare-dispatch, handoff, scope gate)
+COMPARISON_CONTEXT_KINDS = ("fresh", "foreign", "unavailable", "unrelated", "ambiguous",
+                            "stale_no_candidate", "stale")
+COMPARISON_CONTEXT_REASONS = {
+    "foreign": "comparison_context_foreign_main",
+    "unavailable": "comparison_context_unavailable",
+    "unrelated": "comparison_context_unrelated",
+    "ambiguous": "comparison_context_ambiguous",
+    "stale_no_candidate": "comparison_context_stale_no_candidate",
+    "stale": "comparison_context_stale",
+}
+_CONTEXT_LIST_LIMIT = 12
+
+
+class _ContextGitError(RuntimeError):
+    pass
+
+
+def _context_git(repo: Path, *args: str, stdin: bytes | None = None, ok: tuple[int, ...] = (0,)) -> tuple[int, bytes]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    try:
+        done = subprocess.run(["git", "-C", str(repo), *args], input=stdin, capture_output=True, env=env,
+                              check=False, timeout=600)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise _ContextGitError(f"git {args[0]} could not run") from error
+    if done.returncode not in ok:
+        raise _ContextGitError(f"git {args[0]} exited {done.returncode}")
+    return done.returncode, done.stdout
+
+
+def _context_lines(raw: bytes) -> list[str]:
+    return [line for line in raw.decode("utf-8", "surrogateescape").splitlines() if line]
+
+
+@dataclass(frozen=True)
+class ComparisonContext:
+    """One early decision about a supplied (baseline, head) pair. Never rewrites the pair."""
+
+    kind: str
+    baseline: str
+    head: str
+    main_ref: str
+    baseline_commit: str | None = None
+    head_commit: str | None = None
+    main_commit: str | None = None
+    candidate: str | None = None
+    merge_bases: tuple[str, ...] = ()
+    incorporated_main: tuple[str, ...] = ()
+    worker_commits: tuple[str, ...] = ()
+    attribution_proven: bool = False
+    worker_owned: tuple[str, ...] = ()
+    inherited: tuple[str, ...] = ()
+    unattributed: tuple[str, ...] = ()
+    detail: str = ""
+    shape: str = ""
+    built_on_main: tuple[str, ...] = ()
+    entry_points: tuple[str, ...] = ()
+
+    @property
+    def refused(self) -> bool:
+        return self.kind != "fresh"
+
+    @property
+    def reason(self) -> str | None:
+        return COMPARISON_CONTEXT_REASONS.get(self.kind)
+
+    @property
+    def proven_obsolete(self) -> bool:
+        """The head provably merged main history the baseline lacks into attributable history."""
+        return self.kind in ("stale", "stale_no_candidate", "ambiguous") and self.attribution_proven
+
+    def as_dict(self) -> dict:
+        return {
+            "kind": self.kind, "reason": self.reason, "baseline": self.baseline, "head": self.head,
+            "main_ref": self.main_ref, "baseline_commit": self.baseline_commit, "head_commit": self.head_commit,
+            "main_commit": self.main_commit, "candidate": self.candidate, "merge_bases": list(self.merge_bases),
+            "incorporated_main_count": len(self.incorporated_main),
+            "incorporated_main": list(self.incorporated_main[:_CONTEXT_LIST_LIMIT]),
+            "worker_commit_count": len(self.worker_commits), "attribution_proven": self.attribution_proven,
+            "worker_owned": list(self.worker_owned), "inherited": list(self.inherited),
+            "unattributed": list(self.unattributed), "detail": self.detail, "shape": self.shape,
+            "built_on_main": list(self.built_on_main[:_CONTEXT_LIST_LIMIT]),
+            "entry_points": list(self.entry_points[:_CONTEXT_LIST_LIMIT]),
+            "correction": self.correction(),
+            "exit_class": COMPARISON_CONTEXT_EXIT if self.refused else 0,
+        }
+
+    def render(self) -> str:
+        """A bounded, display-safe diagnostic with the safe correction."""
+        def show(items: Iterable[str]) -> str:
+            items = list(items)
+            text = ", ".join(json.dumps(item)[1:-1] for item in items[:_CONTEXT_LIST_LIMIT])
+            more = len(items) - _CONTEXT_LIST_LIMIT
+            return (text + (f" (+{more} more)" if more > 0 else "")) if items else "none"
+
+        lines = [f"COMPARISON-CONTEXT: {self.kind}" + (f" ({self.reason})" if self.reason else ""),
+                 f"pair: baseline {json.dumps(self.baseline)} = {self.baseline_commit or 'unresolved'}; "
+                 f"head {json.dumps(self.head)} = {self.head_commit or 'unresolved'}; "
+                 f"main {json.dumps(self.main_ref)} = {self.main_commit or 'unresolved'}"]
+        if self.detail:
+            lines.append("detail: " + self.detail)
+        if self.kind in ("stale", "stale_no_candidate", "ambiguous"):
+            lines.append(f"main history in head but not in the baseline: {len(self.incorporated_main)} commit(s): "
+                         + show(sha[:12] for sha in self.incorporated_main))
+            lines.append("merge bases of head and main: " + show(self.merge_bases))
+            lines.append("worker-owned paths: " + show(self.worker_owned))
+            lines.append("inherited from main: " + show(self.inherited))
+            if self.unattributed:
+                lines.append("unattributed (ancestry cannot tell worker from main): " + show(self.unattributed))
+        if self.kind == "stale":
+            lines.append(f"candidate: {self.candidate} (the unique merge base; it contains the baseline and no "
+                         "worker-only commit)")
+            lines.append(f"correction: run a NEW intake with baseline {self.candidate} and capture its evidence "
+                         "again. The original pair, its receipts and evidence stay as they are; nothing is "
+                         "rewritten, filtered or reused.")
+        elif self.kind != "fresh":
+            if self.built_on_main:
+                lines.append("worker-only commit(s) built directly on main history the baseline lacks: "
+                             + show(sha[:12] for sha in self.built_on_main) + "; on main commit(s): "
+                             + show(self.entry_points))
+            lines.append(f"shape: {self.shape}")
+            lines.append("correction: " + self.correction())
+        return "\n".join(lines)
+
+    def correction(self) -> str:
+        """What the operator can do, by shape. No refusal rewrites, filters or reuses anything."""
+        keep = " The original pair, its receipts and evidence stay as they are."
+        check = f" Check it first: scope_guard.py context --baseline <commit> --head {self.head_commit or self.head} must report fresh."
+        texts = {
+            "merged_main": f"run a NEW intake with baseline {self.candidate} and capture its evidence again.",
+            "built_on_main": (f"the worker's own commits sit directly on main commit {self.replacement() or '(see above)'}, "
+                              "which the baseline lacks, as after a rebase or fast-forward onto main. If the worker "
+                              f"rebased or fast-forwarded onto it, that main commit is its start now: run a NEW intake "
+                              f"with baseline {self.replacement() or '<that commit>'}."
+                              + check + " It is named, not proven: ancestry cannot rule out that main took this "
+                              "worker's own commits in instead; then those commits are already in main and the "
+                              "original pair is the one to verify."),
+            "criss_cross": (f"no candidate is offered: head and main have {len(self.merge_bases)} merge bases. Merge "
+                            "main into the branch once more (one merge base), or run a NEW intake with an explicit "
+                            "baseline you have verified." + check),
+            "baseline_off_main": ("no candidate is offered: the merge base of head and main does not contain the "
+                                  "baseline. Pass the main commit the worker started from as a NEW explicit baseline."
+                                  + check),
+            "baseline_not_in_head": ("the baseline is not in the head's history. Pass the commit the worker started "
+                                     "from as a NEW explicit baseline." + check),
+            "untrusted_main": ("pass the trusted local main branch (--main <name>, an existing refs/heads/<name>) or "
+                               "correct the trusted main pin, then run the check again."),
+            "missing_objects": ("make the needed history available (fetch the missing objects; for a shallow clone "
+                                "git fetch --unshallow), then run the check again."),
+        }
+        return texts.get(self.shape, "") + (keep if self.shape else "")
+
+    def replacement(self) -> str | None:
+        """For built_on_main: the main commit the head is built on (the unique merge base of head
+        and main, else the single entry point), named for an explicit operator decision only."""
+        if len(self.merge_bases) == 1:
+            return self.merge_bases[0]
+        return self.entry_points[0] if len(self.entry_points) == 1 else None
+
+
+class ComparisonContextRefusal(ValueError):
+    """Raised by consumers before any preparation when the comparison context is not fresh."""
+
+    def __init__(self, context: ComparisonContext) -> None:
+        self.context = context
+        self.reason = context.reason or "comparison_context_refused"
+        self.detail = context.render()
+        super().__init__(f"{self.reason}: {context.detail or context.kind}")
+
+
+def _changed_paths(repo: Path, commits: Iterable[str]) -> frozenset:
+    """Paths each commit writes: its diff to its parent, or for a merge the paths that
+    differ from every parent (a resolution), as in the model's per-commit edits."""
+    commits = list(commits)
+    if not commits:
+        return frozenset()
+    _, raw = _context_git(repo, "diff-tree", "--stdin", "-r", "-z", "--name-only", "--no-renames", "-c",
+                          stdin=("\n".join(commits) + "\n").encode())
+    known = set(commits)
+    return frozenset(token for token in raw.decode("utf-8", "surrogateescape").split("\0")
+                     if token and token not in known)
+
+
+def _history(parents: dict, start: str) -> set:
+    """The commit and all its ancestors, from one 'rev-list --parents' walk."""
+    seen, todo = set(), [start]
+    while todo:
+        node = todo.pop()
+        if node not in seen:
+            seen.add(node)
+            todo.extend(parents.get(node, ()))
+    return seen
+
+
+def classify_comparison_context(repo: Path, *, baseline: str, head: str, main_branch: str = "main",
+                                trusted_main: str | None = None) -> ComparisonContext:
+    """Decide, read-only and before any preparation, whether *baseline* is a fit comparison
+    point for *head* against the trusted local *main_branch* (optionally pinned to
+    *trusted_main*). Decision order follows the model: foreign, unavailable, unrelated,
+    fresh, ambiguous, stale_no_candidate, stale."""
+    repo = Path(repo)
+    supplied = dict(baseline=str(baseline), head=str(head), main_ref=str(main_branch))
+
+    def make(kind: str, **fields) -> ComparisonContext:
+        return ComparisonContext(kind=kind, **supplied, **fields)
+
+    # foreign: only the exact local branch refs/heads/<main_branch> is trusted.
+    name, wanted = str(main_branch), f"refs/heads/{main_branch}"
+    try:
+        listed = [] if not name or name.startswith(("-", "refs/")) or "\n" in name else [
+            line.split(" ", 1) for line in _context_lines(_context_git(
+                repo, "for-each-ref", "--format=%(refname) %(objectname)", wanted)[1])]
+    except _ContextGitError:
+        return make("unavailable", shape="missing_objects", detail="the repository could not be read")
+    exact = [sha for ref, sha in listed if ref == wanted]
+    if len(exact) != 1:
+        return make("foreign", shape="untrusted_main", detail=f"main {name!r} is not one local branch ({wanted})")
+    main_commit = exact[0]
+    if trusted_main is not None and trusted_main != main_commit:
+        return make("foreign", main_commit=main_commit, shape="untrusted_main",
+                    detail=f"{wanted} is {main_commit}, not the trusted main {trusted_main}")
+
+    # unavailable: the baseline, the head and every commit of their and main's history must exist.
+    try:
+        if _context_lines(_context_git(repo, "rev-parse", "--is-shallow-repository")[1]) != ["false"]:
+            return make("unavailable", main_commit=main_commit, shape="missing_objects",
+                        detail="shallow repository: ancestry is incomplete")
+        refs = (str(baseline), str(head))
+        if any(not ref or "\n" in ref for ref in refs):
+            return make("unavailable", main_commit=main_commit, shape="missing_objects",
+                        detail="the baseline or head is not a revision")
+        _, out = _context_git(repo, "cat-file", "--batch-check",
+                              stdin="".join(f"{ref}^{{commit}}\n" for ref in refs).encode())
+        rows = [line.split() for line in _context_lines(out)]
+        if len(rows) != 2 or any(len(row) != 3 or row[1] != "commit" for row in rows):
+            return make("unavailable", main_commit=main_commit, shape="missing_objects",
+                        detail="the baseline or head does not resolve to a commit")
+        base_commit, head_commit = rows[0][0], rows[1][0]
+        known = dict(baseline_commit=base_commit, head_commit=head_commit, main_commit=main_commit)
+        parents = {}
+        for line in _context_lines(_context_git(repo, "rev-list", "--parents", head_commit, main_commit,
+                                                base_commit)[1]):
+            sha, *rest = line.split()
+            parents[sha] = tuple(rest)
+    except _ContextGitError as error:
+        return make("unavailable", main_commit=main_commit, shape="missing_objects",
+                    detail=f"a needed object is missing ({error})")
+    in_head, in_main, in_base = (_history(parents, commit) for commit in (head_commit, main_commit, base_commit))
+    related = base_commit in in_head
+    span = in_head - in_base
+    worker = span - in_main
+    incorporated = sorted(span & in_main)
+    head_in_main = head_commit in in_main
+    if not related:
+        return make("unrelated", **known, shape="baseline_not_in_head", detail="the baseline is not an ancestor of the head")
+    if head_in_main or not incorporated:
+        return make("fresh", **known, worker_commits=tuple(sorted(worker)))
+    try:
+        bases = tuple(sorted(_context_lines(_context_git(repo, "merge-base", "--all", head_commit, main_commit,
+                                                         ok=(0, 1))[1])))
+        _, delta_raw = _context_git(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-z",
+                                    "--name-only", base_commit, head_commit, "--")
+        delta = frozenset(p for p in delta_raw.decode("utf-8", "surrogateescape").split("\0") if p)
+        owned = _changed_paths(repo, sorted(worker))
+    except _ContextGitError as error:
+        return make("unavailable", **known, shape="missing_objects", detail=f"a needed object is missing ({error})")
+    candidate_ok = bool(bases) and base_commit in _history(parents, bases[0])
+    proven = _attribution_proven(parents, span, worker, head_in_main)
+    built_on = sorted(sha for sha in worker
+                      if not any(parent in worker or parent not in span for parent in parents.get(sha, ())))
+    explained = dict(
+        built_on_main=tuple(built_on), entry_points=tuple(sorted({p for sha in built_on for p in parents[sha]})),
+        incorporated_main=tuple(incorporated), worker_commits=tuple(sorted(worker)), merge_bases=bases,
+        attribution_proven=proven, worker_owned=tuple(sorted(owned)),
+        inherited=tuple(sorted(delta - owned)) if proven else (),
+        unattributed=() if proven else tuple(sorted(delta - owned)))
+    if len(bases) != 1:
+        return make("ambiguous", **known, **explained, shape="criss_cross",
+                    detail=f"head and main have {len(bases)} merge bases; no replacement is guessed")
+    if not (candidate_ok and proven):
+        why = ("the merge base does not contain the baseline" if not candidate_ok else
+               "ancestry cannot prove which commits between the baseline and the merge base are the worker's")
+        return make("stale_no_candidate", **known, **explained,
+                    shape="baseline_off_main" if not candidate_ok else "built_on_main",
+                    detail=f"the head holds main history the baseline lacks; {why}")
+    return make("stale", **known, **explained, candidate=bases[0], shape="merged_main",
+                detail="the head merged main history the baseline lacks; the baseline is obsolete")
+
+
+def _attribution_proven(parents: dict, span: set, worker: set, head_in_main: bool) -> bool:
+    """True when ancestry proves the worker/main split: the head is outside main and every
+    worker-only commit has a parent that is worker-only or in the baseline's history (a
+    parent outside the span is in the baseline's history, since the span is head --not base).
+    A worker-only commit whose parents are all main history beyond the baseline may sit on
+    absorbed worker work or on a fast-forwarded main commit; ancestry cannot tell which."""
+    if head_in_main:
+        return False
+    return all(any(parent in worker or parent not in span for parent in parents.get(sha, ())) for sha in worker)
+
+
+def refuses(context: ComparisonContext, consumer: str) -> bool:
+    """The one consumer policy. A scope consumer ('scope': check 6, handoff's scope step, rules
+    --diff) compares BASE..HEAD and refuses every decision but fresh. Verifier preparation
+    ('preparation') refuses a pair proven obsolete; any other pair keeps preparation's
+    existing contract and guards (a missing main, an unrelated arm pair, missing objects)."""
+    if consumer == "scope":
+        return context.refused
+    if consumer == "preparation":
+        return context.proven_obsolete
+    raise ValueError(f"unknown comparison-context consumer {consumer!r}")
+
+
+def require_fresh_comparison_context(repo: Path, *, consumer: str = "scope", **kwargs) -> ComparisonContext:
+    """The consumer seam: return the context, or raise ComparisonContextRefusal when *consumer* refuses it."""
+    context = classify_comparison_context(repo, **kwargs)
+    if refuses(context, consumer):
+        raise ComparisonContextRefusal(context)
+    return context
+
+
+def _cli_context(args: argparse.Namespace) -> int:
+    context = classify_comparison_context(Path(args.root).resolve(), baseline=args.baseline, head=args.head,
+                                          main_branch=args.main, trusted_main=args.trusted_main)
+    print(json.dumps(context.as_dict(), indent=2, sort_keys=True) if args.json else context.render())
+    return COMPARISON_CONTEXT_EXIT if context.refused else 0
+
+
 def _cli_check(args: argparse.Namespace) -> int:
     project_root = Path(args.root).resolve()
     try:
@@ -1238,6 +1831,15 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--paths-from-stdin", action="store_true", help="Read newline-separated paths from stdin.")
     check.add_argument("paths", nargs="*", help="Paths to classify.")
     check.set_defaults(func=_cli_check)
+
+    context = sub.add_parser("context", help="Classify a (baseline, head) comparison pair against main (BUG-NS-KIT-328).")
+    context.add_argument("--root", required=True, help="Repository root.")
+    context.add_argument("--baseline", required=True, help="The supplied comparison baseline.")
+    context.add_argument("--head", required=True, help="The worker head.")
+    context.add_argument("--main", default="main", help="Trusted local main branch (default: main).")
+    context.add_argument("--trusted-main", default=None, help="Optional commit the main branch must equal.")
+    context.add_argument("--json", action="store_true", help="Emit JSON instead of the text diagnostic.")
+    context.set_defaults(func=_cli_context)
 
     args = parser.parse_args(argv)
     return args.func(args)

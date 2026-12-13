@@ -7,6 +7,7 @@ for parallel spec execution with git worktree-based isolation.
 """
 
 import enum
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -25,8 +26,10 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, 
 import yaml
 
 from worktree_local_config import copy_local_config, load_local_config, required_failed, LocalConfigError
+from kickoff_preflight import (kickoff_admission, clean_main, prepare_worktree_permissions,
+    permission_summary, board_readback, seed_heartbeat, KickoffRefused, recheck_launch_admission, publish_kickoff_status)
 
-from record_metrics import render_terminal_trailers
+from record_metrics import render_terminal_trailers, terminal_disclosure_matches
 
 from status_store import (
     StatusStore,
@@ -181,6 +184,10 @@ class WorktreeHandle:
     verified_revision: Optional[str] = None
     local_config_results: List[Dict[str, str]] = field(default_factory=list)
     local_config_report_path: Optional[str] = None
+    permission_status: str = 'unknown'
+    kickoff_observation: dict = field(default_factory=dict)
+    board_observation: dict = field(default_factory=dict)
+    heartbeat_path: Optional[str] = None
 
 
 @dataclass
@@ -230,6 +237,7 @@ class BoundedWorktreeDispatcher:
         terminal_gate=None,
         dispatch_guard=None,
         selected_spec_ids: Optional[Iterable[str]] = None,
+        allow_overlap: bool = False,
     ) -> None:
         self.repo_root = Path(repo_root)
         self.project_root = Path(project_root)
@@ -247,6 +255,7 @@ class BoundedWorktreeDispatcher:
             frozenset(str(spec_id) for spec_id in selected_spec_ids)
             if selected_spec_ids is not None else None
         )
+        self.allow_overlap = allow_overlap
         self.run_id = uuid.uuid4().hex
         self.active: Dict[str, DispatchedWorker] = {}
         self._completed: List[WorktreeHandle] = []
@@ -292,7 +301,18 @@ class BoundedWorktreeDispatcher:
         for spec_id in list(plan.admitted):
             if spec_id in self.active:
                 continue
-            worker = self._launch(by_id[spec_id])
+            try:
+                worker = self._launch(by_id[spec_id])
+            except KickoffRefused as refusal:
+                plan.admitted.remove(spec_id)
+                decision = next(item for item in plan.decisions if item.spec_id == spec_id)
+                decision.disposition = "deferred"
+                decision.reason = refusal.reason
+                decision.detail = "Current launch preflight refused; independent frontier entries remain eligible."
+                peers = refusal.observation.get('overlaps', [])
+                decision.conflicting_spec_ids = sorted({row['spec_id'] for row in peers if row.get('spec_id')})
+                decision.conflicting_surfaces = sorted({row.get('kind') or (row['scope'] + ' <-> ' + row['peer_scope']) for row in peers})
+                continue
             if worker is not None:
                 launched.append(worker)
             else:
@@ -357,10 +377,12 @@ class BoundedWorktreeDispatcher:
             spec_id = data.get("id")
             if not isinstance(spec_id, str):
                 continue
-            if self.selected_spec_ids is not None and spec_id not in self.selected_spec_ids:
-                continue
             checkpoint = self.status_store.get_state(spec_id)
             status = (checkpoint or {}).get("status", data.get("status", "draft"))
+            # Unselected ready specs never become work; active peers remain safety inputs.
+            if (self.selected_spec_ids is not None and spec_id not in self.selected_spec_ids
+                    and status != "in_progress"):
+                continue
             if spec_id not in qualified_by_consumer:
                 requires_specs, requires_specs_error = parse_requires_specs(data)
                 qualified_by_consumer[spec_id] = (requires_specs, requires_specs_error)
@@ -422,25 +444,60 @@ class BoundedWorktreeDispatcher:
                                                 spec.input_readiness.get("reason") != "not_required" else None)
             if not readiness["eligible"]:
                 return None  # Derived eligibility only: no checkpoint/worktree/worker.
+        if spec.spec_path is None:
+            raise KickoffRefused('kickoff_spec_path_unavailable')
+        observation = kickoff_admission(self.project_root, spec.spec_path,
+            main_branch=str((self.config.get('git') or {}).get('main_branch', 'main')),
+            allow_overlap=self.allow_overlap)
         if self.janitor is not None:
             self.janitor()
+        current_admission = recheck_launch_admission(self.project_root, spec.spec_path, observation,
+            allow_overlap=self.allow_overlap)
         # The status checkpoint is deliberately written before creating the
         # worker.  A crash between these operations is visible and recoverable.
         worker_run_id = f"{self.run_id}-{spec.spec_id}"
-        self.status_store.update_state(
-            spec.spec_id, "in_progress", run_id=worker_run_id,
-            source="coordinator", note="parallel dispatch admitted",
-        )
+        from telemetry_state import settings
+        if settings(spec.spec_path.parent.parent)["in_progress_publication"] == "status-store":
+            kickoff = self.status_store.publish_in_progress(spec.spec_path, run_id=worker_run_id,
+                actor="coordinator", note="parallel dispatch admitted",
+                payload={'kickoff_preflight': observation})
+        else:
+            kickoff = self.status_store.update_state(spec.spec_id, "in_progress", run_id=worker_run_id,
+                source="coordinator", note="parallel dispatch admitted",
+                payload={'kickoff_preflight': observation})
+            publish_kickoff_status(self.project_root, spec.spec_path, observation,
+                store=self.status_store, run_id=worker_run_id, allow_overlap=self.allow_overlap)
+            from kickoff_preflight import commit_kickoff_status
+            observation = commit_kickoff_status(self.project_root, spec.spec_path,
+                observation, allow_overlap=self.allow_overlap)
+        import sys
+        # This is the actual durable run-start checkpoint; worker_started below
+        # remains the separately observed post-launch boundary.
+        if isinstance(kickoff, dict) and kickoff.get('created_at'):
+            from loop_events import open_run_log
+            install = spec.spec_path.parent.parent if spec.spec_path else self.project_root / '.nightshift'
+            try:
+                open_run_log(install, worker_run_id).emit('run.started', spec.spec_id,
+                    ts=kickoff['created_at'], source_event_id='status-checkpoint:' + str(kickoff['checkpoint_id']))
+            except (OSError, ValueError) as error:
+                print(f'warning: kickoff timing observation unavailable: {error}', file=sys.stderr)
         layer = ParallelLayer(0, [spec.spec_id], False, [])
         handle = fan_out(layer, self.repo_root, branch_prefix=f"nightshift/{self.run_id}")[0]
         handle.terminal_run_id = worker_run_id
         handle.canonical_spec_path = spec.spec_path
         handle.declared_touches = list(spec.touches)
-        handle.events_dir = handle.worktree_path / ".nightshift" / "runs" / worker_run_id / spec.spec_id / "events"
+        handle.kickoff_observation = observation
+        handle.board_observation = board_readback(spec.spec_path)
+        from telemetry_state import telemetry_path
+        canonical_install = spec.spec_path.parent.parent
+        event_install = canonical_install if settings(canonical_install)["telemetry"] == "state-dir" else handle.worktree_path / ".nightshift"
+        handle.events_dir = telemetry_path(event_install,
+            Path("runs") / worker_run_id / spec.spec_id / "events")
         handle.checkpoint_dir = handle.worktree_path / ".nightshift" / "runs" / worker_run_id / spec.spec_id / "checkpoints"
         if self.prepare is None:
             prepared = prepare_worktrees(
                 [handle], self.repo_root, local_config=load_local_config(self.project_root),
+                main_branch=str((self.config.get('git') or {}).get('main_branch', 'main')),
             )[0]
         else:
             prepared = self.prepare([handle], self.repo_root)[0]
@@ -448,8 +505,22 @@ class BoundedWorktreeDispatcher:
             self.status_store.update_state(
                 spec.spec_id, "pending", run_id=worker_run_id, source="coordinator",
                 note="worktree preparation failed; recoverable",
+                payload={'permissions': prepared.permission_status,
+                    'permission_records': prepared.local_config_results,
+                    'permission_report': prepared.local_config_report_path},
             )
             raise RuntimeError(f"unable to create worktree for {spec.spec_id}")
+        summary = permission_summary(prepared.local_config_results,
+            required=load_local_config(self.repo_root).get('required', True))
+        prepared.permission_status = summary['permissions']
+        if prepared.permission_status == 'refused':
+            raise KickoffRefused('kickoff_permissions_refused', summary)
+        prepared.heartbeat_path = str(seed_heartbeat(self.project_root, spec.spec_id, worker_run_id,
+            prepared.permission_status))
+        self.status_store.update_state(spec.spec_id, 'in_progress', run_id=worker_run_id,
+            source='coordinator', note='kickoff preflight read-back',
+            payload={'kickoff_preflight': observation, 'permissions': summary,
+                     'board_readback': prepared.board_observation, 'heartbeat_path': prepared.heartbeat_path})
         if self.admit_worker is not None:
             admission = self.admit_worker(spec.spec_id, prepared, worker_run_id)
             if not isinstance(admission, dict) or not admission.get("ok"):
@@ -458,8 +529,16 @@ class BoundedWorktreeDispatcher:
             prepared.integrity_receipt_path = admission.get("integrity_receipt_path")
             prepared.integrity_receipt_sha256 = admission.get("integrity_receipt_sha256")
             prepared.integrity_run_id = admission.get("integrity_run_id") or worker_run_id
+        # Recheck current global peers after worktree/admission preparation, immediately
+        # before the existing sole-owner harness callback. No earlier snapshot grants launch.
+        current_admission = recheck_launch_admission(self.project_root, spec.spec_path, observation,
+            allow_overlap=self.allow_overlap)
+        prepared.kickoff_observation = {**observation, 'launch_recheck': current_admission}
         worker = self.start_worker(spec.spec_id, prepared, worker_run_id)
         dispatched = DispatchedWorker(spec.spec_id, worker_run_id, prepared, worker)
+        from loop_events import open_run_log
+        install = spec.spec_path.parent.parent if spec.spec_path is not None else self.project_root / ".nightshift"
+        open_run_log(install, worker_run_id).emit("worker_started", spec.spec_id)
         self.active[spec.spec_id] = dispatched
         return dispatched
 
@@ -468,6 +547,9 @@ class BoundedWorktreeDispatcher:
             outcome = self.poll_worker(dispatched.worker)
             if outcome is None:
                 continue
+            from loop_events import open_run_log
+            install = dispatched.handle.canonical_spec_path.parent.parent if dispatched.handle.canonical_spec_path else self.project_root / ".nightshift"
+            open_run_log(install, dispatched.run_id).emit("worker_finished", spec_id)
             self.active.pop(spec_id)
             success = isinstance(outcome, dict) and outcome.get("status") == "success"
             if success and self.terminal_gate is not None:
@@ -1281,7 +1363,7 @@ class TrackedTerminalFrontmatterProjector:
     def _record_projection(
         self, handle: WorktreeHandle, run_id: str, decision: Dict[str, Any], *,
         phase: str, relative: str, before_sha256: str, expected_sha256: str,
-        base_head: str, trailers: str | None = None,
+        base_head: str, trailers: str | None = None, publication: dict | None = None,
     ) -> Dict[str, Any]:
         return self.status_store.record_terminal_projection_event(
             handle.spec_id, run_id, repo_root=self.repo_root, payload={
@@ -1294,31 +1376,32 @@ class TrackedTerminalFrontmatterProjector:
                 "before_sha256": before_sha256,
                 "expected_sha256": expected_sha256,
                 **({'terminal_trailers': trailers} if trailers is not None else {}),
+                **({'publication': publication} if publication is not None else {}),
             },
         )
 
     def _validate_projection_commit(
         self, *, relative: str, expected_sha256: str, base_head: str,
-        subject: str, trailers: str,
+        subject: str, trailers: str, revision: str = 'HEAD',
     ) -> None:
         status = subprocess.run(
             ["git", "status", "--porcelain", "--", relative],
             cwd=self.repo_root, capture_output=True, text=True,
         )
         head = subprocess.run(
-            ["git", "rev-parse", "HEAD^{commit}"], cwd=self.repo_root,
+            ["git", "rev-parse", f"{revision}^{{commit}}"], cwd=self.repo_root,
             capture_output=True, text=True,
         )
         parent = subprocess.run(
-            ["git", "rev-parse", "HEAD^1^{commit}"], cwd=self.repo_root,
+            ["git", "rev-parse", f"{revision}^1^{{commit}}"], cwd=self.repo_root,
             capture_output=True, text=True,
         )
         blob = subprocess.run(
-            ["git", "show", f"HEAD:{relative}"], cwd=self.repo_root,
+            ["git", "show", f"{revision}:{relative}"], cwd=self.repo_root,
             capture_output=True,
         )
         message = subprocess.run(
-            ["git", "log", "-1", "--pretty=%B"], cwd=self.repo_root,
+            ["git", "log", "-1", "--pretty=%B", revision], cwd=self.repo_root,
             capture_output=True, text=True,
         )
         rendered_message = message.stdout
@@ -1334,8 +1417,72 @@ class TrackedTerminalFrontmatterProjector:
             or message.returncode != 0
             or rendered_message.splitlines()[0:1] != [subject]
             or any(line not in rendered_message.splitlines() for line in trailers.splitlines())
+            or not terminal_disclosure_matches(trailers, rendered_message)
         ):
             raise RuntimeError("terminal frontmatter commit postcondition failed")
+
+    def _completed_ledger_successor(
+        self, handle: WorktreeHandle, decision: Dict[str, Any], history: List[Dict[str, Any]],
+        closure: Dict[str, bytes], *, base_head: str, subject: str, trailers: str,
+    ) -> bool:
+        """Replay an already completed closure across its single ledger commit.
+
+        This never appends a new completion receipt or authorizes delivery. The
+        durable completed receipt remains authoritative; arbitrary descendants,
+        changed closure bytes and incomplete projections retain the old refusal.
+        """
+        if not any(item['payload'].get('phase') == 'completed'
+                   and item['payload'].get('decision_id') == decision['decision_id']
+                   and 'completion_inputs' in item['payload'] for item in history):
+            return False
+        def git(*args):
+            return subprocess.run(['git', *args], cwd=self.repo_root,
+                                  capture_output=True, check=True).stdout
+        try:
+            message = git('log', '-1', '--pretty=%B').decode().splitlines()
+            if message[:1] != [f'chore: promote {handle.spec_id} test ledger']:
+                return False
+            def field(name):
+                values = [line[len(name) + 2:] for line in message if line.startswith(name + ': ')]
+                if len(values) != 1:
+                    raise ValueError('ambiguous ledger successor binding')
+                return values[0]
+            if field('Nightshift-Ledger-Decision') != str(decision['decision_id']):
+                return False
+            relative = field('Nightshift-Ledger-Path')
+            pure = PurePosixPath(relative)
+            if (pure.is_absolute() or '..' in pure.parts or pure.as_posix() != relative
+                    or not relative.endswith('.json') or relative in closure):
+                return False
+            if len(git('rev-list', '--parents', '-n', '1', 'HEAD').decode().split()) != 2:
+                return False
+            if git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').decode().splitlines() != [relative]:
+                return False
+            if git('status', '--porcelain', '--', ':(literal)' + relative).strip():
+                return False
+            from verification_report import verify_record
+            record = json.loads(git('show', f'HEAD:{relative}'))
+            if verify_record(record) or record['receipt_digest'] != field('Nightshift-Ledger-Receipt'):
+                return False
+            for name, data in closure.items():
+                target = self.repo_root / name
+                cursor = self.repo_root
+                for member in PurePosixPath(name).parts:
+                    cursor /= member
+                    if cursor.is_symlink():
+                        return False
+                if (not target.is_file() or target.read_bytes() != data
+                        or git('show', f'HEAD^1:{name}') != data
+                        or git('show', f'HEAD:{name}') != data
+                        or git('status', '--porcelain', '--', ':(literal)' + name).strip()):
+                    return False
+            relative_spec = Path(handle.canonical_spec_path).resolve().relative_to(self.repo_root).as_posix()
+            self._validate_projection_commit(relative=relative_spec,
+                expected_sha256=hashlib.sha256(closure[relative_spec]).hexdigest(),
+                base_head=base_head, subject=subject, trailers=trailers, revision='HEAD^1')
+            return True
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, RuntimeError):
+            return False
 
     def validate(self, handle: WorktreeHandle) -> Path:
         path = Path(handle.canonical_spec_path).resolve() if handle.canonical_spec_path else None
@@ -1360,14 +1507,199 @@ class TrackedTerminalFrontmatterProjector:
             raise ValueError("canonical spec path is not tracked")
         return path
 
+    @contextmanager
+    def _unchecked_recovery_lock(self):
+        """Serialize recovery/cleanup callers in this repository; fail closed."""
+        common = Path(self.repository_identity['repo_common_dir'])
+        fd = os.open(common / 'nightshift-unchecked-le-recovery.lock',
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                raise StatusStoreError('unchecked LE recovery lock ownership invalid')
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise StatusStoreError('unchecked LE recovery busy; retry the same public request') from error
+            yield
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _unchecked_recovery_handle(owner):
+        values = dict(owner)
+        for key in ('worktree_path', 'events_dir', 'checkpoint_dir', 'canonical_spec_path'):
+            values[key] = Path(values[key])
+        return WorktreeHandle(**values)
+
+    def _unchecked_recovery_owner(self, handle, decision, retained=None):
+        """Bind cleanup/restart identity to the actual originally admitted worker."""
+        keys = ('spec_id', 'worktree_path', 'branch_name', 'events_dir', 'checkpoint_dir',
+                'integrity_receipt_path', 'integrity_receipt_sha256', 'integrity_run_id',
+                'terminal_run_id', 'canonical_spec_path', 'verified_revision')
+        owner = {key: str(value) if isinstance(value, Path) else value
+                 for key in keys for value in [getattr(handle, key)]}
+        if retained is not None and owner != retained:
+            raise StatusStoreError('unchecked LE recovery original worker owner changed')
+        _assert_handle_ownership_if_present(handle, self.repo_root)
+        if not handle.worktree_path.exists():
+            history = self.status_store.get_terminal_projection_history(handle.spec_id, handle.terminal_run_id)
+            if retained is None or not any(row['payload'].get('event') == 'terminal_frontmatter_unchecked_le_recovery'
+                and row['payload'].get('phase') == 'metadata_completed' for row in history):
+                raise StatusStoreError('unchecked LE recovery original worker is missing before completion')
+            return owner
+        def git(*args):
+            return subprocess.run(['git', *args], cwd=handle.worktree_path,
+                capture_output=True, text=True, check=True).stdout.strip()
+        if (git('symbolic-ref', '--short', 'HEAD') != handle.branch_name
+            or git('rev-parse', 'HEAD') != handle.verified_revision
+            or handle.verified_revision != decision['payload']['completion_evidence']['candidate_revision']):
+            raise StatusStoreError('unchecked LE recovery original worker candidate changed')
+        import managed_payload_provenance as mpi
+        relative = Path(handle.canonical_spec_path).resolve().relative_to(self.repo_root).as_posix()
+        install = (handle.worktree_path / relative).parent.parent
+        receipt, _ = mpi._load_receipt(install, handle.integrity_receipt_path, handle.integrity_receipt_sha256)
+        binding = mpi._git_binding(install)
+        identity = {'project_sha256': binding['git_common_dir_sha256'],
+                    'run_sha256': mpi._digest_text(handle.integrity_run_id or handle.terminal_run_id),
+                    'spec_sha256': mpi._digest_text(handle.spec_id)}
+        if receipt['binding'] != binding or receipt['identity'] != identity:
+            raise StatusStoreError('unchecked LE recovery original admission receipt changed')
+        return owner
+
+    def recover_unchecked_le(self, handle, decision, request):
+        """Apply one original-acceptance-derived closure under the queue lock."""
+        from spec_artifacts import (derive_terminal_unchecked_le_recovery,
+                                    validate_unchecked_le_recovery_worktree)
+        path = self.validate(handle)
+        relative = path.relative_to(self.repo_root).as_posix()
+        run_id = handle.terminal_run_id or handle.integrity_run_id
+        durable = self.status_store.get_terminal_decision(handle.spec_id, run_id)
+        state = self.status_store.get_state(handle.spec_id)
+        if (durable != decision or state is None or state.get('run_id') != run_id
+            or state.get('status') != 'done'
+            or state.get('payload', {}).get('terminal_decision_id') != decision.get('decision_id')
+            or handle.verified_revision != (decision.get('payload', {}).get('completion_evidence') or {}).get('candidate_revision')):
+            raise StatusStoreError('unchecked LE recovery durable/handle candidate identity mismatch')
+        from lifecycle import validate_delivery_closeout
+        validate_delivery_closeout(path, store=self.status_store, delivery_run_id=run_id,
+                                  terminal_decision_id=decision['decision_id'])
+        history = self.status_store.get_terminal_projection_history(handle.spec_id, run_id)
+        original = next((row for row in history if row['event_id'] == request.get('original_failure_event_id')), None)
+        event = 'terminal_frontmatter_unchecked_le_recovery'
+        if original is None or any(row['payload'].get('phase') != 'pending' and row['payload'].get('event') != event for row in history):
+            raise StatusStoreError('unchecked LE recovery requires real refusal before any started receipt')
+        closure, trailers, binding = derive_terminal_unchecked_le_recovery(
+            self.repo_root, handle.spec_id, run_id, decision, original, relative, request)
+        links = [row['payload'] for row in history if row['payload'].get('event') == event]
+        owner = self._unchecked_recovery_owner(handle, decision, links[0].get('owner') if links else None)
+        hashes = {name: hashlib.sha256(data).hexdigest() for name, data in closure.items()}
+        rendered = '\n'.join(trailers)
+        from status_store import _json_dumps
+        decision_hash = hashlib.sha256(_json_dumps(decision).encode()).hexdigest()
+        if any(row.get('request') != request or row.get('binding') != binding
+               or row.get('closure_sha256') != hashes or row.get('terminal_trailers') != rendered
+               or row.get('owner') != owner or row.get('decision_sha256') != decision_hash for row in links):
+            raise StatusStoreError('unchecked LE recovery conflicting sealed target')
+        def git(*args, check=True):
+            return subprocess.run(['git', *args], cwd=self.repo_root, capture_output=True, check=check)
+        base = binding['recovery_base_head']
+        head = git('rev-parse', 'HEAD').stdout.decode().strip()
+        subject = f'chore: mark {handle.spec_id} done'
+        if head != base:
+            if not links:
+                raise StatusStoreError('unchecked LE recovery HEAD moved before seal')
+            completed = next((row for row in links if row['phase'] == 'metadata_completed'), None)
+            revision = completed['commit_revision'] if completed else head
+            if git('merge-base', '--is-ancestor', revision, head, check=False).returncode:
+                raise StatusStoreError('unchecked LE recovery completed revision is not current ancestry')
+            self._validate_projection_commit(relative=relative, expected_sha256=hashes[relative],
+                base_head=base, subject=subject, trailers=rendered, revision=revision)
+            if set(git('diff-tree', '--no-commit-id', '--name-only', '-r', revision).stdout.decode().splitlines()) != set(closure):
+                raise StatusStoreError('unchecked LE recovery commit changed unrelated paths')
+            for name, data in closure.items():
+                if (git('show', revision + ':' + name).stdout != data or git('show', 'HEAD:' + name).stdout != data
+                    or (self.repo_root / name).read_bytes() != data):
+                    raise StatusStoreError('unchecked LE recovery completed closure drift')
+            validate_unchecked_le_recovery_worktree(self.repo_root, binding, closure, sealed=True)
+            if completed is None:
+                self.status_store.record_terminal_unchecked_le_recovery_event(handle.spec_id, run_id,
+                    repo_root=self.repo_root, relative=relative, request=request, phase='metadata_completed', owner=owner)
+            return
+        validate_unchecked_le_recovery_worktree(self.repo_root, binding, closure, sealed=bool(links))
+        if not links:
+            self.status_store.record_terminal_unchecked_le_recovery_event(handle.spec_id, run_id,
+                repo_root=self.repo_root, relative=relative, request=request, phase='metadata_started', owner=owner)
+        if git('rev-parse', 'HEAD').stdout.decode().strip() != base:
+            raise StatusStoreError('unchecked LE recovery HEAD moved before write')
+        validate_unchecked_le_recovery_worktree(self.repo_root, binding, closure, sealed=True)
+        for name, data in closure.items():
+            # Keep custody of every directory FD; a swapped parent cannot redirect
+            # the write through a symlink after the prewrite observation.
+            directory = os.open(self.repo_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                parts = PurePosixPath(name).parts
+                for part in parts[:-1]:
+                    try:
+                        os.mkdir(part, dir_fd=directory)
+                    except FileExistsError:
+                        pass
+                    child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                    os.close(directory)
+                    directory = child
+                old = git('show', base + ':' + name, check=False)
+                before = old.stdout if old.returncode == 0 else b''
+                fd = os.open(parts[-1], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                        raise StatusStoreError('unchecked LE recovery file ownership changed')
+                    with os.fdopen(os.dup(fd), 'rb') as stream:
+                        observed = stream.read(max(len(before), len(data)) + 1)
+                    if observed not in (before, data):
+                        raise StatusStoreError('unchecked LE recovery file changed before owned write')
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    os.ftruncate(fd, 0)
+                    with os.fdopen(os.dup(fd), 'wb') as stream:
+                        stream.write(data); stream.flush(); os.fsync(stream.fileno())
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(directory)
+        if self.after_write is not None:
+            self.after_write(handle, decision)
+        recomputed = derive_terminal_unchecked_le_recovery(
+            self.repo_root, handle.spec_id, run_id, decision, original, relative, request)
+        if recomputed != (closure, trailers, binding):
+            raise StatusStoreError('unchecked LE recovery authority/closure drift before commit')
+        validate_unchecked_le_recovery_worktree(self.repo_root, binding, closure, sealed=True)
+        git('add', '--', *closure)
+        if git('rev-parse', 'HEAD').stdout.decode().strip() != base:
+            raise StatusStoreError('unchecked LE recovery HEAD moved before commit')
+        command = ['git', 'commit', '--only', '-m', subject, '-m', rendered, '--', *closure]
+        commit = self.commit_runner(command) if self.commit_runner else subprocess.run(
+            command, cwd=self.repo_root, capture_output=True, text=True)
+        if commit.returncode:
+            raise RuntimeError('unchecked LE recovery ordinary commit refused: ' + (commit.stderr or commit.stdout).strip())
+        self._validate_projection_commit(relative=relative, expected_sha256=hashes[relative],
+            base_head=base, subject=subject, trailers=rendered)
+        if self.after_commit is not None:
+            self.after_commit(handle, decision)
+        self.status_store.record_terminal_unchecked_le_recovery_event(handle.spec_id, run_id,
+            repo_root=self.repo_root, relative=relative, request=request, phase='metadata_completed', owner=owner)
+
     def recover_metadata(
         self, handle: WorktreeHandle, decision: Dict[str, Any], request: Dict[str, Any],
     ) -> None:
         """Resume one explicit, receipt-bound completion metadata closure."""
         from spec_artifacts import derive_terminal_metadata_recovery
 
-        self.validate(handle)
+        path = self.validate(handle)
         run_id = handle.terminal_run_id or handle.integrity_run_id
+        if decision.get("decision") == "done":
+            from lifecycle import validate_delivery_closeout
+            validate_delivery_closeout(path, store=self.status_store, delivery_run_id=run_id,
+                                      terminal_decision_id=decision.get("decision_id"))
         durable = self.status_store.get_terminal_decision(handle.spec_id, run_id)
         state = self.status_store.get_state(handle.spec_id)
         if (durable != decision or state is None or state.get("run_id") != run_id
@@ -1399,6 +1731,7 @@ class TrackedTerminalFrontmatterProjector:
             blocker_class="none", blocker_scope="none", unblock_attempts=0,
             unblock_limit=1, parent_tool_calls=1, resolution_kind="verifier-dispatched",
             model="coordinator",
+            evidence_schema='legacy',
         ))
         if 'terminal_trailers' in receipt:
             trailers = receipt['terminal_trailers']
@@ -1503,8 +1836,31 @@ class TrackedTerminalFrontmatterProjector:
         else:
             raise StatusStoreError('pending terminal projection: parent completion inputs missing; '
                                    'supply bounded parent inputs and retry queue.recover_terminal_projection(handle)')
+        from telemetry_state import capture_close_publication, validate_close_publication
+        if original is None:
+            publication = capture_close_publication(self.repo_root, path, handle.spec_id, run_id, self.status_store)
+            if publication is not None:
+                if 'publication' in inputs:
+                    raise StatusStoreError('parent input must not nominate publication snapshots')
+                inputs = {**inputs, 'publication': publication}
         closure, trailer_lines = derive_terminal_first_projection(
-            self.repo_root, handle.spec_id, run_id, decision, relative, base_head, inputs)
+            self.repo_root, handle.spec_id, run_id, decision, relative, base_head, inputs,
+            publication_store=self.status_store)
+        telemetry_closure, history_trailers = ({}, [])
+        if 'publication' in inputs:
+            telemetry_closure, history_trailers = validate_close_publication(
+                self.repo_root, relative, handle.spec_id, run_id, inputs['publication'], self.status_store)
+        if original is not None:
+            # The retained parent receipt, never today's release/global clock,
+            # selects an in-flight commit's original message contract. Receipts
+            # predating this field retain their eleven-line schema; attested
+            # claims cannot be downgraded to that legacy contract.
+            from spec_artifacts import ArtifactError, retained_terminal_projection_trailers
+            try:
+                trailer_lines = retained_terminal_projection_trailers(
+                    inputs, original['payload'], history_trailers)
+            except ArtifactError as error:
+                raise StatusStoreError(str(error)) from error
         hashes = {name: hashlib.sha256(data).hexdigest() for name, data in closure.items()}
         before = subprocess.run(['git', 'show', f'{base_head}:{relative}'], cwd=self.repo_root,
                                 capture_output=True, check=True).stdout
@@ -1513,7 +1869,9 @@ class TrackedTerminalFrontmatterProjector:
                    'spec_path': relative, **self.repository_identity,
                    'base_head': base_head, 'before_sha256': hashlib.sha256(before).hexdigest(),
                    'expected_sha256': hashes[relative], 'completion_inputs': inputs,
-                   'closure_sha256': hashes}
+                   'closure_sha256': hashes,
+                   **({'terminal_trailers': '\n'.join(trailer_lines)} if original is None
+                      or 'terminal_trailers' in original['payload'] else {})}
         if original and original['payload'] != receipt:
             raise StatusStoreError('first projection immutable closure/input mismatch')
         subject = f'chore: mark {handle.spec_id} done'
@@ -1521,8 +1879,14 @@ class TrackedTerminalFrontmatterProjector:
         if head != base_head:
             if original is None:
                 raise StatusStoreError('first projection base HEAD changed')
+            if self._completed_ledger_successor(handle, decision, history, closure,
+                    base_head=base_head, subject=subject, trailers=trailers):
+                return
             self._validate_projection_commit(relative=relative, expected_sha256=hashes[relative],
                 base_head=base_head, subject=subject, trailers=trailers)
+            if 'publication' in inputs:
+                from telemetry_state import record_observed_terminal
+                record_observed_terminal(self.repo_root, path.parent.parent, handle.spec_id, run_id)
             self.status_store.record_terminal_projection_event(
                 handle.spec_id, run_id, repo_root=self.repo_root,
                 payload={**receipt, 'phase': 'completed'})
@@ -1542,7 +1906,7 @@ class TrackedTerminalFrontmatterProjector:
             current = target.read_bytes() if target.is_file() else None
             indexed = subprocess.run(['git', 'show', f':{name}'], cwd=self.repo_root, capture_output=True)
             index_bytes = indexed.stdout if indexed.returncode == 0 else None
-            allowed = [base_bytes, data] if original else [base_bytes]
+            allowed = [base_bytes, data] if original or name in telemetry_closure else [base_bytes]
             if target.is_symlink() or current not in allowed or index_bytes not in allowed:
                 raise StatusStoreError(f'first projection closure has unowned bytes or index: {name}')
         if original is None:
@@ -1570,6 +1934,9 @@ class TrackedTerminalFrontmatterProjector:
                                    (commit.stderr or commit.stdout).strip())
             self._validate_projection_commit(relative=relative, expected_sha256=hashes[relative],
                 base_head=base_head, subject=subject, trailers=trailers)
+            if 'publication' in inputs:
+                from telemetry_state import record_observed_terminal
+                record_observed_terminal(self.repo_root, path.parent.parent, handle.spec_id, run_id)
             if self.after_commit is not None:
                 self.after_commit(handle, decision)
             self.status_store.record_terminal_projection_event(handle.spec_id, run_id,
@@ -1584,6 +1951,19 @@ class TrackedTerminalFrontmatterProjector:
 
         path = self.validate(handle)
         run_id = handle.terminal_run_id or handle.integrity_run_id
+        if decision.get("decision") == "done":
+            from lifecycle import validate_delivery_closeout
+            validate_delivery_closeout(path, store=self.status_store, delivery_run_id=run_id,
+                                      terminal_decision_id=decision.get("decision_id"))
+        unchecked = [item['payload'] for item in self.status_store.get_terminal_projection_history(handle.spec_id, run_id)
+                     if item['payload'].get('event') == 'terminal_frontmatter_unchecked_le_recovery']
+        if unchecked:
+            # Replay the new route's own actual seal; never manufacture an old Started.
+            original_handle = self._unchecked_recovery_handle(unchecked[0]['owner'])
+            SerializedIntegrationQueue(repo_root=self.repo_root, status_store=self.status_store,
+                terminal_frontmatter_projector=self).recover_terminal_projection(
+                    original_handle, unchecked_le_recovery=unchecked[0]['request'])
+            return
         metadata_links = [item for item in self.status_store.get_terminal_projection_history(handle.spec_id, run_id)
                           if item["payload"].get("event") == "terminal_frontmatter_metadata_recovery"]
         if metadata_links:
@@ -1592,7 +1972,7 @@ class TrackedTerminalFrontmatterProjector:
         durable = self.status_store.get_terminal_decision(handle.spec_id, run_id)
         state = self.status_store.get_state(handle.spec_id)
         if (
-            durable is None or durable.get("decision_id") != decision.get("decision_id")
+            durable is None or durable != decision
             or state is None or state.get("status") != decision.get("decision")
             or state.get("run_id") != run_id
             or (state.get("payload") or {}).get("terminal_decision_id")
@@ -1633,19 +2013,22 @@ class TrackedTerminalFrontmatterProjector:
                     "done frontmatter projection lacks parent-accepted completion evidence"
                 )
             actual = completion.get('evidence_values') or {}
-            from record_metrics import verdict_evidence
+            from record_metrics import verdict_evidence, verdict_attested_acs
             verifier, acs = verdict_evidence(completion.get('verifier'))
+            attested = verdict_attested_acs(completion.get('verifier'))
             evidence = (actual.get('report', 'unknown'), actual.get('tests', 'unknown'),
                         actual.get('code', 'unknown'), acs, verifier)
             blocker_class, blocker_scope, resolution = "none", "none", "verifier-dispatched"
         else:
             evidence = ("unknown", "unknown", "unknown", "unknown", "unknown")
+            attested = 'none'
             blocker_class, blocker_scope, resolution = "integration", "spec", "blocked"
         trailers = "\n".join(render_terminal_trailers(
             report=evidence[0], tests=evidence[1], code=evidence[2], acs=evidence[3],
             verifier=evidence[4], blocker_class=blocker_class, blocker_scope=blocker_scope,
             unblock_attempts=0, unblock_limit=1, parent_tool_calls='unavailable',
             resolution_kind=resolution, model="coordinator",
+            attested=attested,
         ))
         subject = f"chore: mark {handle.spec_id} {terminal}"
         current = parse_spec_file(path).frontmatter.get("status")
@@ -1664,6 +2047,15 @@ class TrackedTerminalFrontmatterProjector:
             handle.spec_id, run_id,
         )
         latest_payload = history[-1]["payload"] if history else None
+        from telemetry_state import capture_close_publication, validate_close_publication
+        publication = (latest_payload or {}).get('publication')
+        if publication is None and not any(item['payload'].get('phase') == 'started' for item in history):
+            publication = capture_close_publication(self.repo_root, path, handle.spec_id, run_id, self.status_store)
+        telemetry_closure, history_trailers = ({}, [])
+        if publication is not None:
+            telemetry_closure, history_trailers = validate_close_publication(
+                self.repo_root, relative, handle.spec_id, run_id, publication, self.status_store)
+            trailers += "\n" + "\n".join(history_trailers)
         if isinstance(latest_payload, dict):
             if 'terminal_trailers' in latest_payload:
                 trailers = latest_payload['terminal_trailers']
@@ -1674,7 +2066,7 @@ class TrackedTerminalFrontmatterProjector:
                     report=old[0], tests=old[1], code=old[2], acs=old[3], verifier=old[4],
                     blocker_class=blocker_class, blocker_scope=blocker_scope,
                     unblock_attempts=0, unblock_limit=1, parent_tool_calls=1,
-                    resolution_kind=resolution, model='coordinator'))
+                    resolution_kind=resolution, model='coordinator', evidence_schema='legacy'))
         active_receipt = (
             latest_payload
             if isinstance(latest_payload, dict) and latest_payload.get("phase") == "started"
@@ -1719,19 +2111,22 @@ class TrackedTerminalFrontmatterProjector:
                     base_head=str(latest_payload.get("base_head") or ""),
                     subject=subject, trailers=trailers,
                 )
+                if publication is not None:
+                    from telemetry_state import record_observed_terminal
+                    record_observed_terminal(self.repo_root, path.parent.parent, handle.spec_id, run_id)
                 self._record_projection(
                     handle, run_id, decision, phase="completed", relative=relative,
                     before_sha256=str(latest_payload.get("before_sha256") or ""),
                     expected_sha256=current_sha256,
                     base_head=str(latest_payload.get("base_head") or ""),
-                    trailers=trailers,
+                    trailers=trailers, publication=publication,
                 )
             return
         if not owned_dirty:
             self._record_projection(
                 handle, run_id, decision, phase="started", relative=relative,
                 before_sha256=before_sha256, expected_sha256=expected_sha256,
-                base_head=base_head, trailers=trailers,
+                base_head=base_head, trailers=trailers, publication=publication,
             )
         if current != decision["decision"]:
             write_spec_frontmatter(
@@ -1741,10 +2136,17 @@ class TrackedTerminalFrontmatterProjector:
                 raise StatusStoreError("terminal projection output differs from durable receipt")
             if self.after_write is not None:
                 self.after_write(handle, decision)
+        for name, data in telemetry_closure.items():
+            target = self.repo_root / name
+            if not target.is_file() or target.read_bytes() != data:
+                raise StatusStoreError('frozen telemetry changed before legacy terminal commit')
+        if telemetry_closure:
+            subprocess.run(['git', 'add', '--', *telemetry_closure], cwd=self.repo_root,
+                           capture_output=True, text=True, check=True)
         command = [
             "git", "commit", "--only", "-m",
             subject, "-m", trailers,
-            "--", relative,
+            "--", relative, *telemetry_closure,
         ]
         if current_head != base_head:
             raise RuntimeError("terminal projection base HEAD changed before commit")
@@ -1765,6 +2167,9 @@ class TrackedTerminalFrontmatterProjector:
             base_head=base_head, subject=subject,
             trailers=trailers,
         )
+        if publication is not None:
+            from telemetry_state import record_observed_terminal
+            record_observed_terminal(self.repo_root, path.parent.parent, handle.spec_id, run_id)
         if self.after_commit is not None:
             self.after_commit(handle, decision)
         self._record_projection(
@@ -1775,7 +2180,7 @@ class TrackedTerminalFrontmatterProjector:
                 else current_sha256
             ),
             expected_sha256=expected_sha256,
-            base_head=base_head, trailers=trailers,
+            base_head=base_head, trailers=trailers, publication=publication,
         )
 
 
@@ -1828,6 +2233,19 @@ def normalise_selfspec_checkboxes(body: bytes) -> tuple[bytes, set[str]]:
     return b"".join(result), checked
 
 
+# BUG-NS-KIT-357: keys the StatusStore records itself and refuses from callers
+# (status_store.update_state). Revert attempts are in_progress checkpoints, so a stored
+# one can carry them; replaying it drops them, so the store keeps its own recorded value
+# and its guard stays strict. (Merge attempts live in merge_attempt_events, outside the
+# checkpoint guard, and never carry them.)
+_STORE_RECORDED_ATTEMPT_KEYS = frozenset({"formal_only_range_start", "completion_admission"})
+
+
+def _replayable_attempt(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """A stored attempt's payload without the store-recorded keys, for replay."""
+    return {key: value for key, value in payload.items() if key not in _STORE_RECORDED_ATTEMPT_KEYS}
+
+
 class SerializedIntegrationQueue:
     """Coordinator-only queue that integrates one completed worktree at a time.
 
@@ -1851,6 +2269,7 @@ class SerializedIntegrationQueue:
         release_surface_lease: Optional[ReleaseSurfaceLease] = None,
         after_terminal_decision: Optional[Callable[[WorktreeHandle, Dict[str, Any]], None]] = None,
         after_terminal_status: Optional[Callable[[WorktreeHandle, Dict[str, Any]], None]] = None,
+        after_integration_success: Optional[Callable[[WorktreeHandle, Dict[str, Any]], None]] = None,
         after_revert_attempt: Optional[Callable[[WorktreeHandle, Dict[str, Any]], None]] = None,
         after_revert_command: Optional[Callable[[WorktreeHandle, Dict[str, Any]], None]] = None,
         revert_runner: Optional[Callable[[WorktreeHandle], subprocess.CompletedProcess[str]]] = None,
@@ -1900,6 +2319,7 @@ class SerializedIntegrationQueue:
         # hook cannot choose or mutate the decision.
         self.after_terminal_decision = after_terminal_decision
         self.after_terminal_status = after_terminal_status
+        self.after_integration_success = after_integration_success
         self.after_revert_attempt = after_revert_attempt
         self.after_revert_command = after_revert_command
         self.revert_runner = revert_runner
@@ -2005,9 +2425,15 @@ class SerializedIntegrationQueue:
             prior = _read_keyed_queue_record(
                 self.evidence_path, operation_key, operation_digest
             )
+            if prior is not None and prior.get("phase") == "terminal":
+                retained = _queue_result_from_record(prior)
+                if not _retryable_authorization_wait(retained, materialized[0]):
+                    return retained
+                # The report finished observing a wait, not the integration.
+                # Re-enter every current owner/identity/integrity/approval gate
+                # under the same operation key; no Git effect is replayed here.
+                prior = None
             if prior is not None:
-                if prior.get("phase") == "terminal":
-                    return _queue_result_from_record(prior)
                 if prior.get("phase") != "prepared":
                     raise ValueError("durable integration queue phase is invalid")
                 prepared = prior
@@ -2848,7 +3274,7 @@ class SerializedIntegrationQueue:
         ):
             reconciled = self.status_store.record_revert_attempt(
                 handle.spec_id, run_id, payload={
-                    **payload,
+                    **_replayable_attempt(payload),
                     "outcome": "succeeded",
                     "reason_code": "NS-INTEGRATION-REVERT-SUCCEEDED-RECONCILED",
                     "main_after": current,
@@ -3520,6 +3946,14 @@ class SerializedIntegrationQueue:
         attempts = 0
         while True:
             integration_ref = handle.verified_revision or handle.branch_name
+            # SPEC-NS-KIT-271 (verifier F5): re-run the known-limitation hold on every
+            # iteration, so an in-queue repair cannot merge catalog authority events.
+            from known_limitations import candidate_authority_at
+            if candidate_authority_at(self.repo_root, self.main_branch, integration_ref):
+                result.held.append(handle.spec_id)
+                result.decisions.append(QueueDecision(handle.spec_id, "held", before, self._head(), observed,
+                                                      "known_limitations_candidate_authority_edit", **evidence))
+                return False
             if self.authorization_gate is not None:
                 # SPEC-294 R3 (Q3/Q4): re-resolve on every loop iteration
                 # against the *current* candidate ref -- a repair commit
@@ -3715,10 +4149,28 @@ class SerializedIntegrationQueue:
             if invoke_crash_hook and self.after_terminal_status is not None:
                 self.after_terminal_status(handle, decision)
         self.terminal_frontmatter_projector.project(handle, decision)
+        if status == 'done' and self.after_integration_success is not None:
+            self.after_integration_success(handle, decision)
 
     def recover_terminal_projection(
         self, handle: WorktreeHandle, *, record_evidence: bool = True,
         metadata_recovery: Dict[str, Any] | None = None,
+        unchecked_le_recovery: Dict[str, Any] | None = None,
+    ) -> str | None:
+        """Supported sole-queue recovery; unchecked authority never comes from caller checkboxes."""
+        if unchecked_le_recovery is None:
+            return self._recover_terminal_projection(handle, record_evidence=record_evidence,
+                metadata_recovery=metadata_recovery)
+        if metadata_recovery is not None:
+            raise StatusStoreError('choose one terminal metadata recovery route')
+        with self.terminal_frontmatter_projector._unchecked_recovery_lock():
+            return self._recover_terminal_projection(handle, record_evidence=record_evidence,
+                unchecked_le_recovery=unchecked_le_recovery)
+
+    def _recover_terminal_projection(
+        self, handle: WorktreeHandle, *, record_evidence: bool = True,
+        metadata_recovery: Dict[str, Any] | None = None,
+        unchecked_le_recovery: Dict[str, Any] | None = None,
     ) -> str | None:
         """Resume a persisted choice without allowing recovery to choose anew."""
         if self.status_store is None:
@@ -3737,7 +4189,9 @@ class SerializedIntegrationQueue:
             or not all(isinstance(path, str) for path in declared)
         ):
             raise ValueError("terminal decision surface evidence is missing or invalid")
-        if metadata_recovery is not None:
+        if unchecked_le_recovery is not None:
+            self.terminal_frontmatter_projector.recover_unchecked_le(handle, decision, unchecked_le_recovery)
+        elif metadata_recovery is not None:
             self.terminal_frontmatter_projector.recover_metadata(handle, decision, metadata_recovery)
         else:
             self._project_terminal_status(
@@ -3747,6 +4201,8 @@ class SerializedIntegrationQueue:
             )
         cleanup: CleanupResult | None = None
         if decision["decision"] == "done":
+            if metadata_recovery is not None and self.after_integration_success is not None:
+                self.after_integration_success(handle, decision)
             self._accepted_files.update(observed)
             self._accepted_declared.update(declared)
             handle.status = "accepted"
@@ -3898,6 +4354,21 @@ def _write_queue_record(output_path: Path, operation: Dict[str, Any]) -> None:
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def _retryable_authorization_wait(result: IntegrationQueueResult, handle: WorktreeHandle) -> bool:
+    """Only an exact, effect-free authorization observation is a resumable wait."""
+    if (result.accepted or result.reverted or result.integrity_failures
+            or result.held != [handle.spec_id] or len(result.decisions) != 1):
+        return False
+    decision = result.decisions[0]
+    return (decision.spec_id == handle.spec_id
+        and decision.outcome == "held" and decision.overlap_kind == "authorization_required"
+        and bool(handle.verified_revision)
+        and decision.candidate_sha == decision.applied_revision == handle.verified_revision
+        and bool(decision.main_before) and decision.main_before == decision.main_after
+        and decision.merge_attempt_id is None and decision.merge_outcome == "not_attempted"
+        and decision.revert_attempt_id is None and decision.revert_outcome == "not_attempted")
 
 
 def _read_keyed_queue_record(
@@ -4391,6 +4862,7 @@ def prepare_worktrees(
     repo_root: Path,
     *,
     local_config: Optional[dict] = None,
+    main_branch: str = 'main',
 ) -> List[WorktreeHandle]:
     """
     Create actual git worktrees for each handle.
@@ -4406,6 +4878,24 @@ def prepare_worktrees(
     Returns:
         Updated handles with status reflecting creation outcome.
     """
+    # Validate every handle before creating any worktree. The dispatcher has
+    # already published its exact owned status bytes; retain the original
+    # parent capture rather than claiming that checkout is clean again.
+    if not handles:
+        clean_main(repo_root, main_branch=main_branch)
+    for handle in handles:
+        original = handle.kickoff_observation
+        if original:
+            if (not isinstance(original, dict) or handle.canonical_spec_path is None
+                    or original.get('spec_id') != handle.spec_id
+                    or original.get('main_branch') != main_branch):
+                raise KickoffRefused('kickoff_original_admission_required')
+            recheck_launch_admission(repo_root, handle.canonical_spec_path, original,
+                allow_overlap=original.get('allow_overlap', False))
+        else:
+            # Public/manual callers without an issued capture retain the
+            # unconditional clean-main refusal; labels grant no exception.
+            clean_main(repo_root, main_branch=main_branch)
     for handle in handles:
         try:
             wt_path_str = str(handle.worktree_path)
@@ -4438,7 +4928,14 @@ def prepare_worktrees(
             assert_worktree_owner(repo_root, handle.worktree_path)
 
             settings = load_local_config(repo_root) if local_config is None else local_config
-            handle.local_config_results = copy_local_config(repo_root, handle.worktree_path, config=settings)
+            try:
+                permission = prepare_worktree_permissions(repo_root, handle.worktree_path, config=settings)
+                handle.local_config_results = permission['records']
+                handle.permission_status = permission['permissions']
+            except KickoffRefused as refusal:
+                handle.local_config_results = refusal.observation.get('records', [])
+                handle.permission_status = 'refused'
+                handle.status = 'failed'
 
             # Create events and checkpoint directories
             handle.events_dir.mkdir(parents=True, exist_ok=True)

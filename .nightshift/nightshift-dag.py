@@ -179,6 +179,7 @@ class SpecFrontmatter:
     nfrs: List[str] = field(default_factory=list)
     type: str = "feature"  # main, feature, bugfix, refactor, chore, nfr, eval
     status: str = "draft"
+    closure: Dict[str, Any] = field(default_factory=dict)
     priority: int = 1
     children: List[str] = field(default_factory=list)
     implementation_order: List[str] = field(default_factory=list)
@@ -323,6 +324,20 @@ class DAGBuilder:
                     self.specs[frontmatter.id] = frontmatter
             except ValueError as e:
                 raise ValueError(f"Error parsing {spec_file.name}: {e}")
+        # Only supported transitions may leave a durable closure; edited files
+        # must not place a closed card back into a dispatchable frontier.
+        import status_store
+        states = status_store.read_durable_states_readonly(
+            status_store.default_db_path_for_specs_dir(self.specs_dir), list(self.specs))
+        for spec_id, spec in self.specs.items():
+            state = states.get(spec_id)
+            if state and state.get("status") == "closed":
+                spec.status = "closed"
+                spec.closure = (state.get("payload") or {}).get("closure") or {}
+            if spec.status == "closed":
+                import lifecycle
+                self.qualified_dependency_details[spec_id] = lifecycle.closed_dependency_reason(
+                    spec_id, {"closure": spec.closure})
         self.local_spec_ids = set(self.specs)
         # ``after:`` is intentionally a same-project graph edge.  Never scan a
         # registry for it: a duplicate flat ID in another project must not make
@@ -381,6 +396,10 @@ class DAGBuilder:
             raise ValueError("Missing required field: id")
 
         requires_specs, requires_specs_error = _parse_requires_specs_text(yaml_text)
+        try:
+            closure = (yaml.safe_load(yaml_text) or {}).get("closure") or {}
+        except (yaml.YAMLError, AttributeError):
+            closure = {}
         return SpecFrontmatter(
             id=spec_id,
             parent=data.get("parent"),
@@ -388,6 +407,7 @@ class DAGBuilder:
             nfrs=data.get("nfrs", []),
             type=data.get("type", "feature"),
             status=data.get("status", "draft"),
+            closure=closure,
             priority=int(data.get("priority", 1)),
             children=data.get("children", []),
             implementation_order=data.get("implementation_order", []),
@@ -1048,6 +1068,11 @@ def explain_spec_command(args) -> int:
         view = status_store.effective_status_view(
             str(record["fm"].get("status", "draft")), states.get(sid), record["mtime"], record["path"])
         items[sid] = {**record["fm"], "status": view["effective"]}
+        if view["effective"] == "closed":
+            state = states.get(sid)
+            items[sid]["closure"] = ((state.get("payload") or {}).get("closure") if state else
+                                      spec_artifacts.latest_closure_record(
+                                          spec_artifacts.reports_root_for_spec_path(record["path"]), sid))
 
     resolver = DependencyRegistryResolver(specs_dir)
     dependency_ids = {str(dep) for item in items.values() for dep in (item.get("after") or []) if dep}
@@ -1057,7 +1082,7 @@ def explain_spec_command(args) -> int:
     reports_root, specs_prefix = spec_artifacts.explanation_layout(specs_dir)
     target, record = items[spec_id], corpus[spec_id]
     admission = hold = None
-    if target.get("status") not in {"done", "superseded", "active", "retired"}:
+    if target.get("status") not in {"done", "superseded", "closed", "active", "retired"}:
         admission = lifecycle.derive_admission(
             target, record["body"], admission_specs, resolution.errors,
             spec_metadata_policy=load_spec_metadata_policy(config_path))
@@ -1316,6 +1341,7 @@ def plan(args) -> int:
     executable_order = [
         spec_id for spec_id in topo_order
         if spec_id in specs and specs[spec_id].type not in ("main", "nfr")
+        and specs[spec_id].status != "closed"
     ]
 
     # Identify blocked specs (in cycles)
@@ -2398,6 +2424,18 @@ def dispatch_spec_command(args) -> int:
             f"Error: spec {args.spec_id} not found under {specs_dir}",
             file=sys.stderr,
         )
+        return 1
+
+    closure_specs = DAGBuilder(specs_dir).load_specs()
+    current = closure_specs.get(args.spec_id)
+    closed_dependencies = [dep for dep in (current.after if current else ())
+                           if dep in closure_specs and closure_specs[dep].status == "closed"]
+    if (current and current.status == "closed") or closed_dependencies:
+        import lifecycle
+        reasons = (["closed spec cannot run"] if current and current.status == "closed" else [])
+        reasons += [lifecycle.closed_dependency_reason(dep, {"closure": closure_specs[dep].closure})
+                    for dep in closed_dependencies]
+        print(json.dumps({"spec_id": args.spec_id, "status": "refused", "reason": "; ".join(reasons)}, indent=2))
         return 1
 
     gate = dependency_registry.start_gate(specs_dir, spec_frontmatter)

@@ -13,7 +13,8 @@ import json
 import re
 import sqlite3
 import subprocess
-from contextlib import closing
+import time
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -22,11 +23,28 @@ from typing import Any, Callable, Iterable
 # SPEC-303: bound-parameter chunk for the batch status read; one connection
 # is reused across chunks.
 _BATCH_READ_CHUNK = 500
+_SQLITE_CONNECT_TIMEOUT = 5.0
 
 
-_CURRENT_SCHEMA_VERSION = 6
-_DEFAULT_DB_NAME = "nightshift-status.db"
+_CURRENT_SCHEMA_VERSION = 10
+from worktree_paths import (
+    _DEFAULT_DB_NAME, _run_git_common_dir, _run_git_show_toplevel,
+    _project_relpath, default_db_path_for_specs_dir,
+)
 
+
+
+def _repository_head(path: Path) -> str | None:
+    """SPEC-NS-KIT-343-002: the commit checked out where a spec starts work (None outside Git)."""
+    if not path:
+        return None
+    try:
+        done = subprocess.run(["git", "-C", str(Path(path).resolve().parent), "rev-parse", "--verify", "HEAD"],
+                              capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    head = done.stdout.strip()
+    return head if done.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head) else None
 
 class StatusStoreError(RuntimeError):
     """Raised when the durable status store cannot be used safely."""
@@ -257,93 +275,12 @@ def _terminal_decision_from_row(row: sqlite3.Row) -> TerminalDecision:
     )
 
 
-def _run_git_common_dir(start: Path) -> Path | None:
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(start), "rev-parse", "--git-common-dir"],
-            capture_output=True,
-            check=False,
-            text=True,
-        )
-    except OSError:
-        return None
-    if result.returncode != 0:
-        return None
-    raw = result.stdout.strip()
-    if not raw:
-        return None
-    path = Path(raw)
-    if not path.is_absolute():
-        path = start / path
-    return path.resolve()
 
 
-def _run_git_show_toplevel(start: Path) -> Path | None:
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            check=False,
-            text=True,
-        )
-    except OSError:
-        return None
-    if result.returncode != 0:
-        return None
-    raw = result.stdout.strip()
-    if not raw:
-        return None
-    return Path(raw).resolve()
 
 
-def _project_relpath(project_root: Path, checkout_root: Path | None) -> str | None:
-    """Return ``project_root``'s POSIX-normalised path relative to its checkout.
-
-    ``"."`` means ``project_root`` *is* the checkout toplevel (SPEC-340 R2).
-    ``None`` means the relationship could not be established (e.g. ``git
-    rev-parse --show-toplevel`` failed, or returned a path that does not
-    contain ``project_root``) and the caller should fall back to the
-    pre-SPEC-340 path so existing single-project installs are unaffected.
-    """
-
-    if checkout_root is None:
-        return None
-    try:
-        relative = project_root.resolve().relative_to(checkout_root)
-    except ValueError:
-        return None
-    return relative.as_posix() if str(relative) != "." else "."
 
 
-def default_db_path_for_specs_dir(specs_dir: Path) -> Path:
-    """Return a DB path shared by all git worktrees for ``specs_dir``.
-
-    Worktrees have separate checked-out ``.nightshift`` directories, so storing
-    the DB there would recreate the invisibility bug. The git common directory is
-    shared by all worktrees of the same repository.
-
-    SPEC-340: a single repository can hold several independently configured
-    Nightshift projects, each a strict subdirectory of the checkout. The
-    default path is namespaced by the project's path relative to *its own*
-    checkout toplevel (computed per SPEC-340 R8 from that checkout's own
-    ``--show-toplevel``, never from the common directory's parent) so sibling
-    projects no longer collide. A project whose root *is* the checkout
-    toplevel (relpath ``"."``) keeps its pre-SPEC-340 path unchanged
-    (``<git-common-dir>/nightshift-status.db``, R2) -- every existing
-    single-project install in the fleet is this case, and moving it would
-    strand its history with no migration behind it.
-    """
-
-    specs_dir = Path(specs_dir).resolve()
-    project_root = specs_dir.parent.parent if specs_dir.name == "specs" else specs_dir.parent
-    common_git_dir = _run_git_common_dir(project_root)
-    if common_git_dir is None:
-        return project_root / ".nightshift" / _DEFAULT_DB_NAME
-    checkout_root = _run_git_show_toplevel(project_root)
-    relpath = _project_relpath(project_root, checkout_root)
-    if relpath is None or relpath == ".":
-        return common_git_dir / _DEFAULT_DB_NAME
-    return common_git_dir / "nightshift" / relpath / _DEFAULT_DB_NAME
 
 
 class StatusStore:
@@ -356,6 +293,8 @@ class StatusStore:
         repository_root: Path | None = None,
         project_relpath: str | None = None,
     ) -> None:
+        self._delivery_repository_root = Path(repository_root).resolve() if repository_root is not None else None
+        self._findings_specs_dir = None
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_schema()
@@ -384,11 +323,13 @@ class StatusStore:
         # binding exactly as before this change (R2).
         checkout_root = _run_git_show_toplevel(project_root)
         relpath = _project_relpath(project_root, checkout_root)
-        return cls(
+        store = cls(
             default_db_path_for_specs_dir(specs_dir),
             repository_root=checkout_root,
             project_relpath=relpath if relpath not in (None, ".") else None,
         )
+        store._findings_specs_dir = specs_dir
+        return store
 
     @staticmethod
     def _repository_identity(repo_root: Path) -> dict[str, str]:
@@ -445,6 +386,8 @@ class StatusStore:
         normalized = str(Path(common_dir).resolve())
         with closing(self._connect()) as conn:
             with conn:
+                # Serialize the ownership read and first insert as one decision.
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT value FROM meta WHERE key = ?",
                     ("repository_common_dir",),
@@ -492,6 +435,24 @@ class StatusStore:
                 "terminal projection repository does not own the durable status store"
             )
         return identity
+
+    def record_domain_execution(self, repository: Path, record: dict[str, Any], *, owner, producer=None) -> dict[str, Any]:
+        """Append genuine native provenance without a lifecycle transition."""
+        from nightshift_verification.domain_state import record as write, Port
+        port = Port(self.require_repository, self._connect, _utc_now, StatusStoreError)
+        return write(port, repository, record, owner=owner, producer=producer)
+
+    def get_domain_execution(self, repository: Path, receipt_digest: str) -> dict[str, Any] | None:
+        """Read native provenance through this repository-bound authority."""
+        from nightshift_verification.domain_state import read, Port
+        port = Port(self.require_repository, self._connect, _utc_now, StatusStoreError)
+        return read(port, repository, receipt_digest)
+
+    def domain_execution_candidates(self, repository: Path, *, run_id: str) -> list[str]:
+        """Return bounded hints; each still requires native restore/admission."""
+        from nightshift_verification.domain_state import candidates, Port
+        port = Port(self.require_repository, self._connect, _utc_now, StatusStoreError)
+        return candidates(port, repository, run_id=run_id)
 
     def get_state(self, spec_id: str) -> dict[str, Any] | None:
         row = self._fetch_one(
@@ -595,6 +556,28 @@ class StatusStore:
             return [json.loads(row['payload_json']) for row in conn.execute(
                 'SELECT payload_json FROM activity_events WHERE spec_id=? ORDER BY id', (spec_id,))]
 
+    def record_harness_session(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Private identifiers-only upsert; immutable provenance, monotone clocks."""
+        from harness_sessions import normalize, FIELDS
+        data = normalize(row)
+        key = tuple(data[name] for name in ('spec_id', 'run_id', 'role', 'harness', 'native_session_id', 'native_agent_id'))
+        where = "spec_id=? AND run_id=? AND role=? AND harness=? AND native_session_id=? AND native_agent_id IS ?"
+        with closing(self._connect()) as conn:
+            conn.execute('PRAGMA busy_timeout=250')
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                old = conn.execute('SELECT id,last_seen_at,ended_at FROM harness_sessions WHERE ' + where, key).fetchone()
+                if old is None:
+                    columns = ','.join(FIELDS)
+                    conn.execute('INSERT INTO harness_sessions (' + columns + ') VALUES (' + ','.join('?' for _ in FIELDS) + ')',
+                                 tuple(data[name] for name in FIELDS))
+                else:
+                    ends = [stamp for stamp in (old['ended_at'], data['ended_at']) if stamp is not None]
+                    conn.execute('UPDATE harness_sessions SET last_seen_at=?,ended_at=? WHERE id=?',
+                                 (max(old['last_seen_at'], data['last_seen_at']), max(ends) if ends else None, old['id']))
+                stored = conn.execute('SELECT ' + ','.join(FIELDS) + ' FROM harness_sessions WHERE ' + where, key).fetchone()
+                return dict(stored)
+
     def get_board_states(self, spec_ids: Iterable[str]) -> dict:
         """Read status and projection diagnostics over the same bounded connection."""
         return self.get_states(spec_ids, include_terminal_projection=True)
@@ -618,6 +601,84 @@ class StatusStore:
                 f"durable status store is unavailable or not writable: {self.db_path}"
             ) from exc
 
+    def _delivery_project_root(self) -> Path | None:
+        """Read the bound owner before locating any completion input."""
+        root = self._delivery_repository_root
+        if root is None:
+            row = self._fetch_one("SELECT value FROM meta WHERE key = ?", ("repository_common_dir",))
+            if row is None:
+                return None  # standalone legacy stores have no opted-in project
+            result = subprocess.run(["git", "--git-dir", row["value"], "worktree", "list", "--porcelain"],
+                                    capture_output=True, text=True)
+            roots = [Path(line[9:]) for line in result.stdout.splitlines() if line.startswith("worktree ")]
+            root = roots[0] if roots else None
+        if root is None:
+            raise ValueError("delivery closeout: bound checkout unavailable")
+        rel = self._fetch_one("SELECT value FROM meta WHERE key = ?", ("project_relpath",))
+        return root / rel["value"] if rel else root
+
+    def delivery_spec_file(self, spec_id: str) -> Path | None:
+        """Locate the bound project's spec for closeout; never trust caller opt-out."""
+        project = self._delivery_project_root()
+        if project is None:
+            return None
+        candidates = []
+        for directory in (project / "specs", project / ".nightshift/specs", project / "canonical/specs"):
+            candidates.extend(directory.glob(f"{spec_id}.md"))
+            candidates.extend(directory.glob(f"{spec_id}-*.md"))
+        from spec_frontmatter import parse_spec_file
+        matches = [path for path in set(candidates) if parse_spec_file(path).frontmatter.get("id") == spec_id]
+        if len(matches) > 1:
+            raise ValueError("delivery closeout: ambiguous spec ownership")
+        return matches[0] if matches else None
+
+    def _require_completion_qualification(self, spec_id: str, status: str, *, spec_path: Path | None = None,
+                                          waiver: str | None = None, formal_only: str | None = None) -> dict | None:
+        """Delegate to the sole source policy, without a caller-owned bypass.
+
+        SPEC-NS-KIT-336: ``waiver='admit'`` (only the durable Done transition)
+        returns a waived admission when the policy admits Done through a
+        recorded owner waiver; the caller must consume it with the checkpoint.
+        """
+        if status != 'done':
+            return
+        path = spec_path if spec_path is not None else self.delivery_spec_file(spec_id)
+        if path is None:
+            project = self._delivery_project_root()
+            if project is None:
+                return  # unbound standalone legacy store, not a canonical source
+            from nightshift_verification.completion_policy import resolve_completion_spec
+            path = resolve_completion_spec(project, spec_id)
+            if path is None:
+                return  # the same shared policy identifies ordinary applications
+        from nightshift_verification.completion_policy import require_completion_qualification
+        if formal_only is not None:
+            # SPEC-NS-KIT-343-002: a formal_only admission is returned like a waived one.
+            return require_completion_qualification(path, status, waiver=waiver, formal_only=formal_only)
+        if waiver is not None:
+            return require_completion_qualification(path, status, waiver=waiver)
+        require_completion_qualification(path, status)
+
+    def _consume_completion_waiver(self, conn, spec_id: str, admission: dict, *,
+                                   run_id: str | None, actor: str) -> None:
+        """Single use, inside the waived Done checkpoint's write transaction.
+
+        Refuses when any checkpoint of this spec already carries the waiver, or
+        its consumption record exists; the exclusive record is created before
+        the checkpoint row, so a failed insert leaves the waiver spent, never reusable.
+        """
+        from nightshift_verification import completion_policy
+        if not isinstance(admission, dict) or admission.get("spec_id") != spec_id or not admission.get("spec_path"):
+            raise ValueError("completion waiver admission does not belong to this spec")
+        conn.execute("BEGIN IMMEDIATE")
+        for row in conn.execute("SELECT payload_json FROM status_checkpoints WHERE spec_id = ?", (spec_id,)):
+            prior = json.loads(row["payload_json"]) if row["payload_json"] else None
+            if isinstance(prior, dict) and (prior.get("completion_admission") or {}).get("waiver_id") == admission["waiver_id"]:
+                completion_policy._qualification_refuse(
+                    f"{admission['refusal_reason']}; owner waiver {admission['waiver_artifact']} refused: waiver_already_used")
+        completion_policy.consume_completion_waiver(Path(admission["spec_path"]), admission, run_id=run_id or "",
+                                                    actor=actor)
+
     def get_terminal_decision(self, spec_id: str, run_id: str) -> dict[str, Any] | None:
         """Return the immutable choice for one logical run, if one exists."""
         row = self._fetch_one(
@@ -628,6 +689,35 @@ class StatusStore:
             (spec_id, run_id),
         )
         return _terminal_decision_from_row(row).to_dict() if row else None
+
+    def _findings_guard(self, spec_id: str, status: str, payload=None):
+        """Use the bound spec owner; caller paths cannot opt a bound project out.
+
+        Standalone legacy stores without any project/spec context keep their
+        existing behavior. for_specs_dir retains non-Git project context too.
+        No new store, schema, or configurable acceptance flag is introduced.
+        """
+        if status not in {"done", "blocked", "closed", "superseded"}:
+            return nullcontext()
+        import findings_ledger
+        spec_file = self.delivery_spec_file(spec_id)
+        if spec_file is not None:
+            install = spec_file.parent.parent
+        elif self._findings_specs_dir is not None:
+            install = self._findings_specs_dir.parent
+        else:
+            state = self.get_state(spec_id)
+            known = (state or {}).get("payload") or {}
+            candidate = known.get("canonical_spec_path") or known.get("spec_path")
+            candidate = candidate or (payload or {}).get("canonical_spec_path") or (payload or {}).get("spec_path")
+            if not candidate:
+                return nullcontext()
+            from spec_frontmatter import parse_spec_file
+            spec_file = Path(candidate).resolve()
+            if spec_file.parent.name != "specs" or parse_spec_file(spec_file).frontmatter.get("id") != spec_id:
+                raise ValueError("finding gate: spec ownership mismatch")
+            install = spec_file.parent.parent
+        return findings_ledger.terminal_guard(install / "metrics" / findings_ledger.FILENAME, spec_id, terminal_status=status)
 
     def record_terminal_decision(
         self, spec_id: str, run_id: str, decision: str, *,
@@ -643,8 +733,24 @@ class StatusStore:
             raise ValueError("spec_id and run_id are required for terminal decision")
         if decision not in {"done", "blocked"}:
             raise ValueError("terminal decision must be done or blocked")
+        recorded = self.get_terminal_decision(spec_id, run_id)
+        if recorded is not None:
+            if recorded["decision"] != decision:
+                raise TerminalDecisionConflict(
+                    f"terminal decision conflict for {spec_id}/{run_id}: "
+                    f"recorded {recorded['decision']}, refused {decision}")
+            return recorded
+        if decision == "done":
+            self._require_completion_qualification(spec_id, decision)
+            import lifecycle
+            spec_file = self.delivery_spec_file(spec_id)
+            if spec_file is not None and lifecycle.delivery_protection(spec_file):
+                if source != "integration_queue":
+                    raise ValueError("delivery closeout: Done requires integration queue acceptance")
+                lifecycle._validate_delivery_payload(spec_file, store=self, delivery_run_id=run_id,
+                                                     payload=payload or {})
         timestamp = created_at or _utc_now()
-        with closing(self._connect()) as conn:
+        with self._findings_guard(spec_id, decision, payload), closing(self._connect()) as conn:
             with conn:
                 row = conn.execute(
                     "SELECT * FROM terminal_decisions WHERE spec_id = ? AND run_id = ?",
@@ -1118,11 +1224,22 @@ class StatusStore:
         recomputed_before = hashlib.sha256(base_blob.stdout).hexdigest()
         recomputed_expected = hashlib.sha256(target_text.encode("utf-8")).hexdigest()
         closure = None
+        publication = (payload.get('completion_inputs') or {}).get('publication', payload.get('publication'))
+        telemetry_closure = {}
+        history_trailers = []
+        if publication is not None:
+            from telemetry_state import validate_close_publication
+            telemetry_closure, history_trailers = validate_close_publication(repository,
+                relative.as_posix(), spec_id, run_id, publication, self)
+            old = next((event['payload'] for event in self.get_terminal_projection_history(spec_id, run_id)
+                        if event['payload'].get('phase') == 'started'), None)
+            if old is not None and old.get('publication') != payload.get('publication'):
+                raise ValueError('terminal publication cannot replace a started snapshot')
         if 'completion_inputs' in payload:
             from spec_artifacts import derive_terminal_first_projection
             closure, trailers = derive_terminal_first_projection(
                 repository, spec_id, run_id, decision, relative.as_posix(),
-                payload['base_head'], payload['completion_inputs'])
+                payload['base_head'], payload['completion_inputs'], publication_store=self)
             hashes = {name: hashlib.sha256(data).hexdigest() for name, data in closure.items()}
             if payload.get('closure_sha256') != hashes:
                 raise ValueError('terminal first projection closure binding mismatch')
@@ -1134,6 +1251,10 @@ class StatusStore:
                 raise ValueError('terminal first projection cannot replace a started receipt')
             if payload['phase'] == 'completed' and original is None:
                 raise ValueError('terminal first projection completed receipt lacks started closure')
+            if original is not None:
+                from spec_artifacts import retained_terminal_projection_trailers
+                trailers = retained_terminal_projection_trailers(
+                    payload['completion_inputs'], original, history_trailers)
         if (
             payload["before_sha256"] != recomputed_before
             or payload["expected_sha256"] != recomputed_expected
@@ -1162,7 +1283,14 @@ class StatusStore:
                     raise ValueError(f'terminal first projection hardlinked closure path: {name}')
                 dirty = subprocess.run(['git', 'status', '--porcelain', '--', name],
                                        cwd=repository, capture_output=True, text=True, check=True).stdout
-                if target.is_symlink() or dirty.strip():
+                owned_telemetry = name in telemetry_closure and payload['phase'] == 'started' and target.is_file() and target.read_bytes() == data
+                if owned_telemetry:
+                    base = subprocess.run(['git', 'show', f"{payload['base_head']}:{name}"], cwd=repository, capture_output=True)
+                    indexed = subprocess.run(['git', 'show', ':' + name], cwd=repository, capture_output=True)
+                    allowed = [base.stdout if base.returncode == 0 else None, data]
+                    if (indexed.stdout if indexed.returncode == 0 else None) not in allowed:
+                        raise ValueError('terminal telemetry index differs from frozen/base bytes')
+                if target.is_symlink() or (dirty.strip() and not owned_telemetry):
                     raise ValueError(f'terminal first projection requires clean closure path: {name}')
                 if payload['phase'] == 'completed':
                     observed = subprocess.run(['git', 'show', f'HEAD:{name}'], cwd=repository,
@@ -1177,6 +1305,19 @@ class StatusStore:
                 if set(changed) != set(closure) or message[:1] != [f'chore: mark {spec_id} done'] \
                     or any(line not in message for line in trailers):
                     raise ValueError('terminal first projection commit paths/subject/trailers differ')
+        if publication is not None and closure is None:
+            message_lines = subprocess.run(['git', 'log', '-1', '--pretty=%B'], cwd=repository,
+                capture_output=True, text=True, check=True).stdout.splitlines()
+            for name, data in telemetry_closure.items():
+                target = repository / name
+                if target.is_symlink() or not target.is_file() or target.read_bytes() != data:
+                    raise ValueError('terminal telemetry differs from frozen snapshot')
+                if payload['phase'] == 'completed':
+                    committed = subprocess.run(['git', 'show', 'HEAD:' + name], cwd=repository, capture_output=True)
+                    if committed.returncode or committed.stdout != data:
+                        raise ValueError('terminal telemetry not in its terminal commit')
+            if payload['phase'] == 'completed' and any(line not in message_lines for line in history_trailers):
+                raise ValueError('terminal history missing from terminal commit')
         if payload["phase"] == "completed":
             parent = subprocess.run(
                 ["git", "rev-parse", "HEAD^1^{commit}"], cwd=repository,
@@ -1193,6 +1334,11 @@ class StatusStore:
                 or hashlib.sha256(head_blob.stdout).hexdigest() != recomputed_expected
             ):
                 raise ValueError("terminal projection completed receipt commit binding is invalid")
+        # A started projection precedes new terminal publication. Completed
+        # receipts only retain the already-bound native commit/history above;
+        # later proof expiry must not rewrite or invent a historical decision.
+        if payload['phase'] == 'started':
+            self._require_completion_qualification(spec_id, decision['decision'], spec_path=repository / relative)
         created_at = _utc_now()
         with closing(self._connect()) as conn:
             with conn:
@@ -1339,6 +1485,103 @@ class StatusStore:
         return {"event_id": int(cursor.lastrowid), "spec_id": spec_id, "run_id": run_id,
                 "created_at": created_at, "payload": payload}
 
+    def record_terminal_unchecked_le_recovery_event(
+        self, spec_id: str, run_id: str, *, repo_root: Path, relative: str,
+        request: dict[str, Any], phase: str, owner: dict[str, Any],
+    ) -> dict[str, Any]:
+        """CAS one original-acceptance-derived target; never fabricate started."""
+        from spec_artifacts import derive_terminal_unchecked_le_recovery, validate_unchecked_le_recovery_worktree
+        from record_metrics import terminal_disclosure_matches
+        if phase not in {'metadata_started', 'metadata_completed'}:
+            raise ValueError('unchecked LE recovery phase invalid')
+        identity = self.require_repository(repo_root)
+        decision = self.get_terminal_decision(spec_id, run_id)
+        state = self.get_state(spec_id)
+        history = self.get_terminal_projection_history(spec_id, run_id)
+        original = next((item for item in history if item['event_id'] == request.get('original_failure_event_id')), None)
+        event = 'terminal_frontmatter_unchecked_le_recovery'
+        if (decision is None or state is None or original is None or state.get('status') != 'done'
+            or state.get('run_id') != run_id
+            or state.get('payload', {}).get('terminal_decision_id') != decision['decision_id']
+            or any(item['payload'].get('phase') != 'pending' and item['payload'].get('event') != event for item in history)):
+            raise StatusStoreError('unchecked LE recovery requires original Done and no started receipt')
+        closure, trailers, binding = derive_terminal_unchecked_le_recovery(
+            repo_root, spec_id, run_id, decision, original, relative, request)
+        if any(binding[key] != identity[key] for key in ('repo_common_dir', 'checkout_root')):
+            raise StatusStoreError('unchecked LE recovery repository identity mismatch')
+        from parallel_executor import WorktreeHandle, TrackedTerminalFrontmatterProjector
+        values = dict(owner)
+        for key in ('worktree_path', 'events_dir', 'checkpoint_dir', 'canonical_spec_path'):
+            values[key] = Path(values[key])
+        links = [item['payload'] for item in history if item['payload'].get('event') == event]
+        TrackedTerminalFrontmatterProjector(repo_root, self)._unchecked_recovery_owner(
+            WorktreeHandle(**values), decision, links[0].get('owner') if links else None)
+        hashes = {name: hashlib.sha256(data).hexdigest() for name, data in closure.items()}
+        payload = {'event': event, 'phase': phase, 'request': request, 'owner': owner,
+            'binding': binding, 'closure_sha256': hashes, 'terminal_trailers': '\n'.join(trailers),
+            'decision_sha256': hashlib.sha256(_json_dumps(decision).encode()).hexdigest(),
+            'reason': 'accepted Done; unchecked LE bookkeeping awaits ordinary metadata commit',
+            'recovery_action': 'queue.recover_terminal_projection(handle, unchecked_le_recovery=request)'}
+        root = Path(repo_root).resolve()
+        def git(*args):
+            return subprocess.run(['git', *args], cwd=root, capture_output=True, check=True).stdout
+        head = git('rev-parse', 'HEAD').decode().strip()
+        if phase == 'metadata_started':
+            if head != binding['recovery_base_head']:
+                raise StatusStoreError('unchecked LE recovery base HEAD moved before seal')
+            if not any(item['payload'].get('event') == event for item in history):
+                validate_unchecked_le_recovery_worktree(root, binding, closure, sealed=False)
+            self._require_completion_qualification(spec_id, 'done', spec_path=root / relative)
+        else:
+            validate_unchecked_le_recovery_worktree(root, binding, closure, sealed=True)
+            payload['commit_revision'] = head
+            changed = git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').decode().splitlines()
+            message = git('log', '-1', '--pretty=%B').decode()
+            if (git('rev-parse', 'HEAD^1').decode().strip() != binding['recovery_base_head']
+                or message.splitlines()[:1] != [f'chore: mark {spec_id} done']
+                or set(changed) != set(closure)
+                or not terminal_disclosure_matches(payload['terminal_trailers'], message)
+                or any(line not in message.splitlines() for line in trailers)):
+                raise StatusStoreError('unchecked LE recovery completion commit binding invalid')
+            for name, data in closure.items():
+                if (git('show', 'HEAD:' + name) != data or (root / name).read_bytes() != data
+                    or git('status', '--porcelain', '--', name).strip()):
+                    raise StatusStoreError('unchecked LE recovery committed closure changed')
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                now = conn.execute('SELECT * FROM terminal_decisions WHERE spec_id = ? AND run_id = ?', (spec_id, run_id)).fetchone()
+                current = conn.execute('SELECT * FROM status_checkpoints WHERE spec_id = ? ORDER BY id DESC LIMIT 1', (spec_id,)).fetchone()
+                if (now is None or _terminal_decision_from_row(now).to_dict() != decision
+                    or current is None or _checkpoint_from_row(current).to_dict() != state):
+                    raise StatusStoreError('unchecked LE recovery durable identity changed during seal')
+                rows = conn.execute('SELECT * FROM terminal_projection_events WHERE spec_id = ? AND run_id = ? ORDER BY id', (spec_id, run_id)).fetchall()
+                existing = []
+                found_original = False
+                for row in rows:
+                    item = _json_loads(row['payload_json'])
+                    if int(row['id']) == original['event_id']:
+                        found_original = item == original['payload']
+                    if item.get('event') == event:
+                        existing.append(item)
+                        if any(item.get(key) != payload[key] for key in ('request', 'binding', 'closure_sha256', 'terminal_trailers', 'decision_sha256', 'owner')):
+                            raise StatusStoreError('unchecked LE recovery competing target refused')
+                    elif item.get('phase') != 'pending':
+                        raise StatusStoreError('unchecked LE recovery found an original started/completed receipt')
+                    if item == payload:
+                        return {'event_id': int(row['id']), 'spec_id': spec_id, 'run_id': run_id, 'payload': payload}
+                if not found_original:
+                    raise StatusStoreError('unchecked LE recovery original refusal changed')
+                if phase == 'metadata_completed' and not any(item['phase'] == 'metadata_started' for item in existing):
+                    raise StatusStoreError('unchecked LE recovery completion lacks sealed target')
+                if phase == 'metadata_started' and existing:
+                    raise StatusStoreError('unchecked LE recovery target already selected')
+                created_at = _utc_now()
+                cursor = conn.execute('INSERT INTO terminal_projection_events (spec_id, run_id, created_at, payload_json) VALUES (?, ?, ?, ?)',
+                    (spec_id, run_id, created_at, _json_dumps(payload)))
+        return {'event_id': int(cursor.lastrowid), 'spec_id': spec_id, 'run_id': run_id,
+                'created_at': created_at, 'payload': payload}
+
     def get_terminal_projection_history(
         self, spec_id: str, run_id: str,
     ) -> list[dict[str, Any]]:
@@ -1371,15 +1614,83 @@ class StatusStore:
         note: str | None = None,
         payload: dict[str, Any] | None = None,
         created_at: str | None = None,
+        _admit_completion_waiver: bool = False,
+        _formal_only_range_start: str | None = None,
     ) -> dict[str, Any]:
         if not spec_id:
             raise ValueError("spec_id required")
         if not status:
             raise ValueError("status required")
+        if isinstance(payload, dict) and "completion_admission" in payload:
+            # SPEC-NS-KIT-336 R3: only the gate's own waived admission writes this marker.
+            raise ValueError("completion_admission is recorded by the completion gate, never supplied by a caller")
+        if isinstance(payload, dict) and "formal_only_range_start" in payload:
+            # SPEC-NS-KIT-343-002: only the in_progress transition itself records where a delivery starts.
+            raise ValueError("formal_only_range_start is recorded by the in_progress transition, never supplied by a caller")
+        import lifecycle
+        previous = self.get_state(spec_id)
+        current_status = str((previous or {}).get("status") or (payload or {}).get("closure_from") or "")
+        same_closure_metadata = (previous is not None and status == current_status == "closed"
+            and (payload or {}).get("closure") == (previous.get("payload") or {}).get("closure"))
+        if same_closure_metadata:
+            errors = lifecycle.validate_closure_record((payload or {}).get("closure"))
+            if errors or not isinstance(note, str) or not note.strip():
+                raise ValueError("closed metadata checkpoint requires existing closure and reason")
+        elif status == "closed" or current_status == "closed":
+            lifecycle.validate_closure_transition(current_status, status,
+                closure=(payload or {}).get("closure"), latest_closure=self.latest_closure(spec_id),
+                lift_evidence=(payload or {}).get("lift_evidence"), reason=note)
+        admission = None
+        if status == "done":
+            if not _admit_completion_waiver:
+                self._require_completion_qualification(spec_id, status)
+            else:
+                # Same spec resolution as the ordinary gate call: no caller-supplied path.
+                admission = self._require_completion_qualification(spec_id, status, waiver="admit",
+                                                                   formal_only="admit")
+            import lifecycle
+            spec_file = self.delivery_spec_file(spec_id)
+            if spec_file is not None:
+                delivery = lifecycle.validate_delivery_closeout(
+                    spec_file, store=self, delivery_run_id=run_id,
+                    terminal_decision_id=(payload or {}).get("terminal_decision_id"),
+                    status_only_authority=(payload or {}).get("status_only_authority"),
+                )
+                delivery = lifecycle.retain_status_only_authority(spec_file, delivery, actor=source or "coordinator", run_id=run_id)
+                payload = {**(payload or {}), "delivery": delivery}
+        if status == "in_progress" and previous and previous.get("run_id") == run_id and (
+                previous.get("payload") or {}).get("publication") == "status-store":
+            payload = {**previous["payload"], **(payload or {})}
+        if status == "in_progress":
+            # SPEC-NS-KIT-343-002: the main HEAD when work starts; the formal-only classifier's range
+            # start is read from here only (never from Git-tracked, worker-editable files). Every
+            # in_progress writer (commit-backed transition, status-store kickoff, parallel dispatch,
+            # private runs) reaches this point; when the caller did not pass the start, the FIRST
+            # in_progress checkpoint of a spec resolved in a Git checkout records its HEAD.
+            start = _formal_only_range_start
+            if start is None:
+                try:
+                    if not any(row.get("status") == "in_progress" for row in self.get_state_history(spec_id)):
+                        start = _repository_head(self.delivery_spec_file(spec_id) or "")
+                except Exception:  # an unresolved spec records no start: formal-only then fails closed
+                    start = None
+            if start is not None:
+                payload = {**(payload or {}), "formal_only_range_start": {"commit": start}}
+        if admission is not None and admission.get("kind") == "formal_only":
+            # SPEC-NS-KIT-343-002: the formal-only Done names its kind, candidate and records; no waiver is consumed.
+            payload = {**(payload or {}), "completion_admission": {
+                key: admission[key] for key in ("kind", "candidate_commit", "base_commit", "records")}}
+        elif admission is not None:
+            payload = {**(payload or {}), "completion_admission": {
+                key: admission[key] for key in ("kind", "waiver_id", "waiver_artifact", "consumption_artifact",
+                                                "owner", "follow_up", "canonical_commit", "refusal_sha256")}}
         payload = _normalize_checkpoint_payload(payload)
         timestamp = created_at or _utc_now()
-        with closing(self._connect()) as conn:
+        with self._findings_guard(spec_id, status, payload), closing(self._connect()) as conn:
             with conn:
+                if admission is not None and admission.get("kind") != "formal_only":
+                    self._consume_completion_waiver(conn, spec_id, admission, run_id=run_id,
+                                                    actor=source or "coordinator")
                 cursor = conn.execute(
                     """
                     INSERT INTO status_checkpoints
@@ -1406,6 +1717,73 @@ class StatusStore:
             raise StatusStoreError("status checkpoint insert was not readable")
         return _checkpoint_from_row(row).to_dict()
 
+    def publish_in_progress(self, spec_path: Path, *, run_id: str, actor: str,
+                            source: str = "coordinator", note: str = "run admitted",
+                            payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Opt-in durable kickoff. No tracked spec/report write or Git operation.
+
+        The append-only store is first; a crash before checkpoint materialization
+        is repaired by recover_in_progress. Existing terminal ownership is untouched.
+        """
+        import lifecycle
+        from spec_frontmatter import parse_spec_file
+        from telemetry_state import settings
+        if payload is not None and not isinstance(payload, dict):
+            raise LifecyclePersistenceError("kickoff payload must be a mapping")
+        path = Path(spec_path).resolve()
+        if settings(path.parent.parent)["in_progress_publication"] != "status-store":
+            raise LifecyclePersistenceError("durable-only kickoff requires explicit status-store mode")
+        parsed = parse_spec_file(path)
+        spec_id = str(parsed.frontmatter.get("id") or "")
+        if not spec_id or not run_id or not actor:
+            raise LifecyclePersistenceError("kickoff needs spec, run and actor identities")
+        from project_spec_rules import capture_for_spec, verify_current, source_receipt
+        from validate_specs import validate_project_spec_rules
+        policy_capture = capture_for_spec(path)
+        policy_findings = verify_current(policy_capture, path.parent.parent / 'config.yaml') + validate_project_spec_rules(
+            {**parsed.frontmatter, 'status': 'in_progress'}, parsed.body, path, policy_bundle=policy_capture)
+        if any(not item.startswith('WARNING: ') for item in policy_findings):
+            raise LifecyclePersistenceError('; '.join(policy_findings))
+        policy_payload = {key: value for key, value in (payload or {}).items() if key != 'project_spec_policy'}
+        if policy_capture.enabled:
+            policy_payload['project_spec_policy'] = source_receipt(policy_capture)
+        previous = self.get_state(spec_id)
+        current = str((previous or {}).get("status") or parsed.frontmatter.get("status") or "")
+        if current == "in_progress":
+            if previous is None or previous.get("run_id") != run_id:
+                raise LifecyclePersistenceError("another active run owns this spec")
+            row = previous
+        else:
+            if not lifecycle.transition_allowed(current, "in_progress"):
+                raise LifecyclePersistenceError(f"illegal kickoff from {current}")
+            row = self.update_state(spec_id, "in_progress", run_id=run_id, source=source, note=note,
+                payload={**policy_payload, "spec_path": str(path), "canonical_spec_path": str(path),
+                         "publication": "status-store", "actor": actor, "from_status": current},
+                _formal_only_range_start=_repository_head(path))
+        self.recover_in_progress(path, run_id=run_id)
+        return row
+
+    def recover_in_progress(self, spec_path: Path, *, run_id: str) -> dict[str, Any]:
+        """Rebuild a lost run checkpoint from its actual durable start row."""
+        from checkpoint import CheckpointState, save_checkpoint, load_latest_checkpoint
+        from spec_frontmatter import parse_spec_file
+        from telemetry_state import state_root
+        path = Path(spec_path).resolve()
+        spec_id = str(parse_spec_file(path).frontmatter.get("id") or "")
+        row = self.get_state(spec_id)
+        if not row or row.get("status") != "in_progress" or row.get("run_id") != run_id or (
+                row.get("payload") or {}).get("publication") != "status-store":
+            raise LifecyclePersistenceError("no matching durable-only active run to recover")
+        existing = load_latest_checkpoint(state_root(path.parent.parent), run_id)
+        if existing is not None and existing.spec_id == spec_id and existing.run_id == run_id:
+            return row
+        state = CheckpointState(spec_id=spec_id, run_id=run_id, step=0,
+            step_name="in_progress", timestamp=row["created_at"],
+            decisions=["StatusStore checkpoint " + str(row["checkpoint_id"])],
+            test_status={"lifecycle_status": "in_progress", "publication": "status-store"})
+        save_checkpoint(state, state_root(path.parent.parent))
+        return row
+
     def transition_commit_backed(self, spec_path: Path, status: str, *, run_id: str,
                                 source: str = "coordinator", note: str | None = None,
                                 reason: str | None = None, evidence: Any = (),
@@ -1413,8 +1791,11 @@ class StatusStore:
                                 reconsider_when: str | None = None,
                                 state_rationale_evidence: Any = (),
                                 provenance: str = "authored",
+                                closure: dict[str, Any] | None = None,
+                                lift_evidence: str | None = None,
                                 before_administrative_write: Callable[[], None] | None = None,
-                                extra_payload: dict[str, Any] | None = None) -> dict[str, Any]:
+                                extra_payload: dict[str, Any] | None = None,
+                                superseded_by: Any = None) -> dict[str, Any]:
         """Write the coordinator checkpoint before tracked frontmatter.
 
         This ordering prevents a store outage from producing a false terminal
@@ -1431,6 +1812,12 @@ class StatusStore:
         callers (e.g. ``unblock_spec.finalize``); ``reason`` takes precedence
         when both are supplied.
 
+        SPEC-NS-KIT-352 R7: ``superseded_by`` (a frontmatter value or a parsed
+        ``spec_frontmatter.SupersededBy``) is written in the same frontmatter write as the
+        status, and its normalised targets ride in the checkpoint payload. It is accepted only on a
+        transition to ``superseded`` (or ``retired`` for an NFR-family spec); resolving the targets is
+        the validator's job, not this write's.
+
         SPEC-357 R3: the same call also upserts the spec's ``## State
         rationale`` section (through ``spec_artifacts.capture_state_rationale``),
         pinned to the pre-mutation ``current_status`` so a competing revision
@@ -1441,12 +1828,79 @@ class StatusStore:
         import spec_artifacts
         from spec_frontmatter import parse_spec_file, write_spec_frontmatter
 
+        qualification_path = Path(spec_path).absolute()
         path = Path(spec_path).resolve()
         parsed = parse_spec_file(path)
         spec_id = str(parsed.frontmatter.get("id") or "")
         if not spec_id:
             raise LifecyclePersistenceError(f"spec id missing from {path.name}")
-        current_status = str(parsed.frontmatter.get("status") or "")
+        pointer = None
+        if superseded_by is not None:
+            import spec_frontmatter as _pointer_fields
+            pointer = (superseded_by if isinstance(superseded_by, _pointer_fields.SupersededBy)
+                       else _pointer_fields.parse_superseded_by_value(superseded_by))
+            if not _pointer_fields.superseded_by_allowed(parsed.frontmatter, status):
+                raise ValueError(f"superseded_by is recorded only on a transition to superseded, not {status!r}")
+            if pointer.error is not None or not pointer.targets:
+                raise ValueError(pointer.error or "superseded_by names no target")
+            pointer_value = _pointer_fields.superseded_by_frontmatter_value(pointer.targets)
+            pointer_payload = _pointer_fields.superseded_by_payload(pointer.targets)
+        declared_status = str(parsed.frontmatter.get("status") or "")
+        from project_spec_rules import capture_for_spec, verify_current
+        project_policy = capture_for_spec(path)
+        def project_policy_guard():
+            from validate_specs import validate_project_spec_rules, parse_frontmatter_and_body
+            changed = verify_current(project_policy, path.parent.parent / 'config.yaml')
+            current = parse_spec_file(path)
+            policy_fm, policy_body = current.frontmatter, current.body
+            current_content = None
+            if project_policy.enabled:
+                current_content = path.read_bytes().decode('utf-8')
+                policy_fm, policy_body, parse_errors, _ = parse_frontmatter_and_body(current_content)
+                if parse_errors:
+                    raise LifecyclePersistenceError('project-spec-rule-invalid: current spec cannot be parsed')
+            policy_findings = changed + validate_project_spec_rules(
+                {**policy_fm, 'status': status}, policy_body, path, policy_bundle=project_policy,
+                current_content=current_content,
+                promotion=status in {'planned', 'ready'} and status != current.frontmatter.get('status'))
+            fatal = [item for item in policy_findings if not item.startswith('WARNING: ')]
+            if fatal:
+                raise LifecyclePersistenceError('; '.join(fatal))
+        project_policy_guard()
+        from telemetry_state import settings
+        if status == "in_progress" and settings(path.parent.parent)["in_progress_publication"] == "status-store":
+            return self.publish_in_progress(path, run_id=run_id, actor=actor or source,
+                                            source=source, note=note or reason or "run admitted")
+        def ac_pin_guard():
+            if status not in {'planned', 'ready'}:
+                return
+            # Re-read after an owned callback and before each persistence seam.
+            # This is not an OS-level lock or process-authentication claim.
+            from validate_specs import validate_ac_literal_pins, validate_draft_formats
+            current = parse_spec_file(path)
+            pin_findings = validate_ac_literal_pins({**current.frontmatter, 'status': status}, current.body, path,
+                promotion=status != current.frontmatter.get('status'))
+            pin_findings += validate_draft_formats({**current.frontmatter, 'status': status}, current.body, path, promotion=True)
+            fatal_pins = [item for item in pin_findings if not item.startswith('WARNING: ')]
+            if fatal_pins:
+                raise LifecyclePersistenceError('; '.join(fatal_pins))
+        ac_pin_guard()
+        durable = self.get_state(spec_id)
+        current_status = (str(durable["status"]) if durable and (durable.get("status") == "closed" or
+            (durable.get("payload") or {}).get("publication") == "status-store") else declared_status)
+        completion_waiver = None
+        if status == "done":
+            # SPEC-NS-KIT-336: the durable transition is the one boundary where an
+            # owner waiver may admit Done; update_state consumes it with the checkpoint.
+            completion_waiver = self._require_completion_qualification(spec_id, status, spec_path=qualification_path,
+                                                                       waiver="admit", formal_only="admit")
+            delivery = lifecycle.validate_delivery_closeout(
+                path, store=self, delivery_run_id=run_id,
+                terminal_decision_id=(extra_payload or {}).get("terminal_decision_id"),
+                status_only_authority=(extra_payload or {}).get("status_only_authority"),
+            )
+            delivery = lifecycle.retain_status_only_authority(path, delivery, actor=actor or source, run_id=run_id)
+            extra_payload = {**(extra_payload or {}), "delivery": delivery}
 
         reason_text = (reason if reason is not None else note)
         reason_text = reason_text.strip() if isinstance(reason_text, str) else ""
@@ -1455,37 +1909,84 @@ class StatusStore:
                 f"transition {current_status!r} -> {status!r} for {spec_id} is a judgment "
                 "transition and requires a non-empty reason"
             )
+        latest_closure = self.latest_closure(spec_id)
+        if latest_closure is None:
+            latest_closure = spec_artifacts.latest_closure_record(spec_artifacts.reports_root_for_spec_path(path), spec_id)
+        closure_replay = (status == current_status == "closed" and durable is not None
+            and durable.get("run_id") == run_id and durable.get("source") == source
+            and closure == latest_closure and durable.get("note") == (note or reason_text)
+            and (durable.get("payload") or {}).get("closure_from") in lifecycle.LIFECYCLE_TRANSITIONS)
+        if closure_replay:
+            current_status = durable["payload"]["closure_from"]
+        if current_status == "closed" and status == "planned" and not str(reconsider_when or "").strip():
+            raise ValueError("constraint reopen to planned requires reconsider_when")
+        lifecycle.validate_closure_transition(current_status, status, closure=closure,
+            latest_closure=latest_closure, lift_evidence=lift_evidence, reason=reason_text)
+        if status == "closed":
+            closure = {key: value.strip() if isinstance(value, str) else value
+                       for key, value in (closure or {}).items()}
+        closure_payload = ({"closure": closure, "closure_from": current_status} if status == "closed" else {})
+        if lift_evidence is not None:
+            closure_payload["lift_evidence"] = lift_evidence
         if not reason_text:
             reason_text = f"mechanical transition to {status!r} via run {run_id}"
+        if pointer is not None:
+            extra_payload = {**(extra_payload or {}), "superseded_by": pointer_payload}
 
         try:
             if before_administrative_write is not None:
                 before_administrative_write()
-            checkpoint = self.get_state(spec_id) if before_administrative_write is not None else None
-            payload = _normalize_checkpoint_payload({"spec_path": str(path), "canonical_spec_path": str(path), **(extra_payload or {})})
+            ac_pin_guard()
+            project_policy_guard()
+            checkpoint = self.get_state(spec_id) if before_administrative_write is not None or closure_replay else None
+            from project_spec_rules import source_receipt
+            policy_payload = {key: value for key, value in (extra_payload or {}).items() if key != 'project_spec_policy'}
+            if project_policy.enabled:
+                policy_payload['project_spec_policy'] = source_receipt(project_policy)
+            payload = _normalize_checkpoint_payload({"spec_path": str(path), "canonical_spec_path": str(path), **policy_payload, **closure_payload})
             if not (checkpoint and checkpoint.get("status") == status and checkpoint.get("run_id") == run_id
                     and checkpoint.get("source") == source and checkpoint.get("note") == (note or reason_text)
                     and checkpoint.get("payload") == payload):
                 checkpoint = self.update_state(
                     spec_id, status, run_id=run_id, source=source, note=note or reason_text, payload=payload,
+                    **({"_admit_completion_waiver": True} if completion_waiver is not None else {}),
+                    **({"_formal_only_range_start": _repository_head(path)} if status == "in_progress" else {}),
                 )
         except Exception as exc:
+            import findings_ledger
+            finding_detail = f"; refusal: {exc}" if isinstance(exc, findings_ledger.FindingsError) else ""
+            if isinstance(exc, LifecyclePersistenceError) and str(exc).startswith(('ac-literal-pin', 'project-spec-rule')):
+                finding_detail = f'; refusal: {exc}'
             raise LifecyclePersistenceError(
                 f"durable lifecycle checkpoint failed; frontmatter unchanged; "
-                f"recovery: rerun coordinator transition for {spec_id}"
+                f"recovery: rerun coordinator transition for {spec_id}{finding_detail}"
             ) from exc
         try:
             if before_administrative_write is not None:
                 before_administrative_write()
+            ac_pin_guard()
+            project_policy_guard()
+            waived = (checkpoint.get("payload") or {}).get("completion_admission") if status == "done" else None
+            if waived and waived.get("kind") == "formal_only":
+                # SPEC-NS-KIT-343-002: a formal-only Done names its admission and its three records.
+                from nightshift_verification.completion_policy import FORMAL_ONLY_TRANSITION_EVIDENCE
+                evidence = [*list(evidence), FORMAL_ONLY_TRANSITION_EVIDENCE,
+                            *(f"reports/{spec_id}/{waived['records'][kind]}" for kind in ("tests", "readers", "verifier"))]
+            elif waived:
+                # SPEC-NS-KIT-336 R3: a waived Done names its admission, distinct from a qualified one.
+                evidence = [*list(evidence), "completion-admission: waived (owner waiver, not qualified)",
+                            f"reports/{spec_id}/{waived['waiver_artifact']}",
+                            f"reports/{spec_id}/{waived['consumption_artifact']}"]
             spec_artifacts.write_status_transition_artifact(
                 spec_artifacts.reports_root_for_spec_path(path), spec_id,
                 from_status=current_status, to_status=status,
                 actor=actor or source, reason=reason_text,
                 evidence=evidence, run_id=run_id,
-                spec_path=path, expected_status=current_status,
+                spec_path=path, expected_status=declared_status,
                 reconsider_when=reconsider_when,
                 state_rationale_evidence=state_rationale_evidence,
-                provenance=provenance,
+                provenance=provenance, closure=closure, lift_evidence=lift_evidence,
+                superseded_by=pointer_payload if pointer is not None else None,
             )
         except Exception as exc:
             raise LifecyclePersistenceError(
@@ -1496,7 +1997,12 @@ class StatusStore:
         try:
             if before_administrative_write is not None:
                 before_administrative_write()
-            write_spec_frontmatter(path, lambda fm: {**fm, "status": status})
+            ac_pin_guard()
+            project_policy_guard()
+            write_spec_frontmatter(path, lambda fm: {**fm, "status": status,
+                **({"superseded_by": pointer_value} if pointer is not None else {}),
+                **({"closure": closure} if status == "closed" else {}),
+                **({"delivery": (extra_payload or {})["delivery"]} if status == "done" else {})})
         except Exception as exc:
             raise LifecyclePersistenceError(
                 f"checkpoint {checkpoint['checkpoint_id']} persisted but frontmatter write failed; "
@@ -1504,6 +2010,13 @@ class StatusStore:
                 f"recovery: reconcile {path.name} to {status}"
             ) from exc
         return checkpoint
+
+    def latest_closure(self, spec_id: str) -> dict[str, Any] | None:
+        """Read the latest actual close checkpoint, never a frontmatter declaration."""
+        for checkpoint in self.get_state_history(spec_id):
+            if checkpoint["status"] == "closed":
+                return (checkpoint.get("payload") or {}).get("closure")
+        return None
 
     def get_state_history(self, spec_id: str, limit: int | None = None) -> list[dict[str, Any]]:
         sql = """
@@ -1536,12 +2049,134 @@ class StatusStore:
             ).fetchall()
         return [_checkpoint_from_row(row).to_dict() for row in rows]
 
+    def record_insight_signal(self, *, spec_id, run_id, kind, ordinal, event_key):
+        from insight_harvest import SIGNALS, require
+        require(kind in SIGNALS and type(ordinal) is int and ordinal >= 0, 'run_signal_invalid')
+        require(all(isinstance(x,str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}',x)
+                    for x in (spec_id,run_id,event_key)), 'run_signal_identity_invalid')
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                old=conn.execute('SELECT kind,ordinal FROM insight_run_signals WHERE spec_id=? AND run_id=? AND event_key=?',(spec_id,run_id,event_key)).fetchone()
+                require(old is None or (old['kind'],old['ordinal'])==(kind,ordinal),'run_signal_replay_conflict')
+                conn.execute('INSERT OR IGNORE INTO insight_run_signals(spec_id,run_id,kind,ordinal,event_key) VALUES(?,?,?,?,?)',(spec_id,run_id,kind,ordinal,event_key))
+
+    def insight_receipt(self, lineage_id, mtime_ns):
+        with closing(self._connect()) as conn:
+            row=conn.execute('SELECT * FROM insight_harvest_receipts WHERE lineage_id=? AND mtime_ns=?',(lineage_id,mtime_ns)).fetchone()
+            return dict(row) if row else None
+
+    def record_insight_harvest(self, *, lineage_id, mtime_ns, source_identity, source_sha256, candidates, actor,
+                               project_root, owner_reference, analyzer_sha256, source_stat, source_bytes=None):
+        from insight_harvest import digest, require, owner_choice, KINDS, DESTINATIONS, text
+        request={'action':'harvest','lineage_id':lineage_id,'source_identity':source_stat,'analyzer_sha256':analyzer_sha256}
+        require(owner_choice(project_root,owner_reference,request)==actor,'harvest_owner_changed')
+        require(digest(source_stat)==source_identity and source_stat['mtime_ns']==mtime_ns,'harvest_stat_binding')
+        require(all(isinstance(x,str) and re.fullmatch(r'[0-9a-f]{64}',x) for x in (source_identity,source_sha256,analyzer_sha256)), 'harvest_digest_invalid')
+        require(type(lineage_id) is int and lineage_id>0 and type(mtime_ns) is int and mtime_ns>=0,'harvest_identity_invalid')
+        require(isinstance(candidates,list) and len(candidates)<=64,'candidate_list_invalid')
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                source=conn.execute('SELECT * FROM harness_sessions WHERE id=?',(lineage_id,)).fetchone()
+                require(source is not None,'lineage_missing')
+                native_ids=[value for item in conn.execute('SELECT native_session_id,native_agent_id,parent_native_session_id FROM harness_sessions') for value in item if value]
+                old=conn.execute('SELECT * FROM insight_harvest_receipts WHERE lineage_id=? AND mtime_ns=?',(lineage_id,mtime_ns)).fetchone()
+                if old:
+                    require(old['source_identity']==source_identity and old['source_sha256']==source_sha256,'harvest_source_conflict')
+                    return dict(old)
+                receipt=digest({'lineage_id':lineage_id,'mtime_ns':mtime_ns,'source_identity':source_identity,'source_sha256':source_sha256})
+                conn.execute('INSERT INTO insight_harvest_receipts(id,lineage_id,mtime_ns,source_identity,source_sha256,analyzer_sha256,candidate_count,actor,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                    (receipt,lineage_id,mtime_ns,source_identity,source_sha256,analyzer_sha256,len(candidates),actor,datetime.now(timezone.utc).isoformat()))
+                for number,row in enumerate(candidates):
+                    require(set(row)=={'summary','line_start','line_end','quote','kind','destination','destination_reason'},'candidate_storage_schema')
+                    require(row['kind'] in KINDS and row['destination'] in DESTINATIONS,'candidate_enum_invalid')
+                    require(text(row['summary'],500,native_ids)==row['summary'] and text(row['destination_reason'],300,native_ids)==row['destination_reason'],'candidate_unsanitized')
+                    require(row['quote'] is None or text(row['quote'],300,native_ids)==row['quote'],'candidate_quote_unsanitized')
+                    identity=digest({'receipt':receipt,'ordinal':number})
+                    conn.execute("INSERT INTO insight_candidates(id,lineage_id,receipt_id,line_start,line_end,summary,quote,kind,destination,destination_reason,state,version) VALUES(?,?,?,?,?,?,?,?,?,?,'proposed',0)",
+                        (identity,lineage_id,receipt,row['line_start'],row['line_end'],row['summary'],row['quote'],row['kind'],row['destination'],row['destination_reason']))
+                    if source_bytes is not None:
+                        from insight_harvest import native_occurrence
+                        require(isinstance(source_bytes,bytes) and hashlib.sha256(source_bytes).hexdigest()==source_sha256,'occurrence_source_changed')
+                        observed=native_occurrence(source_bytes,row['line_start'],row['line_end'])
+                        if observed is not None:conn.execute('UPDATE insight_candidates SET occurrence_json=? WHERE id=?',(json.dumps(observed,sort_keys=True),identity))
+                    conn.execute('INSERT INTO insight_candidate_audit(candidate_id,version,actor,reason,action,destination,created_at) VALUES(?,?,?,?,?,?,?)',
+                        (identity,0,actor,'explicit owner-selected analysis','propose',row['destination'],datetime.now(timezone.utc).isoformat()))
+                return dict(conn.execute('SELECT * FROM insight_harvest_receipts WHERE id=?',(receipt,)).fetchone())
+
+    def merge_fleet_recurrences(self,candidates,*,observations=None,threshold=3,window_days=30,now=None):
+        from insight_harvest import merge_fleet_store
+        return merge_fleet_store(self,candidates,observations=observations,threshold=threshold,window_days=window_days,now=now)
+
+    def disposition_insight(self, *, candidate_id, expected_version, action, destination, reason, actor, proposal, content,
+                             project_root, owner_reference, fleet_bundle=None, specs_dir=None):
+        from insight_harvest import owner_choice, require, route_decision, proposal_bytes, DESTINATIONS, text, publish_proposal
+        request={'action':action,'candidate_id':candidate_id,'version':expected_version,'destination':destination,'reason':reason}
+        if fleet_bundle is not None:
+            from insight_harvest import fine_digest
+            request['fleet_proposal_sha256']=fine_digest(fleet_bundle)
+        require(owner_choice(project_root,owner_reference,request)==actor,'route_owner_changed')
+        require(text(reason,300)==reason and '\n' not in reason and '\r' not in reason,'owner_reason_invalid')
+        expected=Path(project_root)/'reports/SPEC-NS-KIT-256/proposals'/(candidate_id+'-v'+str(expected_version+1)+'-'+DESTINATIONS[destination])
+        require(Path(proposal)==expected,'proposal_location_invalid')
+        for parent in [expected,*expected.parents]: require(not parent.is_symlink(),'proposal_symlink_refused')
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                raw=conn.execute('SELECT * FROM insight_candidates WHERE id=?',(candidate_id,)).fetchone()
+                require(raw is not None,'candidate_missing')
+                row=dict(raw)
+                if row['source_type']=='fleet':
+                    from insight_harvest import require_fleet_target
+                    require_fleet_target(self,project_root)
+                source=conn.execute('SELECT * FROM harness_sessions WHERE id=?',(row['lineage_id'],)).fetchone()
+                native_ids=[value for item in conn.execute('SELECT native_session_id,native_agent_id,parent_native_session_id FROM harness_sessions') for value in item if value]
+                require(text(reason,300,native_ids)==reason,'owner_reason_private_identity')
+                from insight_harvest import fleet_route_allowed
+                require(fleet_route_allowed(row,action,True,row['version']==expected_version,destination),'candidate_route_refused')
+                if specs_dir is not None:require(Path(default_db_path_for_specs_dir(Path(specs_dir))).resolve()==self.db_path.resolve(),'proposal_store_changed')
+                require(content==proposal_bytes(row,destination=destination,reason=reason,project_root=project_root,fleet_bundle=fleet_bundle,specs_dir=specs_dir),'proposal_content_changed')
+                # Exclusive/idempotent artifact publication; a failed DB commit may
+                # leave a proposal-only artifact, never a destination side effect.
+                publish_proposal(project_root,expected.name,content)
+                state={'accept':'accepted','reroute':'rerouted','discard':'discarded'}[action]
+                conn.execute('UPDATE insight_candidates SET state=?,version=version+1,destination=?,destination_reason=? WHERE id=?',(state,destination,reason,candidate_id))
+                if row['source_type']=='fleet':
+                    evidence=json.loads(row['fleet_evidence'])
+                    if action=='accept':conn.execute('UPDATE insight_candidates SET accepted_snapshot=? WHERE id=?',(content.decode(),candidate_id))
+                    if action=='discard':conn.execute('UPDATE insight_candidates SET discard_projects=? WHERE id=?',(evidence['project_count'],candidate_id))
+                conn.execute('INSERT INTO insight_candidate_audit(candidate_id,version,actor,reason,action,destination,created_at) VALUES(?,?,?,?,?,?,?)',
+                    (candidate_id,expected_version+1,actor,reason,action,destination,datetime.now(timezone.utc).isoformat()))
+                return {'candidate_id':candidate_id,'state':state,'version':expected_version+1,'proposal':expected.name}
+
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+        # WAL initialization can return SQLITE_BUSY immediately on concurrent
+        # first opens. Share SQLite's existing five-second budget across retries.
+        deadline = time.monotonic() + _SQLITE_CONNECT_TIMEOUT
+        while True:
+            conn = sqlite3.connect(
+                str(self.db_path), timeout=max(0.0, deadline - time.monotonic())
+            )
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA foreign_keys=ON")
+                # Setup retries must not shorten later write-lock waits.
+                conn.execute(f"PRAGMA busy_timeout={int(_SQLITE_CONNECT_TIMEOUT * 1000)}")
+                return conn
+            except sqlite3.OperationalError as error:
+                conn.close()
+                code = getattr(error, "sqlite_errorcode", None)
+                remaining = deadline - time.monotonic()
+                if (not isinstance(code, int)
+                        or code & 0xff not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                        or remaining <= 0):
+                    raise
+                time.sleep(min(0.01, remaining))
+            except BaseException:
+                conn.close()
+                raise
 
     def _fetch_one(self, sql: str, params: tuple[Any, ...]) -> sqlite3.Row | None:
         with closing(self._connect()) as conn:
@@ -1571,6 +2206,14 @@ class StatusStore:
                 _migrate_v4_to_v5(conn)
             if version < 6:
                 _migrate_v5_to_v6(conn)
+            if version < 7:
+                _migrate_v6_to_v7(conn)
+            if version < 8:
+                _migrate_v7_to_v8(conn)
+            if version < 9:
+                _migrate_v8_to_v9(conn)
+            if version < 10:
+                _migrate_v9_to_v10(conn)
 
 
 def _schema_version(conn: sqlite3.Connection) -> int:
@@ -1729,9 +2372,9 @@ def _migrate_v5_to_v6(conn: sqlite3.Connection) -> None:
 
 FRONTMATTER_RECONCILE_STATUSES = frozenset({
     "planned", "draft", "ready", "in_progress", "blocked",
-    "active", "done", "superseded", "retired",
+    "active", "done", "superseded", "retired", "closed",
 })
-TERMINAL_DURABLE_STATUSES = frozenset({"done", "blocked"})
+TERMINAL_DURABLE_STATUSES = frozenset({"done", "blocked", "closed"})
 SYNC_DURABLE_TERMINAL_AHEAD = "durable-terminal-ahead-of-file"
 SYNC_DURABLE_STALE_BEHIND = "durable-stale-behind-file"
 
@@ -1763,9 +2406,13 @@ def should_reconcile_frontmatter_status(
     calls the automated terminal-decision projector.
     """
     durable_status = str(durable_state.get("status", ""))
+    if durable_status == "in_progress" and (durable_state.get("payload") or {}).get("publication") == "status-store":
+        return False
     if durable_status == frontmatter_status:
         return False
     if durable_status in TERMINAL_DURABLE_STATUSES:
+        return False
+    if frontmatter_status == "closed":
         return False
     if frontmatter_status not in FRONTMATTER_RECONCILE_STATUSES:
         return False
@@ -1851,9 +2498,10 @@ def read_durable_states_readonly(db_path: Path, spec_ids: Iterable[str]) -> dict
     """SPEC-359 R5/R6: batch-read latest durable rows without creating or migrating the store.
 
     ``StatusStore(...)`` creates the file and runs schema migrations, which a
-    diagnostic read must never do. This opens the existing database read-only
-    and returns ``{}`` when it is absent or unreadable -- "no durable evidence",
-    not an error.
+    diagnostic read must never do. Even SQLite's mode=ro can create live WAL
+    sidecars. Read stable DB/WAL bytes into a disposable snapshot instead, as in
+    unblock_spec.inspect_packet; never open the source with SQLite. Returns
+    ``{}`` for absent, moving, orphaned or unreadable input, not an empty peer set.
     """
     wanted = [str(spec_id) for spec_id in spec_ids]
     path = Path(db_path)
@@ -1861,18 +2509,38 @@ def read_durable_states_readonly(db_path: Path, spec_ids: Iterable[str]) -> dict
         return {}
     states: dict[str, dict[str, Any] | None] = {spec_id: None for spec_id in wanted}
     try:
-        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        with closing(conn):
-            for start in range(0, len(wanted), _BATCH_READ_CHUNK):
-                chunk = wanted[start:start + _BATCH_READ_CHUNK]
-                rows = conn.execute(
-                    "SELECT * FROM status_checkpoints WHERE id IN (SELECT MAX(id) FROM status_checkpoints "
-                    f"WHERE spec_id IN ({','.join('?' * len(chunk))}) GROUP BY spec_id)",
-                    tuple(chunk),
-                ).fetchall()
-                for row in rows:
-                    states[str(row["spec_id"])] = _checkpoint_from_row(row).to_dict()
+        import tempfile
+        sources = (path, Path(str(path) + "-wal"))
+        def capture():
+            result = {}
+            for source in sources:
+                if source.is_symlink():
+                    raise OSError("status snapshot source is a symlink")
+                try:
+                    result[source] = source.read_bytes()
+                except FileNotFoundError:
+                    result[source] = None
+            return result
+        before = capture()
+        if before[path] is None or before != capture():
+            return {}
+        with tempfile.TemporaryDirectory(prefix="nightshift-status-read-") as directory:
+            snapshot = Path(directory) / "status.db"
+            for source, content in before.items():
+                if content is not None:
+                    Path(str(snapshot) + ("-wal" if source != path else "")).write_bytes(content)
+            conn = sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+            with closing(conn):
+                for start in range(0, len(wanted), _BATCH_READ_CHUNK):
+                    chunk = wanted[start:start + _BATCH_READ_CHUNK]
+                    rows = conn.execute(
+                        "SELECT * FROM status_checkpoints WHERE id IN (SELECT MAX(id) FROM status_checkpoints "
+                        f"WHERE spec_id IN ({','.join('?' * len(chunk))}) GROUP BY spec_id)",
+                        tuple(chunk),
+                    ).fetchall()
+                    for row in rows:
+                        states[str(row["spec_id"])] = _checkpoint_from_row(row).to_dict()
     except (sqlite3.Error, OSError):
         return {}
     return states
@@ -2129,6 +2797,110 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _migrate_v6_to_v7(conn: sqlite3.Connection) -> None:
+    """SPEC255 adds only the private lineage table/index and version metadata."""
+    with conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS harness_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            spec_id TEXT NOT NULL, run_id TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('coordinator','orchestrator','worker','verifier','ac_review','research','unblock','other')),
+            harness TEXT NOT NULL CHECK(harness IN ('claude-code','codex','hermes','other')), native_session_id TEXT NOT NULL,
+            native_agent_id TEXT CHECK(native_agent_id IS NULL OR length(native_agent_id)>0),
+            parent_native_session_id TEXT, model TEXT NOT NULL, agent_type TEXT NOT NULL,
+            worktree_fingerprint TEXT NOT NULL, first_seen_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL, ended_at TEXT,
+            capture_source TEXT NOT NULL CHECK(capture_source IN ('hook','skill_launch','self_report'))
+        )""")
+        conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS harness_sessions_identity
+            ON harness_sessions(spec_id,run_id,role,harness,native_session_id,COALESCE(native_agent_id,''))""")
+        conn.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
+
+
+def _migrate_v7_to_v8(conn: sqlite3.Connection) -> None:
+    """One private queue plus durable zero-result receipts, audit and producer metadata."""
+    with conn:
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS insight_run_signals(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, spec_id TEXT NOT NULL, run_id TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('verifier_fail','ac_veto','unblock_rung')),
+            ordinal INTEGER NOT NULL CHECK(ordinal>=0), event_key TEXT NOT NULL,
+            UNIQUE(spec_id,run_id,event_key));
+        CREATE TABLE IF NOT EXISTS insight_harvest_receipts(
+            id TEXT PRIMARY KEY, lineage_id INTEGER NOT NULL REFERENCES harness_sessions(id),
+            mtime_ns INTEGER NOT NULL CHECK(mtime_ns>=0), source_identity TEXT NOT NULL,
+            source_sha256 TEXT NOT NULL, analyzer_sha256 TEXT NOT NULL,
+            candidate_count INTEGER NOT NULL CHECK(candidate_count BETWEEN 0 AND 64),
+            actor TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(lineage_id,mtime_ns));
+        CREATE TABLE IF NOT EXISTS insight_candidates(
+            id TEXT PRIMARY KEY, lineage_id INTEGER NOT NULL REFERENCES harness_sessions(id),
+            receipt_id TEXT NOT NULL REFERENCES insight_harvest_receipts(id),
+            line_start INTEGER NOT NULL CHECK(line_start>0), line_end INTEGER NOT NULL CHECK(line_end>=line_start),
+            summary TEXT NOT NULL CHECK(length(summary)<=500), quote TEXT CHECK(length(quote)<=300),
+            kind TEXT NOT NULL CHECK(kind IN ('failure_cause','design_rationale','tooling_gap','protocol_friction','reusable_pattern')),
+            destination TEXT NOT NULL CHECK(destination IN ('devkb','project_knowledge','cortex','nightshift_followup','argo_evolve','discard')),
+            destination_reason TEXT NOT NULL CHECK(length(destination_reason)<=300),
+            state TEXT NOT NULL CHECK(state IN ('proposed','accepted','rerouted','discarded')),
+            version INTEGER NOT NULL CHECK(version>=0));
+        CREATE TABLE IF NOT EXISTS insight_candidate_audit(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, candidate_id TEXT NOT NULL REFERENCES insight_candidates(id),
+            version INTEGER NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL,
+            action TEXT NOT NULL CHECK(action IN ('propose','accept','reroute','discard')),
+            destination TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(candidate_id,version));
+        UPDATE meta SET value='8' WHERE key='schema_version';
+        """)
+
+
+def _migrate_v8_to_v9(conn: sqlite3.Connection) -> None:
+    """Exclusive typed provenance in the same queue; every v8 row/audit survives."""
+    with conn:
+        conn.executescript("""
+        BEGIN IMMEDIATE;
+        CREATE TABLE insight_candidates_v9(
+            id TEXT PRIMARY KEY, lineage_id INTEGER REFERENCES harness_sessions(id),
+            receipt_id TEXT REFERENCES insight_harvest_receipts(id), line_start INTEGER,line_end INTEGER,
+            summary TEXT NOT NULL CHECK(length(summary)<=500),quote TEXT CHECK(length(quote)<=300),
+            kind TEXT NOT NULL CHECK(kind IN ('failure_cause','design_rationale','tooling_gap','protocol_friction','reusable_pattern','fleet_recurrence')),
+            destination TEXT NOT NULL CHECK(destination IN ('devkb','project_knowledge','cortex','nightshift_followup','argo_evolve','discard')),
+            destination_reason TEXT NOT NULL CHECK(length(destination_reason)<=300),
+            state TEXT NOT NULL CHECK(state IN ('proposed','accepted','rerouted','discarded')),version INTEGER NOT NULL CHECK(version>=0),
+            source_type TEXT NOT NULL DEFAULT 'transcript' CHECK(source_type IN ('transcript','fleet')),
+            occurrence_json TEXT,fleet_evidence TEXT,accepted_snapshot TEXT,discard_projects INTEGER NOT NULL DEFAULT 0 CHECK(discard_projects>=0),
+            CHECK((source_type='transcript' AND kind!='fleet_recurrence' AND lineage_id IS NOT NULL AND receipt_id IS NOT NULL
+                   AND line_start IS NOT NULL AND line_start>0 AND line_end IS NOT NULL AND line_end>=line_start
+                   AND fleet_evidence IS NULL AND accepted_snapshot IS NULL AND discard_projects=0)
+               OR (source_type='fleet' AND kind='fleet_recurrence' AND lineage_id IS NULL AND receipt_id IS NULL
+                   AND line_start IS NULL AND line_end IS NULL AND quote IS NULL AND occurrence_json IS NULL AND fleet_evidence IS NOT NULL)));
+        INSERT INTO insight_candidates_v9(id,lineage_id,receipt_id,line_start,line_end,summary,quote,kind,destination,destination_reason,state,version)
+            SELECT id,lineage_id,receipt_id,line_start,line_end,summary,quote,kind,destination,destination_reason,state,version FROM insight_candidates;
+        CREATE TABLE insight_candidate_audit_v9(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,candidate_id TEXT NOT NULL REFERENCES insight_candidates_v9(id),
+            version INTEGER NOT NULL,actor TEXT NOT NULL,reason TEXT NOT NULL,
+            action TEXT NOT NULL CHECK(action IN ('propose','accept','reroute','discard','merge','reopen')),
+            destination TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(candidate_id,version));
+        INSERT INTO insight_candidate_audit_v9 SELECT * FROM insight_candidate_audit;
+        DROP TABLE insight_candidate_audit;
+        DROP TABLE insight_candidates;
+        ALTER TABLE insight_candidates_v9 RENAME TO insight_candidates;
+        ALTER TABLE insight_candidate_audit_v9 RENAME TO insight_candidate_audit;
+        UPDATE meta SET value='9' WHERE key='schema_version';
+        COMMIT;
+        """)
+
+
+def _migrate_v9_to_v10(conn: sqlite3.Connection) -> None:
+    """Append-only optional native provenance; all prior authority survives."""
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute('CREATE TABLE IF NOT EXISTS domain_executions ('
+            'receipt_digest TEXT PRIMARY KEY CHECK(length(receipt_digest)=64), '
+            'run_id TEXT NOT NULL, spec_id TEXT NOT NULL, recorded_at TEXT NOT NULL, record_json TEXT NOT NULL)')
+        for action in ('UPDATE', 'DELETE'):
+            conn.execute(f"CREATE TRIGGER IF NOT EXISTS domain_execution_no_{action.lower()} "
+                f"BEFORE {action} ON domain_executions BEGIN "
+                "SELECT RAISE(ABORT, 'domain executions are append-only'); END")
+        conn.execute("UPDATE meta SET value='10' WHERE key='schema_version'")
+
+
 if __name__ == "__main__":
     import sys
 
@@ -2153,13 +2925,19 @@ def _terminal_projection_diagnostics(conn, spec_ids):
                 for row in cleanup_rows}
     histories = {}
     for row in events:
-        histories.setdefault((row['spec_id'], row['run_id']), []).append(_json_loads(row['payload_json']))
+        histories.setdefault((row['spec_id'], row['run_id']), []).append({**_json_loads(row['payload_json']), '_event_id': int(row['id'])})
     result = {}
     for row in decisions:
         history = histories.get((row['spec_id'], row['run_id']), [])
         last = history[-1] if history else {}
         completed = last.get('phase') in {'completed', 'metadata_completed'}
+        from spec_artifacts import UNCHECKED_LE_PROJECTION_REFUSAL
+        unchecked = (last.get('event') == 'terminal_frontmatter_unchecked_le_recovery'
+                     or (last.get('reason') == UNCHECKED_LE_PROJECTION_REFUSAL and last.get('original_event_id') is None))
         result[row['spec_id']] = {
+            'accepted_application_completion': row['decision'] == 'done',
+            'pending_reason': 'unchecked_le_bookkeeping' if unchecked and not completed else None,
+            'original_failure_event_id': (last.get('binding') or {}).get('original_failure_event_id', last.get('_event_id')) if unchecked else None,
             'decision': row['decision'], 'run_id': row['run_id'],
             'projection': 'completed' if completed else 'pending',
             'cleanup_eligible': completed,
@@ -2168,7 +2946,7 @@ def _terminal_projection_diagnostics(conn, spec_ids):
                 ('sealed tracked closure awaits ordinary commit' if history else
                  'accepted decision awaits bounded parent completion inputs and tracked closure'),
             'findings': [] if completed else [last.get('reason')] if last.get('reason') else [],
-            'recovery_action': None if completed else 'queue.recover_terminal_projection(handle)',
+            'recovery_action': None if completed else ('queue.recover_terminal_projection(handle, unchecked_le_recovery=request)' if unchecked else 'queue.recover_terminal_projection(handle)'),
         }
     return result
 

@@ -116,7 +116,33 @@ def promote_to_ready(
             "not draft or planned"
         )
 
+    from project_spec_rules import capture_for_spec, verify_current
+    from validate_specs import validate_project_spec_rules
+    project_policy = capture_for_spec(path)
+    policy_findings = validate_project_spec_rules({**fm, 'status': target_status}, parsed.body, path,
+        policy_bundle=project_policy, promotion=True)
+    fatal_policy = [item for item in policy_findings if not item.startswith('WARNING: ')]
+    if fatal_policy:
+        raise PromotionError('; '.join(fatal_policy))
+    findings = list(findings) + [item for item in policy_findings if item.startswith('WARNING: ')]
+    from ac_literal_pins import findings as ac_pin_findings
+    from validate_specs import validate_draft_formats
+    format_results = validate_draft_formats({**fm, 'status': target_status}, parsed.body, path, promotion=True)
+    if any(not item.startswith('WARNING: ') for item in format_results):
+        raise PromotionError('; '.join(format_results))
+    pin_findings = ac_pin_findings({**fm, 'status': target_status}, parsed.body, promotion=True)
+    fatal_pins = [item for item in pin_findings if not item.startswith('WARNING: ')]
+    if fatal_pins:
+        raise PromotionError('; '.join(fatal_pins))
+    # Accepted local reasons remain visible in ordinary indexed context records.
+    findings = list(findings) + [item for item in pin_findings if item.startswith('WARNING: ')]
+
     # R4: refuse before any write (including the gap-resolution write below).
+    from validate_specs import validate_attested_evidence
+    attestation_findings = validate_attested_evidence({**fm, 'status': target_status}, parsed.body, path,
+                                                      require_approval=target_status == 'ready')
+    if attestation_findings:
+        raise PromotionError('; '.join(attestation_findings))
     readiness_refused, readiness = readiness_refusal(
         fm, parsed.body, reviewed=readiness_reviewed, specs_dir=path.parent)
     if readiness_refused:
@@ -135,6 +161,9 @@ def promote_to_ready(
         fm, specs_dir=path.parent
     ) is not None
 
+    policy_changed = verify_current(project_policy, path.parent.parent / "config.yaml")
+    if policy_changed:
+        raise PromotionError("; ".join(policy_changed))
     if unresolved:
         if gap_resolution is None:
             raise PromotionError(
@@ -158,6 +187,9 @@ def promote_to_ready(
     if refusal:
         raise PromotionError(refusal)
 
+    policy_changed = verify_current(project_policy, path.parent.parent / "config.yaml")
+    if policy_changed:
+        raise PromotionError("; ".join(policy_changed))
     checkpoint = status_store.transition_commit_backed(
         path, target_status, run_id=run_id, source="promotion",
         reason=reason, actor=actor,

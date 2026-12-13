@@ -52,19 +52,11 @@ Requires: the canonical Nightshift repository checkout, `release.py`, `release_c
    `config.yaml`, migration outputs, generated `metrics/*.yaml`, specs,
    knowledge, registries, run evidence, and application code are project-owned.
    Any overlap between those sets fails closed before mutation.
-5. Run the release-metadata capability probe, then the canonical Nightshift
-   suite exactly once through the same declared dependency-capable environment.
-   Never substitute ambient `python3`. Do not proceed to fleet mutation unless
-   the probe and suite are green.
+5. From repo root: `python3 canonical/release_coordinator.py --qualify`: manifest/invariants/floor, preparation/probe and full native suite or eligible reuse. Only native proof qualifies: no ambient suite, fast/focused or manual pass/duration substitute. Retain `NS-RELEASE-QUALIFICATION`; repair its named input, then rerun.
 
-The apply preflight's own gates, in order: finding-family floor and suite headroom on the
-last recorded run (both also reported by `--dry-run`), probe, full suite, headroom on the run
-just recorded. Do not repeat them in a release spec; `python3 release.py finding-floor` runs the floor alone.
+[Shared qualification](../GIT.md#canonical-native-qualification) defines guarded paths, bindings,24-hour expiry and required subsets. Keep independent review, serialized integration and fresh-main validation. No duplicate FULL for eligible reuse/recording; changed inputs need fresh proof.
 
-Reuse (SPEC-NS-KIT-126): instead of the full suite, the apply runs `RELEASE_MECHANICAL_TESTS` when the newest
-suite record passed, is under 24 hours old, was clean at both ends, the canonical tree is clean and every path
-changed since its commit is in `RELEASE_MECHANICAL_PATHS` (version-bearing files: version lines only). Any other
-case runs the full suite. The result shows `canonical_suite_result: reused`, `canonical_suite_reused_from` and the subset outcome.
+Apply rechecks the shared authority and current fleet policy/windows, source-cut/manifest, migrations, smokes, copy/commit and handoffs. Floor/headroom appear in dry-run; apply checks new-run headroom. Qualification touches no fleet install and proves no delivery. Reuse reports `canonical_suite_result: reused`, `canonical_suite_reused_from` and subset result. `python3 release.py finding-floor` alone cannot qualify.
 
 ### Step 2: Fleet dry-run
 

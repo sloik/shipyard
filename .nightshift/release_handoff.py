@@ -33,14 +33,9 @@ SKILL_ASSET_PATHS = frozenset({"Skills/nightshift/prompts/prebuilt.json"})
 PENDING_MANIFEST_FINGERPRINT = "pending-release-manifest-fingerprint-v1"
 RELEASE_HANDOFF_DECLARATION_POLICY_DATE = date(2026, 8, 8)
 CURRENT_SPEC_TEMPLATE_VERSION = 8
-# SPEC-271 R1: the terminal non-delivering status set, derived structurally
-# from ``lifecycle.LIFECYCLE_TRANSITIONS`` -- never redefined independently,
-# so code and docs (SPEC-GUIDE.md) cannot drift from the registry's own
-# transition table. ``lifecycle.terminal_statuses()`` returns every status
-# with no outgoing transition ({"done", "superseded"} today). Of those,
-# "done" is delivering by definition and stays fully gated by R4; the one
-# terminal status that is also non-delivering is "superseded".
-TERMINAL_NON_DELIVERING_STATUSES = lifecycle.terminal_statuses() - {"done"}
+# Settled is a delivery classification, not the absence of outgoing edges:
+# a constraint closure may reopen while its old handoff remains non-delivering.
+TERMINAL_NON_DELIVERING_STATUSES = lifecycle.settled_non_delivering_statuses()
 MISSING_RELEASE_HANDOFF_DECLARATION_ERROR = (
     "release_handoff declaration required: choose impact: required "
     "or impact: exempt with a reason"
@@ -91,6 +86,7 @@ _SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 _PRIVATE_KEYS = frozenset(
     {"telemetry", "private_path", "absolute_path", "dropbox_root"}
 )
+
 
 
 def _contains_private_data(value: Any, key: str = "") -> bool:
@@ -595,6 +591,21 @@ def _repair_native_inventory(record: Mapping, record_path: Path) -> dict[str, st
         if event["when"] in bucket:
             raise ValueError("duplicate native phase")
         bucket[event["when"]] = event
+    # Subtest reports (pytest 9 unittest subTest) are retained apart from the
+    # one-phase-per-node reports. Each must name a catalogued node; any failed
+    # subtest fails its node even when the parent's own call passed.
+    subtests = obs["binding"].get("repair_subtests", [])
+    if not isinstance(subtests, list):
+        raise ValueError("unsupported native subtest record")
+    failed_subtests, subtest_nodes = set(), set()
+    for event in subtests:
+        if (not isinstance(event, dict) or set(event) != {"nodeid", "outcome"}
+                or event["nodeid"] not in phases
+                or event["outcome"] not in {"passed", "failed", "skipped"}):
+            raise ValueError("unattributed or unsupported native subtest")
+        subtest_nodes.add(event["nodeid"])
+        if event["outcome"] == "failed":
+            failed_subtests.add(event["nodeid"])
     outcomes = {}
     for node, events in phases.items():
         if ("setup" not in events or "teardown" not in events
@@ -612,6 +623,10 @@ def _repair_native_inventory(record: Mapping, record_path: Path) -> dict[str, st
             outcomes[node] = "XFAIL" if events["setup"]["wasxfail"] else "SKIP"
         else:
             raise ValueError("unsupported setup failure")
+        if node in subtest_nodes and "call" not in events:
+            raise ValueError("native subtest without a call phase")
+        if node in failed_subtests and outcomes[node] == "PASS":
+            outcomes[node] = "FAIL"
     name = record["test_durations_artifact"]
     if not isinstance(name, str) or Path(name).name != name:
         raise ValueError("unsafe native JUnit reference")
@@ -627,9 +642,22 @@ def _repair_native_inventory(record: Mapping, record_path: Path) -> dict[str, st
                       else "SKIP" if case.find("skipped") is not None else "PASS")
     expected = {}
     for node, outcome in outcomes.items():
-        parts = node.split("::")
+        # pytest's JUnit writer splits only the address before the first "[",
+        # so a "::" inside a parameter id stays in the case name.
+        address, bracket, parameters = node.partition("[")
+        parts = address.split("::")
+        parts[-1] += bracket + parameters
         key = (parts[0][:-3].replace("/", ".") + ("." + ".".join(parts[1:-1]) if len(parts) > 2 else ""), parts[-1])
         expected[key] = "SKIP" if outcome in {"SKIP", "XFAIL"} else outcome
+    # A module skipped as a whole at collection (a platform-bound suite) has no
+    # node. pytest writes exactly one skipped case for it, with an empty
+    # classname and the module's dotted name. Only that shape is set aside, and
+    # only for a module that contributed no collected node.
+    modules = {node.split("::", 1)[0] for node in outcomes}
+    cases = {key: status for key, status in cases.items()
+             if not (key[0] == "" and status == "SKIP" and isinstance(key[1], str)
+                     and re.fullmatch(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*", key[1])
+                     and key[1].replace(".", "/") + ".py" not in modules)}
     if len(expected) != len(outcomes) or cases != expected:
         raise ValueError("native JUnit/catalog mismatch")
     failures = any(value in {"FAIL", "ERROR", "XPASS"} for value in outcomes.values())
@@ -646,7 +674,7 @@ def record_repair_coverage(canonical: Path, receipt: Mapping) -> dict[str, int]:
     """
     import subprocess
     from datetime import datetime, timezone
-    from release_coordinator import _repair_environment_digest
+    from nightshift_verification.completion_policy import _repair_environment_digest
     canonical = canonical.resolve()
     if (not isinstance(receipt, Mapping) or receipt.get("schema_version") != 1
             or receipt.get("outcome") != "repair-composed"
@@ -691,7 +719,7 @@ def record_repair_coverage(canonical: Path, receipt: Mapping) -> dict[str, int]:
     manifest = json.loads((canonical / "release-manifest.json").read_text())
     if receipt.get("manifest_fingerprint") != manifest["fingerprint"]:
         raise ValueError("repair manifest drift")
-    from release import release_entries
+    from nightshift_contracts.payload_validation import release_entries
     a, b = old["stable"], new["stable"]
     changed_keys = {key for key in a.keys() | b.keys() if a.get(key) != b.get(key)}
     if (old.get("scenario") != "LE2" or new.get("scenario") != "LE2"
@@ -947,7 +975,7 @@ def validate_spec_handoff(
         return ["release_handoff impact must be required or exempt"]
     if str(frontmatter.get("status", "")) in TERMINAL_NON_DELIVERING_STATUSES:
         # R2 (SPEC-271): once a spec reaches a terminal non-delivering status
-        # (currently just "superseded"), the impact: required declaration it
+        # (superseded or closed), the impact: required declaration it
         # carried while live describes past intent, not a live obligation.
         # This is the default outcome of reaching that status -- no action
         # required, and the declaration itself is never touched here. R4
@@ -1009,7 +1037,7 @@ def reclassify_terminal_declaration(
     status_store: Any,
     source: str = "release-handoff-reclassification",
 ) -> dict[str, Any]:
-    """Re-classify a ``superseded`` spec's ``release_handoff`` declaration (R3).
+    """Re-classify a settled non-delivering spec's ``release_handoff`` declaration (R3).
 
     This is the *only* sanctioned way to change a declaration once a spec has
     gone terminal (R2's suppression above is the default, no-action outcome;
@@ -1065,6 +1093,7 @@ def reclassify_terminal_declaration(
         note=reason_text,
         payload={
             "spec_path": str(path),
+            **({"closure": fm["closure"]} if status == "closed" and "closure" in fm else {}),
             "release_handoff_reclassification": {
                 "from": old_declaration,
                 "to": new_declaration,

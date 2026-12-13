@@ -10,7 +10,7 @@ This generated entry point is checked by `vocabulary.py audit`; consumer-specifi
 | `id_kind` | ID kind | The leading word of a spec ID; not the frontmatter type. | SPEC, BUG, NFR, QUESTIONS |
 | `title` | Title | Human-readable spec name. | — |
 | `type` | Type | The kind of work a spec describes. | feature, bugfix, refactor, eval, nfr, main, docs, research, distillation, fact-check, review, analysis, reconciliation, valuation, scoring, report, questions, task |
-| `status` | Status | Stored lifecycle maturity and scheduling intent; not a derived gate. | draft, planned, ready, in_progress, blocked, done, superseded, active, retired |
+| `status` | Status | Stored lifecycle maturity and scheduling intent; not a derived gate. | draft, planned, ready, in_progress, blocked, done, superseded, closed, active, retired |
 | `priority` | Priority | Lower number means higher within-layer priority. | — |
 | `layer` | Layer | Dependency ordering tier: 0 foundation through 3 polish. | 0, 1, 2, 3 |
 | `after` | Dependencies | Hard execution dependencies by spec ID. | — |
@@ -39,6 +39,7 @@ This generated entry point is checked by `vocabulary.py audit`; consumer-specifi
 | `scope` | Scope | Files this spec may change (write) and may read. | — |
 | `artifacts` | Artifacts | Typed decision and evidence files indexed for this spec. | — |
 | `roles` | Roles | Run | run, worker, orchestrator, parent |
+| `superseded_by` | Superseded by | The spec that replaces a superseded spec. | — |
 
 ## Registry-derived definitions
 
@@ -173,3 +174,7 @@ The entries in the spec's artifact index (transitions
 ### Roles
 
 Roles separate execution from coordination and parent resolution.
+
+### Superseded by
+
+Optional pointer on a superseded spec (or a retired NFR-family spec) to its successor: a local spec ID, or a list of local IDs and {project, spec} mappings for another registered project's spec. validate_specs.py checks it (SPEC-NS-KIT-352); the board shows it and the derived inverse.

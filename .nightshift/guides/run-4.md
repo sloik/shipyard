@@ -1,17 +1,15 @@
-Load when: you run `/nightshift run` or `/nightshift kickoff` and have reached the steps listed under Covers.
-Covers: part 4 of 8 of the run procedure: Step 5c: Independent verification pass (before the merge decision); within: a; Git-mutation-evidence caveat (SPEC-309 R3, AC2); `{scope_summary}` (R5); Trusted kit and arm isolation (SPEC-NS-KIT-002-004); Reused baseline (SPEC-NS-KIT-002-002); Declared external evidence (SPEC-288).
-Not here: spec authoring (`/nightshift spec`), recovery of a blocked spec (`unblock.md`); the run's pinned executable blocks are in `pinned-briefs.md`, `pinned-checks.md` and `pinned-validator.md`.
-Requires: a ready spec in an installed project; read the parts in order: `run.md`, `run-2.md`, `run-3.md`, `run-4.md`, `run-5.md`, `run-6.md`, `run-7.md`, `run-8.md`.
+Load when: `/nightshift run` or `/nightshift kickoff` reaches Covers.
+Covers: Step5c a independent verification before merge; Git-mutation caveat (SPEC-309 R3, AC2); `{scope_summary}` (R5); trusted kit/arm isolation (SPEC-NS-KIT-002-004); baseline reuse (SPEC-NS-KIT-002-002); declared external evidence (SPEC-288).
+Not here: `/nightshift spec`; blocked recovery (`unblock.md`); executables: `pinned-briefs.md`, `pinned-checks.md`, `pinned-validator.md`.
+Requires: ready installed spec; ordered reading: `run.md`, `run-2.md`, `run-3.md`, `run-4.md`, `run-5.md`, `run-6.md`, `run-7.md`, `run-8.md`.
 
 # Run guide, part 4 of 8
 
 ### Step 5c: Independent verification pass (before the merge decision)
 
-When this gate was reached from a worker completion that produced an
-authoritative work result, first publish `work.completed` exactly once. Use
-`passed`, `failed`, `blocked`, `cancelled`, or `unknown` from the
-parent-observed result; a launch failure that never produced work does not
-fabricate this event.
+Authoritative worker results: publish `work.completed` exactly once with
+parent-observed `passed`,`failed`,`blocked`,`cancelled` or `unknown`. A launch
+failure with no work must not fabricate this event.
 
 ```bash
 PROJECT_ROOT=$(git rev-parse --show-toplevel) &&
@@ -21,8 +19,8 @@ PROJECT_ROOT=$(git rev-parse --show-toplevel) &&
   --event work.completed --outcome "{WORK_OUTCOME}"
 ```
 
-Immediately before preparing or dispatching the independent verifier, publish
-the real verification boundary exactly once:
+Before independent verifier preparation/dispatch,publish its actual boundary
+exactly once:
 
 ```bash
 PROJECT_ROOT=$(git rev-parse --show-toplevel) &&
@@ -32,104 +30,99 @@ PROJECT_ROOT=$(git rev-parse --show-toplevel) &&
   --event verification.requested --outcome unknown
 ```
 
-The parent does **not** re-derive the run's evidence in its own context. When the
-run resolves — wake source 1, or a `TERMINAL` wake from Step 5b — dispatch a
-`nightshift-verifier` agent, then audit its verdict with the validator below.
-**Merge, lifecycle and metrics decisions do not move**: the verifier produces
-evidence, the parent decides. This applies unconditionally, **including** specs
-with no test suite (`domain: protocol`/`type: docs`, `commands.test: null`) —
-those use the same mandatory dispatch with the adapted brief in (a-alt) below,
-never a parent self-check (SPEC-ARGO-061 R1/R2). The only sanctioned exception to
-mandatory dispatch is the narrow, explicitly-labeled `self-verified-experimental`
-path defined in Step 6's `Nightshift-Resolution-Kind` documentation, reserved for
-a pre-designated self-verified-arm measurement (originally `SPEC-ARGO-038-001`,
-now superseded by canonical `SPEC-223` — see that Resolution-Kind section for the
-currently-live designator) — not a routine fallback for any other spec.
+At wake1/Step5b `TERMINAL`,dispatch `nightshift-verifier`,audit below;parent
+never re-derives evidence and retains merge/lifecycle/metrics decisions. Also
+mandatory for `domain: protocol`/`type: docs`,`commands.test: null`: (a-alt),
+not self-check (SPEC-ARGO-061 R1/R2). Sole exception: Step6 explicitly labeled
+`self-verified-experimental`,pre-designated measurement;original
+`SPEC-ARGO-038-001`→canonical `SPEC-223`. Read live Resolution-Kind designator,
+never routine fallback.
 
-> **Why this pays, and the failure mode it must avoid.** A verifier the parent does
-> not check is just a second worker whose report is trusted — the exact problem
-> verification exists to solve, moved one level up. What makes the split sound is an
-> asymmetry: the verifier returns counts **and failing test names**, and the
-> validator **recomputes** the regression classification from those names and
-> compares it to what the verifier declared. `DECLARED_MATCH: no` means the
-> verifier's conclusions disagree with its own evidence. Auditing costs one command;
-> re-deriving costs a full run.
+> Validator recomputes classifications from names/counts,compares declaration.
+> `DECLARED_MATCH: no` means contradictory evidence;never just trust reports.
 
-**a. Compose the verifier brief.** It carries exactly five inputs — the branch, the
-baseline commit, the declared suites, the declared write scope (SPEC-300-002 R5),
-and the spec's ACs verbatim — and **no worker
-conclusions**, so the verifier cannot inherit them.
+**a. Compose the verifier brief.** Exactly five inputs: branch,baseline commit,
+declared suites,declared write scope (SPEC-300-002 R5),verbatim ACs;no worker conclusions.
 
-**Git-mutation-evidence caveat (SPEC-309 R3, AC2).** A worktree-isolated verifier is under the
-exact same sandbox boundary as a worktree-isolated worker (Step 4g above): it cannot perform
-commit-class git mutation, and cannot reliably re-execute even read-only `git status`/`git log`
-outside its own assigned surface. Never write or imply, in a brief for a spec whose ACs require
-independently re-executing a real `git commit`, that the dispatched verifier can fully re-run that
-evidence itself — BUG-021's first verifier brief made exactly this mistake. Instead, identify which
-AC(s) require it before dispatch and pre-declare, in the brief, that those specific AC(s) are
-expected to come back `unverifiable` with reason "cannot independently re-execute commit-class git
-mutation under worktree isolation" (see the matching Rule in both brief templates below, and the
-BUG-021 worked example after them).
+**Final acceptance (BUG-NS-KIT-309 a).** Full name-only scope
+diff stays. `author_artifact_name`/`spec_bookkeeping` never block either timing,
+even fresh remedial PASS;never hide/retime. Before-derivation
+`author_conclusion`/`required_deliverable` block PASS;later reads retain ordering/
+independence. Both [pinned briefs](pinned-briefs.md) require source/test/result
+derivation before trusted-kit `verification_report.py verify-evidence-projection --surface <assigned-arm>
+--candidate-revision-digest <dispatch-candidate-digest>` per arm for declared
+SPEC-391 projections. Independently check facts/candidate/source-artifact/committed-
+projection digests. Missing narrative/unprojected required content is unverifiable;
+placeholders prove nothing. Closed declarations/field allowlist/withholding/
+exposure rules unchanged.
 
-Classify scope with the assigned head arm as project root and its matching spec/kit.
-The standalone repository supplies exact Git inventory; it is not the classification root.
-Never substitute another arm, kit or spec.
-Classify scope against the assigned head arm project root and its corresponding spec/kit; keep container-level Git change paths exact.
+If exposed,record it in `contamination` and continue;per-exposure `{class, timing}`.
 
-**`{scope_summary}` (R5).** Read the spec's `scope:` from the spec file **on the
-configured main branch** (`scope_guard.scope_from_main`), never from the worker
-branch. When `scope.write` is empty or `scope:` is absent, render the literal text
-`project root (default)`. Otherwise render the `write` glob list verbatim, e.g.
-`src/search/** (deny: none)`. Immediately follow with one fixed sentence — the
-"implicit-rule summary" — verbatim regardless of the spec's own scope: "Kit-owned
+Known exposure provenance may set `kit_mandated_command: true`/`false`,never
+acceptance authority. Refusals retain class/timing/rule/provenance (omitted=
+`unknown`);free-text detail cannot set provenance.
+
+**Git-mutation-evidence caveat (SPEC-309 R3,AC2).** Step4g isolation forbids
+verifier/worker commit-class Git and reliable external `git status`/`git log`.
+Before dispatch predeclare ACs needing independent real `git commit` as
+`unverifiable`: "cannot independently re-execute commit-class git mutation under worktree isolation".
+Never promise full rerun (BUG-021);see matching template Rules/worked example.
+
+Classify scope using the assigned head-arm project root and matching spec/kit,
+never another arm/kit/spec. The standalone repository supplies exact container
+Git change paths,not the classification root.
+
+**`{scope_summary}` (R5).** Read configured-main `scope:` via
+`scope_guard.scope_from_main`,never worker. Empty `scope.write`/absent scope→
+`project root (default)`;otherwise verbatim write globs,e.g.
+`src/search/** (deny: none)`. Immediately append this fixed implicit-rule sentence
+verbatim regardless of scope: "Kit-owned
 evidence paths (`reports/**`, `metrics/**`, `red-proofs/**`, `runs/**`, `knowledge/attempts/**`, `release-handoffs/**`, `reports/_wip/**`, and this spec's own file) are always
 writable; a new `SPEC-*.md`/`NFR-*.md` file is writable only in the project's specs
 directory; targets with malformed names are never writable." Use this template
 verbatim:
 
-**Canonical verifier-gate boundary (SPEC-228, SPEC-239, SPEC-282; applies to both
-briefs below).** Before composing either brief, materialize one standalone
-sanitized Git repository with `.nightshift/verification_report.py
-prepare-dispatch`. This repository is the sole verifier read surface. It has
-its own object database and contains synthetic `verifier-baseline` and
-`verifier-head` refs with every tracked branch path except three withheld
-classes of report: the explicit run-report paths, every report whose path or
-content names the spec under verification (same-spec reports, SPEC-239), and
-every remaining report the candidate added, removed, or changed. Reports
-belonging to other specs and unchanged across both arms are deliberately
-**retained**, because canonical tests consume them as fixtures — so the
-surface is scoped by subject matter, not swept clean of report roots. Beyond
-the refs, `prepare-dispatch` also checks out each ref into its own dedicated,
-already-runnable working directory inside that same standalone repository
-(SPEC-282, R1/R2) — a synthetic ref alone is not dispatchable, because a
-verifier confined to read-only commands could never turn a bare tag into a
-filesystem tree without violating its own capability boundary. A linked
-worktree of the *source* repository, sparse checkout, deleted checkout file,
-or prompt-only prohibition is not an eligible substitute because the source
-object database would keep report blobs reachable; the two arm working
-directories are themselves worktrees of the *standalone* repository only,
-never of the source. The command must write durable containment evidence —
-which records the three withheld classes separately, the content hash of
-every retained report, and the exact working-directory path assigned to each
-arm — and succeed only when `git cat-file -e` fails for every withheld path at
-both refs. It exits nonzero with `verifier_surface_unavailable` rather than
-emitting a surface whose same-spec scope could not be computed, or whose two
-arm working directories could not both be materialized. The command emits one
-sanitized JSON dispatch plan containing only the standalone repository, its
-synthetic refs/commits, the two arm working directories
-(`arm_working_directories.baseline`/`.head`), neutral suite tuple/brief kind,
-and containment-evidence digest. It does not emit the source checkout, report
-paths, or parent-owned evidence path. Dispatch is forbidden when the command
-exits nonzero, the plan is invalid, or the harness cannot assign both emitted
-arm directories as the verifier's only working directories. Record that as
-controlled `evidence_gap` reason `verifier_surface_unavailable`; never
-substitute the run worktree or a parent self-check.
+**Canonical verifier-gate boundary (SPEC-228,SPEC-239,SPEC-282;both briefs).**
+Before briefs,`.nightshift/verification_report.py
+prepare-dispatch` creates the sole read surface: standalone sanitized Git with
+independent objects,synthetic `verifier-baseline`/`verifier-head` refs and two
+runnable checked-out arms of that repository only. Refs alone are insufficient;
+source-linked worktrees,sparse/deleted files and prompt bans are ineligible:
+source objects retain report blobs. Retain tracked paths except run reports,
+this-spec path/content reports and remaining candidate-added/removed/changed
+reports. Keep unchanged other-spec fixtures: subject-scoped withholding.
+Durable containment: three separate classes,retained-report hashes,exact arm
+directories;require `git cat-file -e` failure per withheld path/both refs.
+Unknown same-spec scope/missing arm refuses `verifier_surface_unavailable`.
+Public JSON only: repository/synthetic refs/commits,
+`arm_working_directories.baseline`/`.head`,neutral suite tuple/brief kind,
+containment digest;no source/report/private-evidence paths. Nonzero/invalid plan
+or unsupported exclusive two-arm assignment forbids dispatch: controlled
+`evidence_gap`/`verifier_surface_unavailable`,never run-worktree/self-check fallback.
+
+### Reviewed source content (BUG-NS-KIT-316)
+
+Pre-preparation,trusted `verification_report.py document-intake-inventory` uses
+same `--source`,`--baseline`,`--head`,`--spec-id`,`--spec-path`,`--report-path`.
+Retain neutral JSON outside arms. Review actual bytes/present arm as
+`product_source`/`required_deliverable`/`optional_conclusion`;required subjects
+name actual ACs. No blanket classification/independence claim.
+`--document-intake <review.json>` serves prepare-surface/prepare-dispatch/handoff.
+Unknown/stale/unclassified refuses. Preserve product/required bytes;remove
+optional conclusions/aliases from files and standalone objects.
+
+Every manual/generated suite/no-suite brief carries exact public `plan.json`
+path/SHA-256 outside arms (generated handoff’s private transport). Only that plan
+is a directory exception,no other parent-file access. Follow shared intake in
+[pinned-briefs.md](pinned-briefs.md). Scope merges original source_changed_paths:
+withholding cannot hide writes;refusal grants no recovery read.
 
 ```bash
 DISPATCH_PLAN=$(python3 .nightshift/verification_report.py prepare-dispatch \
   --source <run-worktree> --destination <new-empty-verifier-repository> \
   --baseline <baseline-commit> --head <candidate-commit> \
   --spec-id <spec-id> --run-id <run-id> \
+  --document-intake <review.json> \
   --report-path <repo-relative-run-report> \
   --evidence .nightshift/reports/<spec-id>/verifier-surface.json \
   [--spec-path <repo-relative-spec-file> [--no-project-spec]] \
@@ -139,73 +132,80 @@ DISPATCH_PLAN=$(python3 .nightshift/verification_report.py prepare-dispatch \
   }
 ```
 
-Instead of `--suite-command`, pass `--no-suite` after the invocation above for a docs/design spec: it emits the no-test-suite brief and never reads `commands.test` (`handoff` takes the same flag; it conflicts with `--suite-command`).
-`handoff` is also the one-call alternative that performs the worker-done head check (refusal reason `stale_head` when the branch moved) before and after brief composition.
-Repeat `--suite-command` once per exact approved suite command for the normal
-brief and omit it entirely for the no-test-suite brief. When no `--suite-command`
-is given, `prepare-dispatch` derives one default from the source project's own
-`commands.test` (SPEC-243-001) and fails closed to the no-test-suite brief when
-that value is absent, empty, or malformed rather than fabricating suite evidence
-— explicit `--suite-command` still always wins and is never merged with the
-config-derived default. Parse `DISPATCH_PLAN` as
-JSON and require its exact schema before composing the brief. Use only its
-`repository`, `arm_working_directories.baseline`/`.head`, `verifier-baseline`/
-`verifier-head`, suite tuple, synthetic commit IDs, and `sampling` counts in the
-verifier assignment: fill the brief's `{required_samples_per_arm}` and
-`{escalated_samples_per_arm}` from `DISPATCH_PLAN.sampling.required_samples_per_arm` and
-`.escalated_samples_per_arm`. The source/report arguments above remain parent-private
-preparation inputs and must not be copied into the brief. With `--spec-path`
-(projected by default, SPEC-NS-KIT-002-005/008; `--no-project-spec` opts out for SPEC-289 external evidence and the plan then carries `spec_projection: declined`) each arm's spec is its contractual projection (boxes unticked): quote
-the AC block from it (and give it to `brief_check`), fill `{scope_summary}` from `DISPATCH_PLAN.scope_summary`, pass every
-same-spec report, attempt and event as `--report-path`, and keep briefs, scratch and
-verdict paths out of any directory holding author artifacts.
-The projection includes `## AC Amendments`. When a spec is amended on main after the candidate is built, re-run `prepare-dispatch` with `--contract-ref main` and the unchanged candidate revision (plan field `spec_contract`); do not commit main's spec onto the candidate to refresh the contract (check 6 reports `scope_self_edit`).
+Docs/design `--no-suite` selects no-suite,skips `commands.test`;`handoff`
+conflicts with `--suite-command`. Handoff checks worker-done head
+before/after composition (`stale_head`). Otherwise repeat exact approved
+`--suite-command`;explicit overrides never merge defaults. No flags derives
+source `commands.test` (SPEC-243-001);absent/empty/malformed→no-suite,never fake
+evidence. Require exact JSON `DISPATCH_PLAN` schema. Assign only repository,
+`arm_working_directories.baseline`/`.head`,`verifier-baseline`/`verifier-head`,
+synthetic commits,suites/sampling. Fill `{required_samples_per_arm}`/
+`{escalated_samples_per_arm}` from `DISPATCH_PLAN.sampling.required_samples_per_arm`/
+`.escalated_samples_per_arm`;source/report inputs remain private.
+Default `--spec-path` projects unticked contract (SPEC-NS-KIT-002-005/008);
+`--no-project-spec` opts out for SPEC-289 external evidence (`spec_projection: declined`).
+Quote projected ACs into brief/`brief_check`;use `DISPATCH_PLAN.scope_summary`.
+Withhold every same-spec report, attempt and event as `--report-path`;
+keep briefs, scratch and verdict paths out of any directory holding author artifacts.
+Projection includes `## AC Amendments`.
+Pin inputs once. Amendments: `--contract-ref main`,unchanged candidate
+(`spec_contract`);do not commit main's spec onto the candidate (`scope_self_edit`,check6).
 
-**Trusted kit and arm isolation (SPEC-NS-KIT-002-004).** `prepare-dispatch` and
-`assemble-verdict` re-run themselves from main's copy of the kit when their own differs
-(recorded in `DISPATCH_PLAN.trusted_tooling`); run a hand-written verdict through
-`verification_report.py validate-verdict --plan <plan.json> --verdict <file> --spec-path <spec>`
-(trusted `scope_guard` pinned), and the scope gate and terminal-integrity check from
-`verification_report.py trusted-kit --source <run-worktree> --materialize <dir>`, never the candidate's copy. `DISPATCH_PLAN.arm_isolation` is
-`sequential` plus the dispatcher's interpreter identity, or per-arm `--arm-device baseline=<id>
---arm-device head=<id>` with `--arm-runtime baseline=<rt> --arm-runtime head=<rt>`; a shared device
-is refused (`arm_device_overlap`), arms on different runtimes (or one unlike an explicit plan
-runtime) are `surface_env_gap`.
+`handoff`/`prepare-dispatch`: keep result receipts at `<worktree>/.nightshift`;no main fallback.
 
-**Reused baseline (SPEC-NS-KIT-002-002).** Add `--ledger <ledger.json> --ledger-identity-file
-<identity.json>` to `handoff` (or `prepare-dispatch`) when the project keeps a main test-status ledger. If the
-plan carries `ledger_baseline.status: matched`, the verifier may record the baseline arm as one
-sample `{"executed": true, "reused": true, "ledger_digest": "<ledger_baseline.record_digest>",
-"failing": [<the ledger's failing names>], "passed": N, "failed": M}` instead of running it
-(read the sealed copy at `.nightshift-ledger/baseline.json` in the baseline arm). The head arm always
-needs its own real, independent run. The validator below accepts a reused sample only on the
-baseline arm with a valid marker and a digest equal to the projected ledger, and never counts it
-toward the escalated count. `not_matched` means run the baseline for real.
+**Kit/isolation (SPEC-NS-KIT-002-004).** Changed
+`prepare-dispatch`/`assemble-verdict` rerun main (`DISPATCH_PLAN.trusted_tooling`).
+Validate: `verification_report.py validate-verdict --plan <plan.json> --verdict <file> --spec-path <spec>`
+with pinned `scope_guard`;see [checks](pinned-checks.md). Scope/terminal-integrity use
+`verification_report.py trusted-kit --source <run-worktree> --materialize <dir>`,
+never candidate. `DISPATCH_PLAN.arm_isolation`: `sequential`/dispatcher interpreter
+or per-arm `--arm-device baseline=<id>
+--arm-device head=<id>` and `--arm-runtime baseline=<rt> --arm-runtime head=<rt>`.
+Shared device→`arm_device_overlap`;differing or explicit-plan-mismatched runtimes
+→`surface_env_gap`.
+
+**Reused baseline (SPEC-NS-KIT-002-002).** Projects with main test-status ledgers
+pass `--ledger <ledger.json> --ledger-identity-file
+<identity.json>` to `handoff`/`prepare-dispatch`. For `ledger_baseline.status: matched`,
+you may read baseline `.nightshift-ledger/baseline.json` and record one sample
+`{"executed": true, "reused": true, "ledger_digest": "<ledger_baseline.record_digest>",
+"failing": [<the ledger's failing names>], "passed": N, "failed": M}`. Head always
+needs real independent execution. Reuse requires baseline arm/valid marker/
+projected-ledger digest,never counts toward escalation. `not_matched`: run baseline.
+
+**Identity and promotion (BUG-NS-KIT-305).** Private handoff identity command:
+`python3 <trusted-kit>/verification_report.py ledger identity --repo <project-root> --config <config.yaml> --out <identity.json>`.
+Raw extras,e.g. `{"command":"python3 -m pytest","flags":[]}`,derive from
+`test_status_ledger.identity`/normalized `commands.test`,never ledger records.
+Missing command: one assigned full suite;conflicting explicit command refuses.
+After accepted integration/durable Done projection,sole serial owner commits
+only reused/executed ledger;never copy `_wip`. Default exclusions only
+`.nightshift/metrics/`,`.nightshift/runs/`,`canonical/metrics/`,`canonical/runs/`;
+command-referenced inputs remain. `test_status_ledger.exclude_kit_telemetry: false`
+opts out,changing identity. Public codes: `identity_file_unreadable`,
+`identity_command_missing`,`identity_command_mismatched`,`ledger_missing`,
+`ledger_unreadable`,`ledger_untrusted`,`identity_changed`,`stale_receipt`,
+`projection_failed`,bounded `promotion_*`;never private contents/paths.
+No-suite emits no missed-baseline observation.
 
 
-For independent head capture and accepted proof transport, read [run-5.md](run-5.md),
-section **Independent head proof and fresh-main reuse**, before executing the head sample.
+Before head sample execution,read [run-5.md](run-5.md),
+**Independent head proof and fresh-main reuse**,for independent head capture/accepted proof transport.
 
 ### Optional external asset evidence: setup and sharing
 
-Before setting up or sharing external inputs, read
-[external-evidence.md](external-evidence.md), installed as
-`.nightshift/guides/external-evidence.md` (canonical source:
-`canonical/guides/external-evidence.md`). Its setup and sharing instructions
-apply alongside the declaration contract below.
+Before external-input setup/sharing,follow [external-evidence.md](external-evidence.md)
+(installed `.nightshift/guides/external-evidence.md`,canonical
+`canonical/guides/external-evidence.md`) alongside this declaration contract.
 
-**Declared external evidence (SPEC-288).** Some specs cannot be verified from the
-subject repository alone: their durable evidence — a retained benchmark run, a
-held-out reference output — lives in a *different* repository. `--spec-path` is
-what lets such a spec's predeclared evidence reach its verifier, under
-containment, and it is the only route. Without `--spec-path`, `prepare-dispatch`
-behaves exactly as it did before SPEC-288, so no existing dispatch changes
-behaviour by upgrading the kit.
+**Declared external evidence (SPEC-288).** `--spec-path` alone admits predeclared
+external durable benchmark/reference evidence under containment. Without it
+`prepare-dispatch` retains pre-SPEC-288 behavior;upgrades alone change no dispatch.
 
 <a id="external-evidence-declaration-contract"></a>
 
-*The declaration contract.* An external input is declared in the spec's own
-frontmatter, as one entry of `context.required_inputs`, in this exact form:
+*The declaration contract.* Declare external input in the spec's own frontmatter:
+one `context.required_inputs` entry,exactly:
 
 ```yaml
 context:
@@ -213,143 +213,192 @@ context:
   - "external-evidence:{{ANCHOR}}/path/to/source-repository#repository/relative/path"
 ```
 
-Both halves are required. The left half names the source repository *root*; the
-right half is a path relative to that root, never absolute and never containing
-`..`. Entries without the `external-evidence:` marker keep their existing
-meaning — ordinary upstream-artifact declarations — and are neither resolved nor
-projected. A declaration may name a single file or one bounded directory.
+Require source root left,relative path right (no absolute/`..`);one file or
+bounded directory. Unmarked entries remain unresolved/unprojected upstream artifacts.
 
-*The root is anchored, not literal (SPEC-289).* A stored spec may not carry a
-host path — SPEC-071 refuses `/Users/...` as a leak — so the repository root is
-written with one of the three canonical path anchors, `{{PROJECT_ROOT}}`,
-`{{ARGO_HOME}}`, or `{{HOME}}`, and resolved at dispatch time by the same
-`path_vars` primitive the validator's vocabulary comes from. Resolution is
-fail-closed and its only context is the **subject project root** of the dispatch —
-the repository passed as `--source`, which in a real run is the *run worktree*, not
-the main checkout. `{{PROJECT_ROOT}}` is that worktree, so it reaches only content
-the dispatch's own checkout carries; an evidence repository sitting beside the main
-checkout is not there. Reach such a repository by `{{HOME}}` or `{{ARGO_HOME}}`.
-`{{ARGO_HOME}}` comes from `$ARGO_HOME` or
-the `session.md` walk-up *from that root*, and an anchor that does not resolve
-refuses the declaration as `anchor_resolution` before a single source byte is
-read. Quote the entry in YAML, and note three limits that are deliberate:
+*The root is anchored,not literal (SPEC-289).* SPEC-071 forbids stored host
+paths (`/Users/...`). Quote YAML;roots `{{PROJECT_ROOT}}`/`{{ARGO_HOME}}`/
+`{{HOME}}`: validator-shared `path_vars` resolves fail-closed solely from subject
+`--source` run worktree,never main. PROJECT_ROOT: only that checkout;repositories
+beside main need HOME/ARGO_HOME. ARGO_HOME: `$ARGO_HOME` or `session.md` walk-up
+from subject root. Unresolved: `anchor_resolution` before source reads. Limits:
 
-- Only the **root** is resolved. A token in the right-hand path is not expanded;
-  it is a literal path component, and the declaration will be refused as
-  `missing`. Anchors choose a repository, never a member inside one.
-- There is **no literal escape**. A backtick-quoted or code-span token is left
-  verbatim by `path_vars` and then refused as `anchor_resolution` — it is not a
-  way to write a host path that the validator will not see.
-- `..` is not available. `{{PROJECT_ROOT}}/../other-repo` is rejected by spec
-  validation; reach a sibling repository through `{{HOME}}` or `{{ARGO_HOME}}`,
-  whichever actually contains it on every host that runs the spec.
+- Only the root resolves;right-hand tokens stay literal and refuse as `missing`.
+  Anchors select repositories,not members.
+- No literal escape: backtick/code-span tokens remain verbatim in `path_vars`
+  and refuse as `anchor_resolution`;they cannot hide host paths.
+- Validation rejects `{{PROJECT_ROOT}}/../other-repo`. Use `{{HOME}}` or
+  `{{ARGO_HOME}}` that contains the sibling on every host;`..` is forbidden.
 
-Four properties make this safe to expose to a verifier, and all four are enforced
-rather than assumed:
+Four enforced properties:
 
-1. **Declaration, not capability.** Only a path already written into the spec is
-   eligible. The declaration is read from the spec file *as committed at each
-   verifier arm*, never from the working tree, and the two arms' declaration lists
-   must be identical. A candidate that adds, changes, or removes an
-   `external-evidence:` entry during its own run is refused before the verifier
-   launches; it cannot grant itself evidence authority mid-run.
-2. **Projection, not reference.** The bytes are read from the source repository's
-   Git object database at a pinned commit and *copied* into
-   `.nightshift-verifier-inputs/<source-repository-id>/<source-path>` inside
-   **both** arms, as regular read-only files. The verifier never receives a host
-   path, a symlink, or a shared object database; the projection keeps working if
-   the source checkout disappears, because the bytes are the surface's own.
-   Evidence provenance is identical in both arms by design — only the subject
-   repository content is supposed to differ between them.
-3. **Containment is not overridden by declaration.** A declared path that is, or
-   lies under, a report root — or that identifies the spec under verification — is
-   refused *even though it was declared*. SPEC-228/239 same-spec withholding is
-   unchanged, and a spec cannot hand its verifier its own report by declaring it.
-4. **Everything is recorded.** Containment evidence gains
-   `declared_external_inputs`: per input, the declaration, the source repository's
-   identity and pinned commit, the object ID, the projected path, a SHA-256 digest,
-   and the handling applied. Refusals are recorded the same way, in a durable
-   `refused-declared-external-input` evidence file, before the dispatch fails. The
-   verifier gets a sanitized copy at
-   `.nightshift-verifier-inputs/MANIFEST.json` — with the declaration string and
-   the source repository's filesystem location removed — which is how it tells a
-   projection from native subject-repository content.
+1. **Declaration,not capability.** Lists from both committed specs,never working files,must match;candidate `external-evidence:` additions/edits/removals refuse before launch—no self-authority.
+2. **Projection,not reference.** Both arms get pinned Git-object bytes at `.nightshift-verifier-inputs/<source-repository-id>/<source-path>`: regular read-only files,never host paths/symlinks/shared objects. Copies survive source deletion;identical provenance,only subject content differs.
+3. **Containment wins.** Report-root/this-spec paths refuse despite declaration;SPEC-228/239 withholding unchanged.
+4. **Record everything.** `declared_external_inputs`: declaration,source identity/ pinned commit,object ID,projected path,SHA-256,handling. Before failure retain durable `refused-declared-external-input`. Sanitized `.nightshift-verifier-inputs/MANIFEST.json` distinguishes projections,excluding declaration strings/source filesystem locations.
 
-*The source repository need not be a managed Nightshift install.* It needs to be
-a Git repository whose declared content is committed and clean; nothing more. A
-`committed_kit: opt_out` project such as `Tools/benchmarks` is a valid evidence
-source, and no kit release, `.nightshift/` directory, or config is required of it.
+*The source need only be a Git repository with clean committed declared content.
+Unmanaged and `committed_kit: opt_out` sources (e.g. `Tools/benchmarks`) qualify;
+no kit release,`.nightshift/` or config is required.
 
-*Failure modes.* Every one fails closed — no surface, no partial import, no silent
+*Failure modes.* Every one fails closed — no surface,no partial import,no silent
 skip — and names both the declaration and the reason:
 
-| Reason | Condition |
-| --- | --- |
-| `declaration_not_identical` | the arms' `external-evidence:` lists differ |
-| `malformed_declaration` | missing `#`, or an empty repository root or path |
-| `same_spec_report` | the declared path identifies the spec under verification |
-| `report_root` | the declared path lies under a withheld report root |
-| `same_spec_content` | a declared metrics artifact's content names this spec |
-| `absolute_path_escapes_source_repository` | the right-hand path is absolute |
-| `path_traversal` | the right-hand path contains `..` |
-| `anchor_resolution` | the root's `{{ANCHOR}}` is unknown, unavailable from the subject project root, or survived resolution unresolved |
-| `not_a_git_repository` | the declared root resolved, but is not a Git repository root |
-| `symlink` / `symlink_member` | the path, its parent, or a directory member is a link |
-| `missing` | the declared path does not exist |
-| `untracked` / `untracked_member` | present but not committed at the source HEAD |
-| `mutable` | the declared path is dirty at the source |
-| `unsupported_entry_type` | the tracked entry is not a regular file |
-| `directory_bounds_exceeded` | over 256 members, or over 8 MiB projected in total |
-| `namespace_collision` | the subject repository tracks `.nightshift-verifier-inputs/` |
-| `projection_collision` | two declarations project to the same path (a directory and a file inside it) |
+|Reason|Condition|
+|---|---|
+|`declaration_not_identical`|arms’ `external-evidence:` lists differ|
+|`malformed_declaration`|missing `#` or empty root/path|
+|`same_spec_report`|path identifies this spec|
+|`report_root`|path under withheld report root|
+|`same_spec_content`|metrics content names this spec|
+|`absolute_path_escapes_source_repository`|right-hand path absolute|
+|`path_traversal`|right-hand path contains `..`|
+|`anchor_resolution`|root `{{ANCHOR}}` unknown/unavailable from subject root/still unresolved|
+|`not_a_git_repository`|resolved root is not Git repository root|
+|`symlink` / `symlink_member`|path/parent/directory member is link|
+|`missing`|path absent|
+|`untracked` / `untracked_member`|not committed at source HEAD|
+|`mutable`|dirty source path|
+|`unsupported_entry_type`|tracked nonregular file|
+|`directory_bounds_exceeded`|over256 members or8 MiB total|
+|`namespace_collision`|subject tracks `.nightshift-verifier-inputs/`|
+|`projection_collision`|overlapping projections (directory/member file)|
 
-A refusal surfaces as the ordinary controlled `evidence_gap` with reason
-`verifier_surface_unavailable`; read the evidence file for which declaration
-failed and why, fix the *declaration*, and re-dispatch. Never work around a
-refusal by handing the verifier the path directly.
+Refusal: controlled `evidence_gap`/`verifier_surface_unavailable`. Read retained
+declaration/reason,fix declaration,redispatch;never give verifier direct path.
 
-*Brief addition.* When the plan's surface carries projected evidence, tell the
-verifier so, without naming any source location: "Files under
+*Brief addition.* When the plan's surface carries projected evidence,tell the
+verifier so,without naming any source location: "Files under
 `.nightshift-verifier-inputs/` are read-only projections of predeclared external
-evidence, described in that directory's `MANIFEST.json`; they are not part of the
+evidence,described in that directory's `MANIFEST.json`;they are not part of the
 repository under verification. Cite them from your assigned arm only."
 
 
-The `release_handoff` declaration is contractual projection input (BUG-NS-KIT-163).
-Both arms preserve its exact semantic value from the assigned contract; absence stays absent.
-Its declaration hash is proved alongside R/AC and scope. A withheld author-artifact name
-inside that declaration refuses preparation; it is never replaced to alter release semantics.
-Corpus identity, existence and Git-tracking checks still apply; projection grants no release.
+`release_handoff` (BUG-NS-KIT-163) projects exact assigned-contract semantic value
+to both arms;absence stays absent. Prove declaration hash with R/AC/scope.
+Withheld author-artifact names refuse preparation,never substitution changing
+release semantics. Corpus identity/existence/tracking checks remain;no release grant.
 
 
 ### Suite-sample output identity and retained native evidence (BUG-NS-KIT-181)
 
-`--suite unit` names a suite; pass command argv after `--`, for example
-`--suite unit -- python -m pytest -q tests/unit`. Never put command text in the label.
-Spec, arm and suite labels must be ASCII identifiers of 1..64 characters, starting
-with an alphanumeric and continuing with alphanumerics, underscore, hyphen or dot;
-sample numbers must be positive. Invalid names and unusable sinks refuse before launch.
+`--suite unit` labels suite;argv follows `--`,e.g.
+`--suite unit -- python -m pytest -q tests/unit`;never command-as-label.
+Spec/arm/suite labels: ASCII1..64,initial alphanumeric then alphanumeric/underscore/
+hyphen/dot;samples positive. Invalid labels/unusable sinks refuse before launch.
 
-With `--output-dir`, suite-sample preopens a unique private `.suite-sample-*` spool
-below that directory; otherwise it uses `<metrics-dir>/suite-sample` and keeps live stdout.
-The spool's `raw.log` holds exact native bytes, including non-UTF-8 bytes. Its
-`native.jsonl` fsyncs the actual command, invocation identity and native exit before
-final output names, bounded summaries or timing metrics are presented. Missing run
-identity remains unavailable. Diagnostic text decoding never changes raw-byte evidence.
+`--output-dir` preopens unique private `.suite-sample-*` spool there;otherwise
+`<metrics-dir>/suite-sample` with live stdout. `raw.log` preserves exact native/
+non-UTF-8 bytes. Before final names/summaries/timings,`native.jsonl` fsyncs actual
+command/invocation/native exit. Missing identity stays unavailable;diagnostic
+decoding never changes raw evidence.
 
-A final log, process projection or summary failure reports a separate wrapper failure
-with surviving spool paths and digests. Secondary metrics failure preserves the native
-return. Native-zero storage or presentation failure returns wrapper error74; a known
-nonzero native exit remains unchanged. If all authorized storage routes fail, evidence
-is explicitly unavailable; the healthy child is drained and no native replay occurs.
-A recovered test count never supplies a missing native exit. Preserve the original
-failed wrapper and recovered native artifacts as distinct evidence.
+Log/process-projection/summary failure is separate wrapper failure with surviving
+spool paths/digests. Secondary metrics failure preserves native return: native0
+storage/presentation failure→wrapper error74;known nonzero native exit unchanged.
+If all authorized sinks fail,evidence unavailable;drain healthy child,no replay.
+Recovered counts cannot supply exit. Keep original failed wrapper and recovered
+native artifacts distinct.
 
-Before suite dispatch, consume the shared setup eligibility in the plan; see ORCHESTRATOR.md § Verification environment setup (SPEC-NS-KIT-157). Setup is never a test sample.
+Before suite dispatch,consume plan setup eligibility (ORCHESTRATOR.md § Verification environment setup,SPEC-NS-KIT-157). Setup is never a test sample.
 
-Before implementation, normal instruction apply/coordinator admission checks trusted external inputs (SPEC-NS-KIT-175); follow SPEC-GUIDE.md § Required external input readiness. Exit0 alone is not eligibility; repair setup before a new run, never replace its receipt.
+Before implementation,instruction apply/coordinator checks trusted external inputs (SPEC-NS-KIT-175;SPEC-GUIDE.md § Required external input readiness). Exit0 is not eligibility: repair setup before a new run;never replace its receipt.
 
-SPEC209 observations are advisory. Use throughput-report with --delivery-sources
-for declared receipt joins; unknown populations stay unknown. Restoration,
-integration, projection and release are distinct. Preserve required gates and
-original native proof; see metrics-schema.md for schema and optional study.
+SPEC209 is advisory: throughput-report --delivery-sources joins declared receipts;
+unknown populations stay unknown. Restoration/integration/projection/release differ.
+Keep required gates/native proof;metrics-schema.md defines schema/optional study.
+
+### Parent capture admission (SPEC-NS-KIT-281)
+
+`runtime-captured` AC rewording cannot authorize out-of-surface evidence.
+Preserve original AC text/approved clause partition;each AC needs its passing
+independent remainder.
+
+Nonempty `attested_evidence`: parent capture in
+[run-5](run-5.md#parent-capture-procedure-spec-ns-kit-281) precedes completion.
+Normal prepare-dispatch/handoff gets `--attestation-context <private-context.json>`;
+preserve projection. Main reports/_wip context contains only `parent_root`/exact
+`source_bindings`: absolute private `root`,relative `path`,applicable
+`preflight_proof_sha256`. Coordinates,never approval.
+
+Dispatch derives main approval/capture roots,reads real worker-done run/head/
+time heartbeat and re-probes all three projection routes. Capture precedes both
+completion/dispatch;late capture cannot fix ordering. Projectable sources refuse.
+Retain private dispatch evidence outside arms for parent validation. Verifier gets
+only public plan/clause appendix/sanitized arms;no captures/context/approvals/host paths.
+
+### Optional standalone static guard (SPEC-NS-KIT-317)
+
+`commands.prehandoff`: shared pre-dispatch guard on frozen clean candidate;
+`commands.prehandoff_timeout_s`=1..300/default60. Absent off,empty invalid. Only
+standalone tooling/source checks;hosted XCTest scans stay full-suite until a
+consumer moves them. Never replace suites. Project reviews unsandboxed shell
+wrappers;obvious native-suite/simulator commands refuse,no implicit launch.
+Failure/timeout/setup/drift refuses `prehandoff_*`. Original exits/input-command
+hashes/raw channels stay in private guard/dispatch/handoff evidence,withheld
+from public plan. Exact valid receipts can reuse. Link later controller findings
+to eligible guards privately as `finding_class: prehandoff_guard_miss`;PASS
+never implies coverage.
+
+### Shared suite selection (SPEC-NS-KIT-306)
+
+Ordinary `prepare-dispatch`: parent committed-main config/approved scope plus
+unioned no-renames diff→public `suite_selection`/`verification_lane`;fresh-main
+shares selector with drift. Decision-only/no-acceptance inspection:
+`python .nightshift/suite_lanes.py --baseline <base> --head <candidate> --spec-path <spec>`.
+`commands.test`=full;named `commands.suites`=commands/input globs. Uncovered code/
+malformed declaration/outside-plan change/unavailable diff→full;missing commands
+refuses. `--no-suite`/`--suite-command` only widen;narrowing refuses before native
+work. Copy selection/lane/exact commands to verdict. All lanes retain scope/
+independent verifier/head execution/evidence/integrity/red-proof/fresh-main gates
+and risk/sampling/confidence/repair;skips never pass. Hook derives code paths
+from inputs only if code_paths unset;install warns unmatched inputs/explicit
+code-path disagreement.
+
+## Structural coverage before independent review (SPEC318)
+
+Ordinary `handoff`/all `prepare-dispatch` routes require current candidate-bound
+R/AC map before materialization. Missing IDs,blank/unknown/renamed checks,echo
+intent,stale candidate/contract,duplicates,worker waivers refuse. Runnable
+checks survive sanitized head unchanged. Parent
+`--coverage-authorities <private-json>` references indexed original human methods;
+exact candidate/accepted-contract/ID approvals stay outside worker/public packets.
+Brief exposes neutral obligation/check IDs/structural-only marker,no intent/
+conclusions/authority paths. Independently derive behavior/inspect linkage,
+assertions/results;reject disconnected/tautological checks despite complete map.
+No structural PASS or replacement of suites/sampling/risk-pair/attestation/
+containment/receipts/independence/fresh-main/sole-owner lifecycle/integration.
+Completion/resumed integration recheck original binding;replay cannot rewrite.
+
+SPEC-NS-KIT-319: before native execution,independently inspect current contained
+product source against every R/AC;conclusions/maps are not derivation. Use
+`verification_report.py record-source-review` for completed candidate-bound findings,
+separating execution requirements/uncertainty. Mismatches hold automatic suites
+and use independent failed-AC/remediation;anchors alone cannot authorize FAIL,
+and exposed failures need own native reproduction. Clearance grants no PASS or
+command/sample reduction. Every `suite-sample` gets assigned neutral plan/hash
+and completed source-review file/hash;restart rechecks clean arms/exact contract.
+Keep records outside arms and native process receipts. No-suite ACs need substantive
+source support;uncertainty is neither failure nor PASS.
+
+### Exact static receipt reuse (SPEC-NS-KIT-317-001)
+Reuse only same clean candidate and exact config/command/tracked tree,effective
+environment/cwd/shell/observer source identity. Parent checks original private
+native exit/diagnostic/raw bytes. Changed/malformed cache refreshes observation;
+failed refresh refuses,retaining generations. `--prehandoff-receipt` selects
+private prior guard/dispatch receipt for prepare-dispatch/handoff. Never replace
+independent source review/native suite evidence. Tracked suite-selection telemetry
+is no clean-reuse exemption;product/report/authoritative finding/test-status
+ledger dirt refuses. Parent checks pinned inputs/channels;ordinary branch/merge
+and fresh per-launch verifier-arm checks retain authority. Wrappers/external/
+ignored inputs remain project policy,not shell sandbox protection.
+
+
+### Trusted known-flaky qualification (SPEC-NS-KIT-300)
+
+Parent-supplied IDs from trusted Git ref: follow `guides/known-flaky.md`.
+Registration alone is no waiver: require normal execution,matching observed
+messages and untouched registered paths. Only parent-qualified failures: no
+investigation/rerun/re-baseline/fix of the test;never edit project register.
+Unregistered failure/refused guard remains real. Preserve native exits/counts,
+separate qualified decision/exact report block. No register: existing strict flow.

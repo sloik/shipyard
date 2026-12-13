@@ -1,17 +1,36 @@
-Load when: you run `/nightshift run` or `/nightshift kickoff` and have reached the steps listed under Covers.
-Covers: part 6 of 8 of the run procedure: continues with: b; c; First scaffold only (SPEC-392); d; e.
-Not here: spec authoring (`/nightshift spec`), recovery of a blocked spec (`unblock.md`); the run's pinned executable blocks are in `pinned-briefs.md`, `pinned-checks.md` and `pinned-validator.md`.
-Requires: a ready spec in an installed project; read the parts in order: `run.md`, `run-2.md`, `run-3.md`, `run-4.md`, `run-5.md`, `run-6.md`, `run-7.md`, `run-8.md`.
+Load when: `/nightshift run` or `/nightshift kickoff` reaches Covers.
+Covers: run part 6 of 8: b; c; First scaffold only (SPEC-392); d; e.
+Not here: authoring (`/nightshift spec`), blocked recovery (`unblock.md`); pinned executables: `pinned-briefs.md`, `pinned-checks.md`, `pinned-validator.md`.
+Requires: ready installed-project spec; read in order: `run.md`, `run-2.md`, `run-3.md`, `run-4.md`, `run-5.md`, `run-6.md`, `run-7.md`, `run-8.md`.
 
 # Run guide, part 6 of 8
 
-**b. Dispatch, with the read-only footprint asserted by hash, over both assigned
-arm surfaces (R4/R6/AC1/AC2).** Capture each arm's tree hash *and* its
-working-tree entries before and after; assert that the tree hash is equal and
-that the two sets of entries are equal. A worktree that was already dirty at
-dispatch is not the verifier's footprint — only what the set comparison shows it
-added or removed is. Mutation, or an entry gained or lost, in *either* arm voids
-the verdict; a clean baseline arm never masks a dirty head arm or vice versa:
+## Rerun preparation and long-wait status (SPEC-NS-KIT-310)
+
+Every fresh or repair worktree repeats the shared kickoff admission, ownership
+proof and `kickoff_preflight.py permissions` path before briefing. A failed or
+refused permission copy stops; an absent config warns and is recorded in the
+seeded heartbeat. Do not reuse an older worktree's copied result as a new proof.
+Read back the in_progress board status and keep stale observations in the run log.
+On each long worker/verifier/fresh-main wait, post `nightshift.py status --spec
+<ID> --alarm-after 20` at the existing monitoring interval. Keep unknown ETA and
+its observation gaps; an approval wait outranks stale age. Record actual parent
+phase boundaries through the existing RunEventLog, never by file mtimes or commits.
+
+
+**Reviewed content intake (BUG-NS-KIT-316).** Every generated/manual suite/no-suite
+brief uses the parent-assigned plan/hash and the shared ordered-intake block in
+[pinned-briefs.md](pinned-briefs.md). Product source supports derivation; optional
+conclusions stay withheld; required deliverables need the relevant both-arm
+subject derivation before the read-only intake check and actual content review.
+A phase label cannot prove thought or clear exposure. Preserve original rejected
+verdicts, genuine failure reproduction and existing bounded replacement rules.
+
+**b. Dispatch, hash-asserting read-only footprints over both assigned arms
+(R4/R6/AC1/AC2).** Capture each arm's before/after tree hash *and* working-tree
+entries; assert equal hashes and entry sets. Pre-existing dirt is not the
+verifier's footprint; only added/removed entries are. Mutation or entries gained/
+lost in *either* arm void the verdict; neither clean arm masks a dirty other:
 
 ```bash
 # NIGHTSHIFT-FOOTPRINT-BEGIN
@@ -56,95 +75,61 @@ Agent({
 })
 ```
 
-The verifier runs against the **standalone repository emitted in
-`DISPATCH_PLAN`**, never the existing run worktree — and, since SPEC-282, that
-standalone repository already contains both arms pre-materialized as their own
-runnable, checked-out, read-only working directories at
-`DISPATCH_PLAN.arm_working_directories.baseline` and `.head`. The verifier
-never checks out a ref, creates a worktree, or materializes any file itself;
-it only names whichever of the two already-assigned directories a command
-targets (for example with the tool's `workdir` or `git -C`). Every command in
-the brief must name the correct arm's directory explicitly. If the current
-harness cannot make that assignment, do not launch the verifier; resolve the
-controlled evidence gap instead. The parent retains the run worktree and both
-arm surfaces until after the verdict is validated, then performs parent-owned
-cleanup.
+Use only `DISPATCH_PLAN` standalone repository, never run worktree. Both
+`DISPATCH_PLAN.arm_working_directories.baseline`/`.head` are checked out/runnable/
+read-only. Explicitly target each command's correct arm (`workdir` or `git -C`);
+verifier never checks out refs, creates worktrees or materializes files.
+Unsupported harness assignment forbids launch: controlled evidence gap. Parent
+retains run worktree/both arms until validated verdict, then owns cleanup.
 
-**c. Verdict schema.** Default: the verifier writes only the small input `{acs, arm_isolation:
+**c. Verdict schema.** Default verifier input: `{acs, arm_isolation:
 {baseline|head: {runtime, device?}}, suites: [{name, samples: {baseline|head: [{"path": <raw
-pytest -q or junit output>}]}}], premise_dispute, contamination}` and the parent runs
+pytest -q or junit output>}]}}], premise_dispute, contamination}`. Parent runs
 `verification_report.py assemble-verdict --plan <plan.json> --input <file> --spec-path <spec>
---main-root <root> --out <verdict>`: it derives identity, `scope`, the five lists and the
-footprint, runs the validator below and refuses with its exact defect. A hand-written verdict
-stays valid. Otherwise the verifier writes one JSON object. Under the (a-alt)
-no-test-suite brief, `suites` is legitimately `[]` — the validator (below) never
-requires a non-empty `suites` array, only that `acs` is non-empty and every AC
-carries evidence. `acs[*].evidence` is specifically a non-empty JSON string,
-not a structured value. `git_footprint` must contain the required `baseline`
-and `head` arms and may carry supplementary top-level evidence keys. An empty
-suite array is not a schema gap to work around:
+--main-root <root> --out <verdict>` to derive identity/scope/five lists/footprint,
+validate and refuse exact defects. Full hand-written JSON remains valid. No-suite
+`suites: []` is legitimate; `acs` must be nonempty, each with nonempty JSON-string
+evidence, never structured values. Both required footprint arms remain; extra
+top-level footprint keys allowed. Empty suites need no schema workaround:
 
 [Pinned in `.nightshift/guides/pinned-briefs.md`: the verdict-JSON template block and its sentence - byte-exact, not repeated here.]
 
-Sample forms accepted by `assemble-verdict`: `pytest -q` output, junit XML, `python -m unittest` output and `xcodebuild test` output. Any other output is refused (so is output matching two forms); for another runner give a structured sample `{"executed": true, "failing": [names], "failed": n, "passed": n, "skipped": n}`, where `failed` equals `len(failing)`. An arm window given as null, empty, `"None"` or `"null"` is absent; give both `started_at` and `ended_at` or neither.
+`assemble-verdict` accepts `pytest -q`, junit XML, `python -m unittest` and `xcodebuild test` output; other/ambiguous two-form output is refused. Other runners need a structured sample `{"executed": true, "failing": [names], "failed": n, "passed": n, "skipped": n}`, where `failed` equals `len(failing)`. Arm window null/empty/`"None"`/`"null"` is absent: both `started_at` and `ended_at` or neither.
 
-A sample is evidence of an actual run, never a placeholder (R3, SPEC-282). The
-validator (below) rejects a sample that declares `"executed": false`, an arm
-with no samples at all, and a "zero-count placeholder" — a sample reporting
-zero passed, zero failed, and no failing names, which is indistinguishable
-from a suite that never ran. Each of the three is a controlled evidence-gap
-reason, not an empty passing sample. Do not fabricate a nonzero count to dodge
-this check; if an arm genuinely could not be run, that is exactly the
-evidence gap the validator exists to surface.
+Samples represent actual runs (R3, SPEC-282). `"executed": false`, missing arm
+samples and zero passed/failed/failing-name placeholders each produce controlled
+evidence gaps, never empty passes. Never invent counts; genuinely unrun arms
+remain evidence gaps.
 
 **First scaffold only (SPEC-392).** A genuinely unavailable baseline is represented
 separately with optional `suites[].baseline_unavailable`; it is never a passing
 sample or a regression comparison. The exact shape is:
 
 ```json
-{
-  "schema_version": "1.0.0",
-  "reason": "first_scaffold_absent",
-  "baseline_commit": "<assigned synthetic baseline SHA>",
-  "head_commit": "<assigned synthetic head SHA>",
-  "scaffold_paths": ["app/Example.xcodeproj/project.pbxproj"],
-  "guard": {"path": "scripts/quality.sh", "sha256": "<tracked baseline file SHA-256>"},
-  "config_path": ".nightshift/config.yaml",
-  "command": "bash scripts/quality.sh test"
-}
+{"schema_version":"1.0.0","reason":"first_scaffold_absent","baseline_commit":"<assigned synthetic baseline SHA>","head_commit":"<assigned synthetic head SHA>","scaffold_paths":["app/Example.xcodeproj/project.pbxproj"],"guard":{"path":"scripts/quality.sh","sha256":"<tracked baseline file SHA-256>"},"config_path":".nightshift/config.yaml","command":"bash scripts/quality.sh test"}
 ```
 
-The verifier independently runs the configured command in each assigned arm
-three times. Every baseline sample records `executed: true`, `exit_code: 78`,
-`discovered: 0`, `passed: 0`, `failed: 0`, `skipped: 0`, `failing: []`, and
-`output_sha256` (SHA-256 of stdout bytes concatenated with stderr bytes). Each
-head sample records explicit execution, exit0, nonzero equal discovered/passed
-counts, zero failed/skipped and no failing names. All five classification lists
-are empty: there is no executable baseline against which to claim fixes or
-regressions. Failure assertions remain in force; a head failure cannot use this
-representation to pass.
+Independently run each assigned arm’s configured command three times. Baseline
+samples: `executed: true`, `exit_code: 78`, `discovered: 0`, `passed: 0`,
+`failed: 0`, `skipped: 0`, `failing: []`, `output_sha256` of stdout+stderr bytes.
+Head: explicit execution, exit0, equal nonzero discovered/passed, zero failed/
+skipped, no failing names. All five lists stay empty: no executable baseline
+means no fix/regression comparison; head failures still cannot pass.
 
-Validation requires the standalone surface and exact assigned refs/arm heads,
-proves each safe relative scaffold path absent at baseline and present at head,
-checks the baseline tracked guard bytes/hash, and binds the plain launcher/guard
-argv to the tracked configured command in both arms. It reproduces each actual
-baseline attempt with `shell=False`, a30-second timeout and unchanged Git
-footprint, matching actual exit78 and output digest. Allowed launchers are
-`bash`, `sh` and `python3`; shell expressions and launcher flags cannot substitute
-for the tracked guard. Never manufacture an unavailable baseline because tests
-fail or tools are missing: the missing first scaffold must be established.
-Ordinary executable baselines retain the existing sample and regression rules.
-Unavailable-baseline output explicitly says comparison unavailable; it does not
-claim that baseline tests passed. Identity, scope, containment, contamination and
-both-arm read-only obligations still apply.
+Validation binds standalone surface/exact refs/arm heads, safe scaffold paths
+absent at baseline/present at head, baseline tracked guard bytes/hash and plain
+launcher/guard argv to both arms’ tracked command. Reproduce each baseline attempt
+with `shell=False`, 30-second timeout, unchanged footprint, matching exit78/output
+digest. Only `bash`, `sh`, `python3`; no shell expressions/launcher flags replacing
+tracked guard. Establish missing first scaffold, never infer from failing tests/
+missing tools. Ordinary executable baselines keep existing sample/regression rules.
+Say comparison unavailable, never baseline passed. Identity/scope/containment/
+contamination/both-arm read-only duties remain.
 
-When `verdict` is `disputes_premise`, `premise_dispute` is required and carries
-three fields: `claim`, `evidence` (both R5), and `spec_defect: true | false`
-(R2, SPEC-ARGO-049) — the verifier's own explicit statement of whether the
-dispute names a requirement or AC of *this spec* that is itself wrong or
-unmeetable. This is the field Step 5c(e) routes on; it is not inferred by the
-parent from the claim text, and the validator rejects a `disputes_premise`
-verdict that omits it.
+`disputes_premise` requires `premise_dispute.claim`, `.evidence` (R5) and Boolean
+`.spec_defect` (R2, SPEC-ARGO-049): verifier states whether this spec’s requirement/AC
+is wrong/unmeetable. Step5c(e) routes on that field, never parent text inference;
+missing field is rejected.
 
 Classification is defined over sample sets, not totals — `any` is the union across
 an arm's samples, `all` the intersection:
@@ -157,26 +142,16 @@ an arm's samples, `all` the intersection:
 | `fixed` | `baseline_all − head_any` | fails in **every** baseline sample, in **no** head sample — a deterministic failure that is now deterministically gone |
 | `flake_resolved` | `(baseline_any − baseline_all) − head_any` | an **intermittent** (not all-fail) baseline failure that reproduces in **zero** head samples — a flake that stopped reproducing, distinct from `fixed`'s all-fail precondition (BUG-024) |
 
-`newly_flaky` exists so the multi-sample rule is not a one-way ratchet. Requiring
-"fails in all head samples" alone would silently absolve an introduced race — a
-60%-failure race clears a 5-sample all-fail bar 92% of the time. Report it; do not
-merge on it without a decision.
+`newly_flaky` reports introduced intermittent failures, including races that
+escape an all-head-fail rule. Report them; merging requires a decision.
 
-`flake_resolved` exists because `fixed`'s `baseline_all − head_any` definition
-requires a 100%-baseline-failure precondition that a genuinely intermittent flake
-almost never satisfies at any practical sample count (BUG-024: a 13%-flake-rate
-test clears a 30-sample all-fail bar with probability ~1e-27). `fixed` and
-`flake_resolved` partition the same underlying signal — "failed at least once in
-baseline, never in head" (`baseline_any − head_any`) — by whether the baseline
-failure was total (`fixed`) or partial (`flake_resolved`); a name can never be in
-both. `flaky_observed`'s second term is correspondingly narrowed to
-`(baseline_any − baseline_all) ∩ head_any` — a partial baseline flake only stays
-`flaky_observed` if it is still reproducing in at least one head sample; once
-head_any goes to zero, it moves to `flake_resolved` instead of being silently
-absorbed with no distinguishing signal. `flake_resolved` does not weaken
-`regressed` or the 3x-minimum sampling rule (Gap Protocol stop-immediately
-clause): it still requires the standard per-arm sample count to fire, per the
-`need` check below, and it only ever removes failures from view, never adds one.
+`fixed`/`flake_resolved` partition `baseline_any − head_any` into total/partial
+baseline failures and are disjoint (BUG-024). Intermittent baseline failures
+remain `flaky_observed` only while reproducing in head:
+`(baseline_any − baseline_all) ∩ head_any`; with zero head failures they move to
+`flake_resolved`. This only removes failures, never adds them, and weakens neither
+`regressed` nor the standard per-arm/3x-minimum `need` sampling rule (Gap Protocol
+stop-immediately clause).
 
 **d. Validate the verdict — this is the audit (R3/R4/R5).** One command; it recomputes
 every classification from the submitted names and never trusts the verifier's arithmetic:
@@ -259,11 +234,10 @@ fixed set of trailer keys and ignores unknown ones, so this trailer is durable a
 greppable in git today but is **not** yet consumed into metrics.
 
 
-**Runs resolved before this instruction existed have no recoverable count.** A future reader
-(including `SPEC-ARGO-038-001`) must report those as `unavailable` — never estimate, reconstruct, or
-backfill a number for them, no matter how plausible an estimate would be. Likewise, a pre-SPEC-ARGO-061
-`self-verified` commit is not retroactively relabeled `self-verified-experimental` — Out of Scope
-for SPEC-ARGO-061 explicitly forbids reclassifying prior sessions' self-verified resolutions.
+**Runs predating this instruction have unavailable counts.** Future readers
+(including `SPEC-ARGO-038-001`) must never estimate/reconstruct/backfill them.
+SPEC-ARGO-061 forbids retroactive relabeling of pre-convention `self-verified`
+commits as `self-verified-experimental`.
 
 ### Structured native failures and setup recovery (SPEC-NS-KIT-160)
 
@@ -279,29 +253,26 @@ Sampling is unchanged: normally one per arm; three for unexcused head failure, a
 
 ### Predeclared baseline corrections (BUG-NS-KIT-170)
 
-Use `prepare_verifier_dispatch(..., expected_baseline_fix=...)` before execution for the exact declaration described in `pinned-briefs.md`; the public plan carries it under `sampling.expected_baseline_fix`. This adds no waiver, writer, lifecycle, integration or release authority.
+Before execution use `prepare_verifier_dispatch(..., expected_baseline_fix=...)` for the exact `pinned-briefs.md` declaration, public plan `sampling.expected_baseline_fix`. No added waiver, writer, lifecycle, integration or release authority.
 Use `suite_required_samples(suite, plan=original_plan, footprint=both_arm_footprints)` after the actual configured pair; operational tuples additionally require every ordered `suites` member and separate `sampling_anchor`. Assembly and embedded/public validation receive that same trusted context and independently recheck tuple-wide eligibility; missing/altered approval, clean-member failures or collection gaps preserve escalation.
 Eligibility requires complete collection/outcome proof and unchanged target Python test-file bytes with assertions. Trusted pytest observations support unchanged quiet/xdist commands; complete verbose native rows remain supported. Other runners or unverifiable edits retain the strict count; no silent suite narrowing is allowed.
 The earlier SPEC-NS-KIT-160 sampling paragraph describes legacy plans; this opt-in is its sole narrowly proved baseline-only exception. One pair observes a correction and establishes no statistical determinism, future reliability or measured savings. AC derivation, containment, original receipts, remediation, serial exact-head integration, fresh-main and whole-kit release gates stay in force.
 
 ### Required authored deliverables: ordered intake (BUG-NS-KIT-166)
 
-Generated handoff and manually copied suite/no-suite pinned briefs use the same
-`NIGHTSHIFT-ORDERED-DELIVERABLE-INTAKE` block in `pinned-briefs.md`. Preserve it
-verbatim. Before accessing substantive required-deliverable conclusions, the
-verifier independently derives the relevant source behavior, test assertions
-and actual command results from the exact assigned arms, preserving observations
-outside the arms. Metadata/path existence and unrelated AC work do not establish
-that derivation; target reads rather than searching outcome-bearing documents.
-Then inspect the real contractual deliverable and its committed digest. This
-instruction order adds no staged-access capability or content-free substitution.
+Generated/manual suite/no-suite briefs preserve the same
+`NIGHTSHIFT-ORDERED-DELIVERABLE-INTAKE` block in `pinned-briefs.md` verbatim.
+Before substantive required conclusions, derive relevant source behavior/test
+assertions/actual results in exact assigned arms; retain observations outside.
+Metadata/path existence/unrelated ACs do not establish derivation. Target reads,
+not outcome-document searches. Then inspect real deliverable/committed digest.
+Ordering creates neither staged access nor content-free substitution.
 
-Classify actual exposure honestly. Unavoidable/accidental early exposure remains
-`before_derivation` with any capability/evidence gap; it cannot become a final
-pass by relabelling. Supported late exposure is `required_deliverable /
-after_derivation`. Keep original rejected evidence, exact identity and both-arm
-read-only checks. Exposed failures still need independent native reproduction
-and lead-only remediation. Assembly and strict final admission remain unchanged.
+Report actual exposure: unavoidable/accidental early reads stay
+`before_derivation` with capability/evidence gaps, never relabeled PASS. Supported
+late reads are `required_deliverable / after_derivation`. Preserve rejected
+evidence, exact identity/both footprints, exposed-failure native reproduction
+and lead-only remediation; assembly/strict final admission remain unchanged.
 
 ### Canonical hand-back packaging identity (SPEC-NS-KIT-162)
 
@@ -312,16 +283,53 @@ reuse a green result after edits. A mismatch stops launch until final edits and
 explicit regeneration are complete. The helper is a packaging check; existing
 whole-kit release validation and the sole serial integration owner remain in force.
 
-### Verification economics summary at verification/recovery (SPEC-NS-KIT-183)
-
-Opt-in full/small/recovery parents use `verification_economics.checkpoint`:
-`status`, `reason_codes`, `decision`, `disposition`, `unmet_obligations` and scoped
-`cumulative` measurements belong in the existing parent brief/progress/report.
-See `run-3.md` § Opt-in verification economics at parent boundaries for setup,
-finite fixtures and authority. `unblock_spec.prepare` / `resume_recovery` expose
-the same summary before retry; pass `--economics-context <private-json>`.
-`review_needed` stops automatic launch; retain original eligibility, failures and
-unmet gates. Existing reuse/authority contracts, healthy operations, hard budgets,
-default/opt-out behavior and distinct fresh-main remain unchanged.
+Before recovery, follow the mandatory
+[verification/recovery accounting](pinned-baselines.md#verification-economics-summary-at-verificationrecovery-spec-ns-kit-183).
 
 Blocks/setup: ORCHESTRATOR.md.
+
+
+Before preparation or any sample, follow the mandatory
+[launch reconciliation](kickoff.md#current-launch-reconciliation-spec-ns-kit-298).
+
+### Parent validation of attested clauses (SPEC-NS-KIT-281)
+
+For attested plans, parent supplies private preparation
+`--evidence <parent-dispatch-evidence.json>` to trusted `assemble-verdict`/
+`validate-verdict` with normal plan/input-or-verdict/spec arguments. Never use
+verifier-written evidence/public plan as substitute or send private evidence to
+verifier. Missing evidence refuses. Before PASS revalidate frozen dispatch
+identity, declaration, captures, source probes and exact owner approval.
+
+Each AC row includes `attested_clauses`, exactly the approved clause set for that
+AC, or `[]`. The ordinary evidence/status describe only the independently judged
+remainder; every AC must retain substantive independently verified content.
+A checks-only capture receipt records integrity and drift observations, never an
+overall acceptance decision. Suite samples stay independently verifier-sourced.
+
+The same private `--evidence` is required when the public plan sets
+`parent_capture_history_required: true` after a declaration is removed or emptied.
+This flag binds retained-history containment and grants no attested exclusions.
+Inventory and dispatch derive capture exclusions from registered main; inventory
+accepts the same optional `--main-branch` name. Keep original changed-path scope
+checks even when only capture bodies are withheld and the document list is empty.
+
+SPEC-NS-KIT-319: before native execution, independently inspect current contained
+product source against every R/AC; conclusions/maps are not derivation. Use
+`verification_report.py record-source-review` for completed candidate-bound findings,
+separating execution requirements/uncertainty. Mismatches hold automatic suites
+and use independent failed-AC/remediation; anchors alone cannot authorize FAIL,
+and exposed failures need own native reproduction. Clearance grants no PASS or
+command/sample reduction. Every `suite-sample` gets assigned neutral plan/hash
+and completed source-review file/hash; restart rechecks clean arms/exact contract.
+Keep records outside arms and native process receipts. No-suite ACs need substantive
+source support; uncertainty is neither failure nor PASS.
+
+### Trusted known-flaky qualification (SPEC-NS-KIT-300)
+
+Parent-supplied IDs from trusted Git ref: follow `guides/known-flaky.md`.
+Registration alone is no waiver: require normal execution, matching observed
+messages and untouched registered paths. Only parent-qualified failures: no
+investigation/rerun/re-baseline/fix of the test; never edit project register.
+Unregistered failure/refused guard remains real. Preserve native exits/counts,
+separate qualified decision/exact report block. No register: existing strict flow.

@@ -9,7 +9,7 @@
 # as both documentation and a complete example of a multi-stack project config.
 #
 # Kit Version: 3.18.1 (2026-09-08)
-# Schema Version: 3.2.0 (registers the deterministic migration that appends
+# Schema Version: 3.3.0 (adds disabled optional risk defaults;3.2 appends
 #   every REQUIRED_CONFIG_SECTIONS/CFG.RUNNER_POLICY section absent from an
 #   older install, with its documented safe default; multi-stack support
 #   unchanged)
@@ -49,7 +49,7 @@
 # 3.0.0 adds multi-stack support. The `stacks:` section is optional; projects
 # without it keep flat-command behavior.
 
-schema_version: "3.2.0"
+schema_version: "3.5.0"
 
 ---
 
@@ -188,6 +188,8 @@ release_policy:
 
 nightshift_state:
   policy: commit-backed              # commit-backed | private-local
+  telemetry: tracked                 # tracked | state-dir; run telemetry only
+  in_progress_publication: commit    # commit | status-store; independent of telemetry
   private_paths: [".nightshift"]     # repo-relative roots checked before launch/merge
 
 ---
@@ -299,6 +301,9 @@ project:
 #   Android:   build: "./gradlew assembleDebug"  test: "./gradlew test"  lint: "./gradlew lint"
 #   iOS:       build: "xcodebuild build ..."  test: "xcodebuild test ..." lint: "swiftlint lint --strict"
 
+# Canonical kit source: release_coordinator.py --qualify owns native qualification.
+# Keep complete test/fast-tier selections unchanged; no manual pass record or extra FULL for eligible reuse.
+# Unrelated Draft authoring does not launch FULL; GIT.md describes completion, refusal/recovery and current-fleet limits.
 commands:
   # Type:     string
   # Required: yes (but can be "")
@@ -311,11 +316,39 @@ commands:
   # Default:  ""
   # Run the full test suite.
   # The canonical kit's own suite runs per test through pytest-xdist
-  # (`-n auto --maxprocesses 4 --dist loadgroup`): at most 4 workers by default.
+  # (`-n auto --maxprocesses 6 --dist loadgroup`): at most 6 workers by default.
   # Set the environment variable PYTEST_XDIST_AUTO_NUM_WORKERS=<n> for one run to
   # lower the worker count (1 = a single worker). The cap is a ceiling, so the
   # variable cannot raise the count above 4.
   test: "pytest"
+
+  # SPEC-NS-KIT-348: instead of one string, `test` may be a list of named
+  # suites, each run under its own bound (commands.test_timeout_s does not apply):
+  # test:
+  #   - {name: unit, command: "pytest tests/unit", timeout_s: 900}
+  #   - {name: ui, command: "pytest tests/ui", timeout_s: 1800}
+  # test_build: {command: "make build-for-testing", timeout_s: 600}  # optional
+  # The build runs once before the suites under its own bound (charged to no
+  # suite); every suite runs, and any build/suite failure or timeout fails the
+  # gate naming it. Names match ^[a-z0-9][a-z0-9_-]{0,63}$ and are unique;
+  # timeouts are positive; test_timeout_s is ignored (warning). Not combinable
+  # with `suites`, `domain_*` or a list in stacks.<x>.commands.test. Each
+  # suite has its own test-status ledger (<ledger>.<name>.json) and identity.
+
+  # Optional SPEC-NS-KIT-306 named suite declarations. commands.test remains
+  # the full suite. Inputs are project-relative scope_guard globs, shared by
+  # dispatch, fresh-main and (when code_paths is unset) the commit hook.
+  # suites:
+  #   tooling:
+  #     command: "python -m pytest tests/tooling"
+  #     inputs: ["tools/**", "tests/tooling/**"]
+  #   full:
+  #     command: "pytest"  # exactly commands.test
+  #     inputs: ["src/**", "tests/app/**"]
+  # These are examples only; declare this project's real paths and commands.
+  # Missing/malformed/uncovered code, unavailable diff and outside-plan diff
+  # select full with distinct reason codes. Risk policy is independent.
+  # Explicit suite flags may widen the derived selection, never narrow it.
 
   # Type:     string
   # Required: no
@@ -325,6 +358,14 @@ commands:
   # Workers run it at hand-back. Verifiers, preflight dispatch and the release gate
   # keep running `test`, the complete suite, which remains the release proof.
   # test_fast: "pytest -m 'not slow and not browser'"
+
+  # Optional parent static-only guard on the exact clean candidate before dispatch.
+  # Standalone tooling only; hosted XCTest, app/native suites and simulators stay
+  # in full verification. A wrapper's static-only semantics require project review.
+  # Absent means off; a declared empty/malformed command refuses dispatch.
+  # prehandoff: "python3 -m pytest tooling/tests -q"
+  # Timeout is an integer 1..300 seconds (default 60); stdin is closed.
+  # prehandoff_timeout_s: 60
 
   # Type:     string
   # Required: no
@@ -488,6 +529,20 @@ review:
   # Default:  [architect, security, performance, domain, quality, user]
   # Which review personas are active. Remove any that don't apply.
   enabled: [architect, security, performance, domain, quality, user]
+
+  # Type: integer. Fixed at2 for SPEC-NS-KIT-287; Boolean/other values refuse.
+  # After two failed persona rounds route to FRESH_SPECIALIST before patchround3.
+  # Verifier repair/retry allowances are separate and are never renewed here.
+  persona_rethink_after_round: 2
+
+  # Type: mapping {finding-class: {literal: nonempty single-line text}}.
+  # Default empty; a class without an approved sufficient rule cannot claim
+  # instance-complete fixing. Rules come from committed main, never a report.
+  # Coverage is actual literal occurrences in changed regular UTF-8 source,
+  # not proof of all semantic instances of an arbitrary class name.
+  # Limits:64 rules,1024 characters/literal,256 paths,4096 instances,
+  # 2MiB/blob and8MiB aggregate (checked before body reads).
+  finding_class_rules: {}
 
   # Type:     list of strings
   # Required: no
@@ -1643,10 +1698,10 @@ stacks:
 #
 #   default_state: mapping of status-id → "expanded" | "collapsed" | "hidden"
 #     Only specified columns are overridden; omitted columns keep the canonical
-#     SPEC-074 default_state. Valid status ids are the 9 canonical statuses.
+#     SPEC-074 default_state. Valid status ids are the 10 canonical statuses.
 #
-#   order: list of all 9 status ids in the desired column order.
-#     Must be a FULL permutation of all 9 statuses (drift guard enforced).
+#   order: list of all 10 status ids in the desired column order.
+#     Must be a FULL permutation of all 10 statuses (drift guard enforced).
 #     If absent, canonical order is used.
 #
 # Error handling: an invalid override (unknown status id, bad state value,
@@ -1661,15 +1716,17 @@ stacks:
 #       blocked: expanded
 #       superseded: hidden
 #       retired: hidden
+#       closed: hidden
 #     order:
 #       - in_progress
 #       - ready
 #       - draft
 #       - blocked
 #       - active
-#       - planning
+#       - planned
 #       - done
 #       - superseded
+#       - closed
 #       - retired
 
 board_column_defaults:
@@ -1677,15 +1734,17 @@ board_column_defaults:
     blocked: expanded      # override: show blocked expanded by default
     superseded: hidden     # already hidden in canonical, explicit here for clarity
     retired: hidden        # already hidden in canonical
+    closed: hidden         # settled without delivery; hidden in canonical
   order:
     - in_progress
     - ready
     - draft
     - blocked
     - active
-    - planning
+    - planned
     - done
     - superseded
+    - closed
     - retired
 
 ---
@@ -1737,11 +1796,121 @@ extensions: []
 # test_status_ledger:
 #   enabled: true
 #   path: .nightshift/test-status-ledger.json
+#   exclude_kit_telemetry: true  # false restores telemetry as test inputs
 #   identity:
-#     command: python3 -m pytest -q
+#     # command is inferred from commands.test/the single assigned full suite.
 #     inputs:
 #       exclude: ["docs/**", "decisions/**"]
 #       # Alternative: include: ["app/**", "tests/**", "resources/**"]
 # Reused decisions/dispatch plans carry inputs_digest, identity_digest and
 # inputs (schema_version, declaration, mode, resolved_paths). Invalid declarations
 # refuse identity creation; ordinary dispatch/coordinator consumers run for real.
+# BUG305: telemetry exemption covers only .nightshift/{metrics,runs}/ and
+# canonical/{metrics,runs}/, with trailing slash; command-referenced paths remain
+# inputs. The versioned rule is part of identity, so existing ledgers invalidate
+# once at this cutover. Config/hooks/docs and project-root metrics/runs remain
+# subject to the ordinary input policy. No new docs/source exemption is granted.
+# Obtain handoff extras without hand-copying command/toolchain fields:
+# python3 verification_report.py ledger identity --repo <repo> --ref <ref>
+#   --config <kit-config.yaml> --out <private-identity.json>
+# Pass that file with --ledger-identity-file. Missing command binds one exact
+# assigned suite; a different declared command refuses rather than rebinding.
+
+
+# SPEC-NS-KIT-298: supported preparation/sample/coordinator/recovery admission.
+# Optional task_seconds, stage_seconds: {stage: seconds}, retry_allowance have
+# no numeric defaults. Original plan/context supplies measured/estimated/unknown
+# costs and separate method/locale/behavior obligations; see guides/run-3.md.
+# Every exact finite continuation is one-use. Holds preserve healthy children.
+# Disabled routes and raw shell remain explicitly unprotected.
+verification_economics:
+  enabled: false
+
+
+# BUG-NS-KIT-308: optional project contract sections in verifier spec copies.
+# The parent reads the committed config beside specs from the selected main
+# branch, never candidate/dirty config or a spec-local declaration. An exact
+# heading or space-delimited prefix matches: Platforms -> Platforms (NFR-X).
+# Up to16 unique strings,1..128 characters, no surrounding whitespace, controls
+# or Markdown delimiters (# ` [ ] < > backslash). [] preserves ordinary behavior.
+# State rationale, unblock/blocker history, live results, conclusions and other
+# withheld categories cannot be declared; a matched heading is checked too.
+# A missing heading adds nothing. Existing explicitly named contract references
+# (X table/section, quoted heading/base or exact Markdown anchor) fail closed
+# when omitted. Keep binding text in Requirements, AC or declared sections.
+# No inference of arbitrary prose meaning. Duplicate matching headings refuse.
+# Extra sections follow Acceptance Criteria, remain byte-identical apart from
+# checkbox neutralisation, and carry declaration/config/section hash evidence.
+# Install finding codes: NS-CFG-PROJECTED-SECTIONS-INVALID / -WITHHELD.
+verification:
+  projected_sections: []
+
+---
+
+# Change-derived risk is additive to every existing structural gate.
+# Low is disabled unless the owner explicitly enables it and supplies a positive
+# clean_runs_required count. No numeric threshold is inferred or invented.
+# Sensitive defaults always remain active; this list only adds owner paths.
+risk_tiers:
+  enable_low: false
+  sensitive_paths: []
+  # clean_runs_required: <owner-selected positive integer; required for enable_low>
+# SPEC-NS-KIT-310 owner status options (CLI-only; no new config section/migration):
+# nightshift.py status --min-samples 3 --alarm-after 20 --main-branch main
+# Three complete earlier completed same-lane lineages are required by default.
+# ETA is measured-history (n=N), otherwise unknown; overlapping stages are not summed.
+# Owner approval waits always exit3 with their own blocker, even below20 minutes.
+# Pending/changing SQLite WAL evidence is unavailable, never read through a writing connection.
+
+---
+
+# SPEC289 / schema3.4: absent or null preserves existing behavior.
+# Configure only after interviewing the project; no project command is invented.
+# verifier:
+#   identity: {kind: cli, name: tools/verify}
+#   subcommands:
+#     doctor: [tools/verify, doctor]
+#     drive: [tools/verify, drive]
+#     inspect: [tools/verify, inspect]
+#     prove: [tools/verify, prove]
+#   verifier_allowlist: [doctor, prove]
+#   sources: {persisted_state: state/result.json}
+# Sources are retained files relative to NIGHTSHIFT_VERIFY_DATA, after cleanup.
+# Each argv starts with an executable checkout-relative path; never a shell.
+verifier: null
+# Optional advisory role, disabled when omitted/null. No kit judge binding is supplied.
+# Judge metadata alone never enables doctor/prove, changes an AC, or grants acceptance.
+# Project-selected provider profiles use the existing LLM client registry. Harness and
+# endpoint must match uniquely; no first-profile/default-model fallback is permitted.
+# The selected adapter must enforce the pinned sampling; unsupported sampling is unavailable.
+# Example shape only; replace every placeholder with a project decision before use:
+# verifier:
+#   judge:
+#     model: "<project-chosen-model>"
+#     harness: "<project-chosen-harness>"
+#     api_base: "<project-chosen-api-base>"  # optional when an existing profile pins it
+#     sampling:
+#       temperature: <project-chosen-temperature>
+#       top_p: <project-chosen-top-p>
+#       top_k: <project-chosen-top-k>
+#       stop: []
+# A project may combine judge with its existing identity/subcommands/allowlist/sources.
+# A judge error/timeout is an unavailable annotation, never an acceptance result.
+
+# SPEC255 optional retention observation window; no required configuration migration.
+# harness_sessions:
+#   expiring_within_days: 21
+# This tunes the local expiring reader only; transcript retention is harness policy.
+# SPEC321 / schema3.5: optional JSON-only bounded project spec policy.
+# Paths are relative to the owning project Git root, including nested installs.
+# Absent/null is disabled; files are captured and never imported/executed.
+project_spec_rules: null
+# project_spec_rules:
+#   files: [policy/spec-rules.json]
+
+# Optional first-time-user role; absent by default. Project chooses every binding.
+# verifier:
+#   first_time_user:
+#     model: "<project-model>"
+#     harness: "<project-harness>"
+#     api_base: "<project-endpoint>"  # optional

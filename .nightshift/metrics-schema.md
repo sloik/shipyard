@@ -1,7 +1,7 @@
 # Metrics Schema — Failure Fields (SPEC-045 addendum) + Synthesis Gate Note
 
 > This file documents the **failure-record fields** consumed by
-> `canonical/knowledge_writer.py` (`synthesize()` / `extract_failure_info()`).
+> `canonical/knowledge_writer.py` (`extract_failure_info()` / `write_attempt()`).
 > For the full per-spec metrics YAML schema, see `canonical/metrics/_SCHEMA.md`.
 > SPEC-028 adds an optional `phases.synthesis_gate` block when Step 9.7 fires.
 
@@ -291,8 +291,8 @@ failure:
   suggestion: "Fix the stub to return a DecimalField, not str"
 ```
 
-Both `root_cause` and `suggestion` are preserved verbatim in the
-rendered `IMPROVEMENTS.md`.
+Both `root_cause` and `suggestion` are preserved verbatim by
+`extract_failure_info()`; fleet feedback never copies this diagnosis prose.
 
 ## SPEC-028 synthesis gate note
 
@@ -344,22 +344,13 @@ Unknown `error_type` values fall back to generic "inspect logs" text.
 The table is intentionally small — LLM-based inference and a formal
 taxonomy are out of scope for SPEC-045.
 
-## Empty-run output
+## Fleet feedback evidence
 
-If the extractor finds no failures, `IMPROVEMENTS.md` is written with
-the single-line body `_No failures this run._` — no placeholder
-"Learning #1" entries.
-
-## Supported input sources
-
-`synthesize()` scans its `metrics_dir` for:
-
-1. `*.yaml` / `*.yml` per-spec metrics files (full schema in
-   `canonical/metrics/_SCHEMA.md`, `failure` section).
-2. `failure-ledger.json` — a JSON array of flat failure records (format
-   matches the "Minimal form" example above).
-
-Both sources feed into a single grouped output keyed by `error_type`.
+`python3 canonical/fleet_feedback.py report [--refresh] [--json]` reports existing
+controlled fleet observations, evidence-quality denominators and staged lesson filename
+counts. It never publishes per-project failure prose or creates a proposal queue.
+`--refresh` invokes the existing collector only when explicitly requested; its own
+canonical WIP snapshot is the only output. See `guides/knowledge.md#fleet-feedback-report`.
 
 ## Controlled verifier-remediation fields (SPEC-235)
 
@@ -390,3 +381,66 @@ Role-aware attempt and parent-delivery records use controlled fields only:
 Actor outcomes never copy directly into spec lifecycle. The parent terminal row
 is a separate delivery decision. Packet bodies, verdict prose, logs, prompts,
 commands, environment values and private paths are not metrics fields.
+
+## Finding dispositions and recorded human activity (SPEC-NS-KIT-284)
+
+The append-only `metrics/findings-ledger.jsonl` records stable finding IDs across
+rounds with source/raiser identity, spec/head, severity, supplied class and
+`fixed|wrong|intentional|immaterial|open` disposition. Controllers record the rows;
+the recorded raiser cannot disposition its own finding. Provenance is immutable,
+rounds cannot regress and an open severity cannot be downgraded out of the gate.
+Stable event IDs make retries idempotent; conflicting IDs or corrupt/torn rows
+are refused without rewriting history.
+
+The report command derives verifier precision from latest verifier findings:
+fixed divided by all non-open dispositions. An empty denominator yields null.
+It separately prints open and unclassified counts and verifier/per-persona
+rounds-to-pass. Only explicit, contiguous review-round results establish a first
+pass; missing data remains null. No finding is silently excluded because its
+class is unclassified.
+
+Per-spec YAML adds optional `findings`, `human_touches` and `post_done_reopen`.
+`findings.schema_version: 1` and `observation_scope: recorded_events_only` identify
+the projection; its counts and nullable rounds are detailed in
+`metrics/_SCHEMA.md`. Human touches count explicit owner-signoff and escalation
+events with distinct stable IDs. Reopen observations require a retained
+`prior_done_ref`; they record a fact and grant no lifecycle authority. Counts do
+not infer unrecorded activity. Existing token fields and legacy YAML remain valid.
+
+Actual terminal metrics publication holds the finding lock through the write and
+refuses open CRITICAL/WARNING IDs. SUGGESTION may remain open. Read-only report
+and dry-run checks create nothing; actual first publication serializes creation
+of an empty ledger. This metrics boundary does not substitute for the separate
+parent/store lifecycle-acceptance boundary.
+
+
+### BUG-NS-KIT-311 observational timing
+
+Lane wall fields are optional. Omitted/`unavailable` values use this run's actual
+`run.started` checkpoint to worker completion/handoff, and the union of its verifier
+dispatch intervals. Worker launch is a separate boundary. Invalid, missing, equal
+or reversed endpoints remain `unavailable`; overlapping intervals count once.
+Finite caller numbers (including reported zero) retain `reported` provenance.
+Derived values have `<field>_measurement_state: derived` and `<field>_sources`;
+terminal `lane_timing` retains those labels. Phase fallback fills only unavailable
+zero/missing durations, uses `measurement_method: derived|reported`, and preserves
+measured values, measured zero and their sources. No terminal completion time is
+invented at preparation.
+
+Dispatches bind `run_id`; native samples additionally retain `invocation_identity`,
+`arm`, suite/sample ordinal, `started_at`, `ended_at`, `duration_s` and integer
+`exit` (or `unavailable`). Run/attempt identities are bounded identifiers. Repeated
+imports are idempotent; conflicting native identities refuse overwrite, while
+separate attempts and historical runs remain visible. Use `--run-id` with timing
+record/trailer CLIs when no active checkpoint/environment supplies it. Both tracked
+and shared ignored telemetry roots are read; only the configured root is written.
+
+Accepted parent assembly and actual baseline/fresh-main paths append observations
+without rerunning suites. `assemble-verdict --metrics-dir` selects an explicit
+authoritative metrics destination; otherwise the installed kit/spec or supplied
+main-root resolves it, with private standalone fallback. Adjacent hash-bound native
+receipts supply endpoints/exit; legacy raw output alone leaves them unavailable.
+Parent-derived `observation_origin: parent_import`, `budget_eligible: false` is
+internal observational provenance, never accepted from caller JSON. Such imports
+cannot replace ordinary sampler history or inflate verifier budget allowance.
+The budget-only projection retains the legacy latest ordinary sample per suite/arm/ordinal, while raw sidecars preserve every invocation. The existing native `wall_s` budget source and budget formulas remain unchanged.

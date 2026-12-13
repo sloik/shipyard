@@ -610,9 +610,32 @@ both verifier arms and records the match (`ledger_baseline` in the plan; `matche
 with a reason). The verifier may use it as the baseline arm, labelled `reused` with its digest; the
 head arm always gets at least one full independent run, and a reused sample never counts toward the
 3-sample rule. At fresh-main, `Coordinator.ledger_fresh_main_decision` reuses the verifier head run
-only when the merged tree's identity equals the verified head identity (the ledger update is staged
-under `reports/_wip/ledger-pending-<spec>.json` for the parent's ledger commit); otherwise the full
-fresh-main suite runs exactly as before.
+only when the merged tree's identity equals the verified head identity. After accepted integration,
+durable Done and tracked terminal projection, the existing integration owner's success callback
+automatically promotes `reports/_wip/ledger-pending-<spec>.json` in an explicit ledger-only commit.
+Otherwise the normal full fresh-main command runs once; its sealed passing native proof produces
+an `executed` record through the same promoter, without another launch. Failure/refusal preserves
+the old ledger. Original proof/admission, owner, spec/digests, expiry and current-main identity are
+rechecked. Project-root `reports/_wip/ledger-*` transport is narrowly Git-privately ignored.
+
+The shared identity builder combines `test_status_ledger.identity` and normalized `commands.test`.
+With a list-form `commands.test` (SPEC-NS-KIT-348) every declared suite has its own ledger
+(`<ledger>.<suite>.json`), transport records (`ledger-head-<spec>.<suite>.json`, …) and identity: that
+suite's command plus a digest of the config with `commands.test` projected to that suite (bounds
+excluded, `test_build` command included); suite ledgers are outputs, not inputs. So changing one suite's
+command invalidates only that suite's baseline. `ledger identity --config <config.yaml> --suite <name>`
+prints one suite's identity; `merge-gate --suite-head-record <name>=<record>` retains each suite's head run.
+Verifier baseline projection stays single-ledger; a list-form dispatch runs a real baseline.
+Generate its private raw extras (`{"command":"python3 -m pytest","flags":[]}`) with
+`verification_report.py ledger identity --repo <project-root> --config <config.yaml> --out <identity.json>`.
+One assigned suite supplies a missing command; a mismatched explicit command refuses. Exactly
+`.nightshift/metrics/`, `.nightshift/runs/`, `canonical/metrics/` and `canonical/runs/` are telemetry
+exempt by default, while command-referenced paths stay inputs. Set
+`test_status_ledger.exclude_kit_telemetry: false` to disable that rule and invalidate old identity.
+Root metrics/runs, config, hooks and other source remain inputs. Public diagnostics expose codes
+and digests only: `identity_file_unreadable`, `identity_command_missing`,
+`identity_command_mismatched`, `ledger_missing`, `ledger_unreadable`, `ledger_untrusted`,
+`identity_changed`, `stale_receipt`, `projection_failed` and bounded `promotion_*` refusals.
 
 The queue records every main-merge command in the append-only
 `merge_attempt_events` ledger before Git mutation and again with its checked
@@ -1194,6 +1217,7 @@ After merging a spec's worktree to main:
    <build_cmd>
    .nightshift/run_with_timeout.sh <commands.test_timeout_s> <test_cmd>
    ```
+   With a list-form `commands.test` (SPEC-NS-KIT-348), run `commands.test_build` once under its own bound, then each suite under its own `timeout_s`; any suite or build failure or timeout fails the gate and names it. `PostMergeValidator` does this for fresh-main and the integration gate.
 
 3. **If build and test PASS:**
    - Main is green.
@@ -1340,6 +1364,14 @@ After all specs processed, write consolidated report to `reports/YYYY-MM-DD-nigh
 ## Discovered TODOs
 - See TODOs-discovered.md for items found during implementation
 ```
+
+**Per-spec handoff lines (SPEC283).** Append `Testing`, `Risk`, and `How to revert`
+from each actual handoff, verbatim; keep its parent-issued `Directed by` attribution
+and recorded full head. Do not re-author these values. Render the block with
+`verification_report.py handoff-report --handoff <handoff.json> --sha256
+<parent-recorded-result-digest>` (repeat both options per spec). This consumes the
+actual parent's pinned outputs; preserve existing status/verdict evidence. Older
+handoffs without the optional fields need no new report block.
 
 ### 6. Metrics Roll-Up
 
@@ -1720,3 +1752,30 @@ Only the scoped coordinator's own validation commands automatically record tests
 The bounded POSIX macOS/Linux inventory resolves the actual Python executable or Python entrypoint and imports explicitly declared top-level runtime modules under that interpreter, with isolated imports and bytecode writes disabled. It checks existing cache read/write/traversal and creates/removes disposable output through the runtime. The canonical uv dependency inventory is fastapi/httpx/playwright/pytest/uvicorn/xdist/yaml. The probe never calls uv to install, download or synchronize an environment, never chmods or repairs caches, and never runs application tests. An existing explicitly active no-sync uv runtime can be checked; ephemeral `--with` resolution, unknown runners/platforms or an unavailable intended interpreter are reported unavailable. Prepare the exact runtime through the normal pre-run setup boundary outside this read-only probe; never substitute a global interpreter to manufacture eligibility.
 
 Use the existing configured helper/test timeout (`commands.test_timeout_s` authority), not a new universal budget. A timed-out probe kills its owned process group and retains native invocation/exit/timeout evidence. An unchanged retained failure may be returned with `reused_refusal`; do not automatically retry an unchanged prerequisite. Repair the recorded prerequisite through the normal owner setup/recovery route and recheck changed bindings at actual launch. Parent/brief refusal happens before verifier checkpoints; sample setup gaps record no completed samples and do not cause default extra sampling. No lifecycle transition or admission receipt regeneration is authorized by a setup result. Normal sampling, isolation, leases, final native evidence, serial integration and fresh-main gates remain unchanged.
+
+
+## Task-lineage admission (SPEC-NS-KIT-298)
+
+When verification economics is enabled, the current launch consumer and
+[run-3 task-lineage contract](guides/run-3.md#opt-in-verification-economics-at-parent-boundaries-spec-ns-kit-298)
+govern every supported preparation and native sample. The required candidate
+suite remains owed. Unconditional baseline execution and paired sampling clauses
+apply only to legacy/opted-out plans; enabled plans require a named unresolved
+comparison before any costly baseline preparation. Existing owner concerns hold
+mandatory launches too until exact bounded disposition. Reuse eligible evidence
+and original indexed owner/read authority without duplicate approval waits.
+Independent work can progress while another lineage holds. Only the existing
+parent queue integrates accepted code and proves main ancestry before delivered
+Done; a status-only exception explicitly records unmerged code. Raw shell and
+opted-out routes are unprotected; no separate polling/lifecycle owner is added.
+
+
+### Trusted known-flaky qualification (SPEC-NS-KIT-300)
+
+Follow `guides/known-flaky.md` when the parent supplies IDs from the trusted Git
+ref. Registration alone grants no waiver: normal execution, matching observed
+messages and untouched registered paths must all hold. For parent-qualified
+failures only, do not investigate, rerun, re-baseline or fix the registered test,
+and never edit the project register. Any unregistered failure or refused guard
+remains real. Preserve native exits/counts; show the separate qualified decision
+and exact report block. Without a register, keep the existing strict workflow.

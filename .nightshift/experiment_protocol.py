@@ -43,7 +43,24 @@ SOURCE_CLASSES = frozenset({"passive", "controlled"})
 EVENT_OUTCOMES = frozenset(
     {"eligible", "succeeded", "failed", "refused", "interrupted", "unknown"}
 )
-ANALYZERS = frozenset({"event-chain-rate-v1"})
+
+
+def event_outcome_allowed(event_name: str, outcome: str, *, qualified=None) -> bool:
+    """One bounded event vocabulary, independent of transport and authority.
+
+    The six common observation outcomes remain unchanged. Only the exact
+    completion eligibility check has the additional domain verdict accepted,
+    requiring the real caller's typed positive qualification observation.
+    This predicate never evaluates a qualification proof or grants completion.
+    """
+    if type(event_name) is not str or type(outcome) is not str:
+        return False
+    return outcome in EVENT_OUTCOMES or (
+        event_name == "release_completion.checked"
+        and outcome == "accepted" and qualified is True
+    )
+
+ANALYZERS = frozenset({"event-chain-rate-v1", "release-effectiveness-summary-v1"})
 PRIVACY_CLASSES = frozenset({"private-local"})
 REVIEW_TRIGGERS = frozenset({"first_of_minimum_or_deadline"})
 PAYLOAD_TYPES = frozenset(
@@ -340,6 +357,14 @@ def validate_descriptor(value: Mapping[str, Any]) -> dict[str, Any]:
     _digest(descriptor["hypothesis_revision"], "hypothesis_revision")
     if descriptor["hypothesis_revision"] != expected_revision:
         raise ExperimentProtocolError("hypothesis_revision does not match descriptor content")
+    if descriptor["analyzer"] == "release-effectiveness-summary-v1":
+        # Lazy domain validation keeps the existing generic contract intact;
+        # importing the provider defines APIs only and never enrolls or emits.
+        from release_effectiveness import _release_summary_contract
+        try:
+            _release_summary_contract(descriptor)
+        except ValueError as exc:
+            raise ExperimentProtocolError(str(exc)) from exc
     return descriptor
 
 
@@ -408,7 +433,8 @@ def validate_event(value: Mapping[str, Any], descriptor: Mapping[str, Any]) -> d
     _digest(event["idempotency_key"], "idempotency_key")
     if event["source_class"] not in SOURCE_CLASSES:
         raise ExperimentProtocolError("source_class is invalid")
-    if event["outcome"] not in EVENT_OUTCOMES:
+    qualified = event["payload"].get("qualified") if isinstance(event["payload"], Mapping) else None
+    if not event_outcome_allowed(event["event_name"], event["outcome"], qualified=qualified):
         raise ExperimentProtocolError("outcome is invalid")
     _iso8601(event["occurred_at"], "occurred_at")
     event_name = event["event_name"]

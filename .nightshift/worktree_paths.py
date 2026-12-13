@@ -104,6 +104,98 @@ def assert_managed_worktree_path(repo_root: Path, candidate: Path) -> None:
         raise WorktreePathError(f"worktree path is outside managed namespace {base}: {resolved}")
 
 
+_DEFAULT_DB_NAME = "nightshift-status.db"
+
+
+def _run_git_common_dir(start: Path) -> Path | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(start), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    raw = result.stdout.strip()
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        path = start / path
+    return path.resolve()
+
+
+def _run_git_show_toplevel(start: Path) -> Path | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    raw = result.stdout.strip()
+    if not raw:
+        return None
+    return Path(raw).resolve()
+
+
+def _project_relpath(project_root: Path, checkout_root: Path | None) -> str | None:
+    """Return ``project_root``'s POSIX-normalised path relative to its checkout.
+
+    ``"."`` means ``project_root`` *is* the checkout toplevel (SPEC-340 R2).
+    ``None`` means the relationship could not be established (e.g. ``git
+    rev-parse --show-toplevel`` failed, or returned a path that does not
+    contain ``project_root``) and the caller should fall back to the
+    pre-SPEC-340 path so existing single-project installs are unaffected.
+    """
+
+    if checkout_root is None:
+        return None
+    try:
+        relative = project_root.resolve().relative_to(checkout_root)
+    except ValueError:
+        return None
+    return relative.as_posix() if str(relative) != "." else "."
+
+
+def default_db_path_for_specs_dir(specs_dir: Path) -> Path:
+    """Return a DB path shared by all git worktrees for ``specs_dir``.
+
+    Worktrees have separate checked-out ``.nightshift`` directories, so storing
+    the DB there would recreate the invisibility bug. The git common directory is
+    shared by all worktrees of the same repository.
+
+    SPEC-340: a single repository can hold several independently configured
+    Nightshift projects, each a strict subdirectory of the checkout. The
+    default path is namespaced by the project's path relative to *its own*
+    checkout toplevel (computed per SPEC-340 R8 from that checkout's own
+    ``--show-toplevel``, never from the common directory's parent) so sibling
+    projects no longer collide. A project whose root *is* the checkout
+    toplevel (relpath ``"."``) keeps its pre-SPEC-340 path unchanged
+    (``<git-common-dir>/nightshift-status.db``, R2) -- every existing
+    single-project install in the fleet is this case, and moving it would
+    strand its history with no migration behind it.
+    """
+
+    specs_dir = Path(specs_dir).resolve()
+    project_root = specs_dir.parent.parent if specs_dir.name == "specs" else specs_dir.parent
+    common_git_dir = _run_git_common_dir(project_root)
+    if common_git_dir is None:
+        return project_root / ".nightshift" / _DEFAULT_DB_NAME
+    checkout_root = _run_git_show_toplevel(project_root)
+    relpath = _project_relpath(project_root, checkout_root)
+    if relpath is None or relpath == ".":
+        return common_git_dir / _DEFAULT_DB_NAME
+    return common_git_dir / "nightshift" / relpath / _DEFAULT_DB_NAME
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)

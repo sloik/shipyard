@@ -43,20 +43,18 @@ handoff after the full managed-kit rollout.
 
 **Declaration policy for terminal non-delivering specs (SPEC-271):** A
 `release_handoff:` declaration describes a spec's intent while it was live,
-not a live obligation once the spec stops moving. The terminal
-non-delivering status set is derived structurally from
-`lifecycle.LIFECYCLE_TRANSITIONS` (via `lifecycle.terminal_statuses()`):
-every status with no outgoing transition, minus `done` (which is delivering
-by definition and stays fully gated). That leaves exactly `{superseded}` —
-the only status that is both terminal and non-delivering. Once a spec
-reaches `superseded`, its `impact: required` declaration stops producing an
+not a live obligation after it settles without delivery. The registry helper
+`lifecycle.settled_non_delivering_statuses()` returns `{closed, superseded}`.
+`terminal_statuses()` still means no outgoing edge; `closed` has an edge to
+`planned`. Once a spec reaches either settled non-delivering status, its
+`impact: required` declaration stops producing an
 unclearable "release-impact spec requires a release handoff artifact"
 finding; this is the default outcome, requiring no action, and the
 declaration is left byte-unchanged. Re-classifying that declaration (e.g.
 `required` → `exempt` with a `reason`) is never a side effect of the status
 transition itself — it requires the dedicated
 `release_handoff.reclassify_terminal_declaration` function, which refuses to
-run on a non-`superseded` spec, refuses an empty reason, and records a
+run outside that registry helper set, refuses an empty reason, and records a
 durable checkpoint distinct from any status-transition commit.
 
 **Delivered but not closed (SPEC-332):** A release-handoff record at
@@ -342,6 +340,14 @@ Before asking the user any questions, the agent should:
 
 ## Phase 4: Acceptance Criteria
 
+**Drive, reload, read persisted state.** An AC claiming persisted, saved, created, updated, deleted or written state names a readback from the source of truth (store, file or API of record) after a restart or reload. Drive the change, reload or restart, then read persisted state. A UI message, toast, HTTP status or response echo alone is insufficient.
+
+Good: “After restarting the service, reading the row from the store shows status = saved.”
+
+Bad: “The record is saved.”
+
+Lint uses the fixed inclusive `created` cutover `2026-11-08` and emits warnings only. Earlier valid dates are exempt; unknown or malformed dates do not imply compliance or historical exemption. The reviewer checks current proposed wording without rewriting historical Done state. This rule does not prove the readback actually occurred.
+
 ### AC Amendments
 
 New specs include an empty `## AC Amendments` table. It becomes mandatory when
@@ -455,6 +461,49 @@ A test that already fails on main may be excused only as the exact same test fai
 signature, through a ledger entry that links a BUG spec and has not expired. List a test the spec
 changes or owns in its requirements: the ledger never excuses it, nor any AC, safety or NFR
 obligation. A spec whose evidence depends on such a test must name it in `## Context`.
+
+### Literal inventory pins (SPEC-NS-KIT-320)
+
+Current AC-ID items (checkbox, bullet or plain) are checked for aggregate counts and
+recognizable tool, test runner, file-format or managed kit/payload version pins.
+Requirements, context prose, headings and illustrative AC declarations outside
+the AC section do not activate this rule. Inline code remains AC content.
+The bounded vocabulary is defined in ac_literal_pins.py; it recognizes decimal
+counts (including comma/underscore grouping), forward/reverse count phrases and
+named-tool dotted versions. It does not evaluate external inventories or infer
+arbitrary semantic dependencies. Diagnostics name the AC, body line and a matched
+excerpt of at most 96 characters. No count, criterion or evidence is rewritten.
+
+Fixed retry/payload bounds retain their behavioral classification. A file count
+with both a bound cue and a local per-request/transaction/payload carrier is a
+fixed bound; a bare aggregate remains suspect. Explicit protocol constants,
+closed enumerations and explicit version support/compatibility contracts retain
+their contractual classification. Hash identities are not aggregate counts.
+A tool equality such as `pytest==8.4.0` is a pin; an explicit compatibility
+contract such as support for Python >=3.11 is different. A current tool version
+observation alone is not a compatibility contract.
+
+A local `lint-allow: <reason>` belongs once on the affected AC declaration line.
+Its bounded single-line reason explains a fixed contract: for example, `fixed
+compatibility contract`, `protocol constant`, or a contractual fixture
+cardinality explanation. Repeating the numeric literal is not required. The
+lexical grammar requires a contract/fixed/protocol/identity/compatibility cue
+and a recognized contract context or that criterion's subject, with at least
+two words. Reports bound reason excerpts to 240 characters; longer explanations
+remain supported. Blank, placeholder, unrelated and broad
+ignore/skip-all text does not suppress a pin. A marker on another AC, on a
+continuation line or outside the criterion grants no escape. Accepted allowances
+are reported as WARNING ac-literal-pin-allowed; they do not waive other gates.
+This bounded grammar cannot prove that an author's contractual claim is true.
+
+Draft pins warn. Planned/ready/in-progress new or changed criteria error, and
+promotion to planned/ready checks strictly before gap writes, checkpoints or
+artifacts. Exact unchanged AC text at the same committed baseline status is an
+advisory historical adoption case; changing another AC does not grandfather the
+new one. Missing baselines cannot establish that exception. Done/closed/retired
+judgments remain historical warnings and their original evidence stays intact.
+All existing corpus baseline subtraction, state-rationale, NFR, identity,
+independent verification, lifecycle, scope and release requirements remain.
 
 ## Phase 5: Context & Constraints
 
@@ -598,6 +647,36 @@ Walk me through what a real user does, step by step."
 
 ## Phase 8: Optional Sections
 
+Binding project text belongs in Requirements, Acceptance Criteria, or a section
+explicitly declared by the project in committed-main `config.yaml`:
+
+```yaml
+verification:
+  projected_sections: [Platforms]
+```
+
+`Platforms` matches `## Platforms` and `## Platforms (NFR-X)`; matching is exact
+or a space-delimited prefix, with source order retained after Acceptance Criteria.
+An absent heading is simply absent. At most16 unique nonempty heading strings
+(1..128 characters) are allowed; surrounding whitespace, controls and Markdown
+heading/code/link delimiters are invalid. Repeated matching headings refuse.
+Candidate/dirty config and spec-local declarations grant no visibility. Both
+per-arm and main-contract dispatch use the committed main config beside specs.
+
+The normal projection proves selected content unchanged apart from neutralised
+checkboxes and records declaration/config/section digests. State rationale,
+blocker/unblock history, live execution results, author conclusions and other
+withheld categories cannot be declared or hidden beneath a broader prefix.
+Install validation refuses malformed/colliding declarations with stable
+`NS-CFG-PROJECTED-SECTIONS-INVALID` / `-WITHHELD` findings. No new visibility is
+granted to ordinary undeclared sections. If a Requirement or AC explicitly names
+an existing table/section that would be omitted, projection fails closed; declare
+that binding section or move its contract into Requirements/AC. Explicit syntax
+covers “X table/section”, quoted full/base heading names and exact Markdown
+heading anchors. This check does not infer arbitrary natural-language intent.
+Declared extras require an Acceptance Criteria section; absent declarations keep
+the existing no-AC behavior. Outcome-bearing reports remain withheld.
+
 **Agent's Task:** Check for optional but high-value sections.
 
 **Ask:**
@@ -703,7 +782,12 @@ registered in one place; adding a type is a registry edit plus this
 documentation, nowhere else:
 
 - `status-transition` — records one durable status change: `from`, `to`,
-  `reason`, `evidence`, `run_id`
+  `reason`, `evidence`, `run_id`; a close also carries structured `closure`
+  (`kind: constraint|decision`, non-empty `blocker` and `why`) in this artifact
+  and State rationale. A constraint reopen records `lift_evidence`, a non-empty
+  reference, plus a reason; the reference is not an independently verified fact.
+  Decision closures are final. Only draft/planned/ready/blocked may close;
+  in_progress must reach blocked first. Closed does not satisfy `after:`.
 - `decision` — reuses `lifecycle.decision_record`'s immutable shape for a
   judgment made about the spec (e.g. resolving a `promotion_gap`)
 - `validation-evidence` — the validation an agent performed to justify a
@@ -772,6 +856,49 @@ The only routes that actually take effect:
 record-transition` (SPEC-386 R3) both refuse a staged/requested status edit
 that a terminal durable row will not honour, naming the spec, both statuses,
 and this section, before anything is written.
+
+### Superseded-by pointer (SPEC-NS-KIT-352)
+
+A superseded spec names its successor in the optional `superseded_by` frontmatter field,
+next to `status` (never inside the `## State rationale` block; the validator's unknown-key
+error there says so). Forms, all read by one parser (`spec_frontmatter.parse_superseded_by`):
+
+- a local spec ID: `superseded_by: SPEC-123`;
+- a non-empty list of local IDs and `{project, spec}` mappings (the `requires_specs` shape)
+  for another registered project's spec:
+  `superseded_by: [SPEC-123, {project: CORTEX, spec: SPEC-CTX-9}]`.
+
+The field belongs on `status: superseded`, and on a `retired` NFR-family spec. A change that
+makes a spec `superseded` (or adds a superseded spec) must carry a resolvable pointer; a spec
+dropped without a replacement belongs in `closed`, not `superseded`. Each target must exist
+(local IDs in this specs directory, qualified ones through the project registry), must not be the
+spec itself, a duplicate, a cycle or a `closed` spec; a `draft` target is fine (replacement
+children start as drafts). A superseded target that names no successor of its own is a warning.
+
+| Code | Meaning |
+|---|---|
+| `superseded-by-missing` | a new supersession without a pointer (or use `closed`) |
+| `superseded-by-wrong-status` | the pointer on any other status |
+| `superseded-by-unknown-target` | no such local spec, or the named project does not have it |
+| `superseded-by-self`, `superseded-by-duplicate`, `superseded-by-cycle` | the target is the spec itself, repeated, or loops back |
+| `superseded-by-closed-target` | the target is `closed` |
+| `superseded-by-malformed` | free text, a number, a mapping without `spec`; the message suggests a `{project, spec}` mapping when it can see an ID |
+| `superseded-by-unresolved-project` | warning only: no registry here, or it does not list the project |
+| `superseded-by-dangling-chain` | warning: the target is superseded and names no successor |
+| `superseded-by-replacement-mismatch` | warning: a replacement child's `replacement_source` is superseded but does not list it |
+| `after-names-superseded` | warning on an open spec whose `after:` names a superseded spec; admission is unchanged |
+
+Severity follows the `after`/`requires_specs` matrix: an error on planned, ready and
+in_progress, a warning on draft. On a terminal spec it is an error when the change sets the status
+or edits `superseded_by`, and otherwise an `audit` warning (history is not rewritten). With no
+Git baseline the spec is treated as unchanged history.
+
+Record it with the status: `board_ctl.py transition <ID> superseded --reason R --superseded-by
+<ID|PROJECT:ID>` (repeatable) writes the pointer in the same frontmatter write and commit, board
+up or down; the transition payload carries the normalised targets. `spec_replacement.py` writes
+its child IDs the same way. The board shows "superseded by" on the source and the derived
+"supersedes" on each local target, and draws a dotted graph edge. There is no reciprocal
+`supersedes` field.
 
 ### State rationale: why a spec has its current status (SPEC-357)
 
@@ -952,7 +1079,7 @@ is `not_evaluated`; so is a gate whose input was never supplied (for example no
 prerequisite snapshot). Absence of a check is never a `pass`. If a `not_before`
 time has elapsed the producer still gates on field presence: the state stays
 `time_gated` and a `time_gate_elapsed` diagnostic reports the discrepancy.
-`requires_specs` prerequisites are enforced by the shared `dependency_registry.start_gate` on every start path at any worker limit. The primary lifecycle projection remains unchanged; qualified dependencies are also shown as a separate explanation gate.
+`requires_specs` prerequisites are enforced by the shared `dependency_registry.start_gate` on every start path at any worker limit. The primary lifecycle projection remains unchanged; qualified dependencies are also shown as a separate explanation gate. Qualified prerequisites appear in the board graph as a separate dashed relation; `run_state` is unchanged.
 
 **Non-admission records.** `done`, `superseded`, blocked, NFR, QUESTIONS,
 main-container, unregistered-status and running (`in_progress`, unless held for
@@ -1165,6 +1292,8 @@ reconciling any bounded read-only review.
 
 ## Stacking Metadata
 
+`after:` resolves local-first. A bare string in `requires_specs` is malformed; both the validator and the start gate refuse it. Terminal specs get audit warnings only; history is never rewritten.
+
 Every start path enforces `requires_specs` through `dependency_registry.start_gate`
 at any worker limit, including named run/kickoff, preflight, record-transition,
 board status writes, sequential coordinator (also main-spec children), dispatch-spec,
@@ -1306,6 +1435,21 @@ from the spec file **on the configured main branch**, never from a worker's
 branch or working tree, so a worker branch that edits its own spec's
 `scope:` is itself an out-of-scope write, not a widening. The table may be
 empty; leave it empty until an amendment is actually needed.
+
+One row grants one path or glob (BUG-NS-KIT-329). A `Path or glob` cell that
+names several entries (two code spans, or a comma-, semicolon- or
+whitespace-separated list of declared entries) grants none of them:
+`validate_specs.py` reports `scope_amendment_path_invalid` with
+`multiple_entries` (an error unless the spec is Done, then a warning), the
+widening reconciliation prints the same reason on stderr when it rolls the
+widening back, and check 6 adds an `AMENDMENT-CELL` line. No grant, no
+reconciled scope and no check 6 decision or exit changes. The validator error
+is new where a broad `scope.write` pattern used to hide the cell, so such a
+non-Done spec fails validation until the row is split. A list naming anything
+undeclared is `ambiguous_entries`. A cell that is exactly one declared
+`scope.write` entry or an existing file stays one literal path, even with
+spaces, commas or semicolons. Correct it with one row per path, each with its
+own Date and Approved by.
 
 ### Controlled reason codes
 
@@ -1552,13 +1696,16 @@ stateDiagram-v2
     draft --> ready
     draft --> blocked
     draft --> superseded
+    draft --> closed
     planned --> ready
     planned --> blocked
     planned --> superseded
+    planned --> closed
     ready --> planned
     ready --> in_progress
     ready --> blocked
     ready --> superseded
+    ready --> closed
     in_progress --> ready
     in_progress --> done
     in_progress --> blocked
@@ -1566,6 +1713,8 @@ stateDiagram-v2
     blocked --> planned
     blocked --> ready
     blocked --> superseded
+    blocked --> closed
+    closed --> planned
 ```
 
 ```mermaid
@@ -1600,8 +1749,8 @@ widening is always a human decision, recorded as a `## Scope Amendments` row
 on main with `Approved by: human`. Once a row covers every offending path,
 `prepare` recomputes coverage and reports `eligibility: eligible`, and rung 1
 of the ladder may then run ordinarily. `Nightshift-Scope-Check` on the
-terminal commit records which of `clean | amended | violated | not_run`
-applied; see `metrics/_SCHEMA.md`.
+terminal commit records which of `clean | amended | violated | refused |
+not_run` applied (`refused`, BUG-NS-KIT-328: an obsolete baseline); see `metrics/_SCHEMA.md`.
 
 **Optional `deploy_environment:` frontmatter (SPEC-294).** A project that has
 opted into a `deployment:` block in `config.yaml` (see `config-reference.yaml`)
@@ -2005,3 +2154,372 @@ existing acceptance gates. Candidate-only additions still fail
 `declaration_not_identical`; do not substitute a new receipt for a running candidate.
 The disposable installed fixture and refusal controls are in
 `tests/test_spec_ns_kit_175_verifier_input_readiness.py`.
+
+### Parent-attested clauses (SPEC-NS-KIT-281)
+
+A `runtime-captured` AC rewording is not the sanctioned route for
+out-of-surface evidence. Preserve the original AC text and the approved
+clause partition; each AC still needs a passing independent remainder.
+
+This optional lane preserves the original AC text. It excludes only explicitly
+approved clause substrings from verifier judgment; every AC still needs a
+substantive independently verified remainder. Parent artifacts never prove a
+verifier pass or supply test/suite evidence. SPEC281 qualification and its genuine
+SPEC280 prerequisite remain required before acceptance of this implementation.
+
+```yaml
+attested_evidence:
+  - ac: AC1
+    clause: host configuration exists
+    source: host-config
+    reason: not_a_git_repository
+    artifact: evidence/parent-capture.json
+```
+
+The clause must occur exactly in AC1. Source identifiers stay portable; private
+host bindings never belong in the stored spec or verifier brief. Artifacts are
+safe project-relative non-report paths. The ordered canonical JSON declaration
+hash binds explicit user approval in the existing per-spec decision index.
+Missing/empty declarations use the ordinary lane; null/malformed declarations do
+not. Both committed arms must contain the identical declaration before dispatch.
+
+Record the reviewed approval with trusted `spec_artifacts.py
+approve-attested-evidence <spec-file> --request <reviewed-request.json>`.
+The request requires `declaration_sha256` and `approval` with `kind: explicit-user`,
+`actor: human:<owner>`, a real ISO `date`, concrete `reason` and `evidence`.
+Optional `declaration` is the reviewed prospective list, including `[]` for removal;
+`capture_sha256` maps declared artifact paths to reviewed exact hashes, and
+`unreachable_sources` explicitly acknowledges named unverifiable source drift.
+Do not compute and approve a replacement hash after the reviewed bytes change.
+Ready/later declarations and later edits/removal require exact indexed approval.
+Capture approval does not change status, waive source drift or accept a verdict.
+
+Use the probe/capture/dispatch procedure in [run-5](guides/run-5.md#parent-capture-procedure-spec-ns-kit-281).
+Closed reason names: `not_a_git_repository`, `mutable`, `directory_bounds_exceeded`,
+`untracked_member`, `symlink`, `report_root`, `declaration_not_identical`,
+`host_only_state` and `live_session`.
+
+The closed refusal names are `projectable_source`, `attestation_order_violation`,
+`attestation_drift`, `no_independent_clause`, `attested_test_evidence`,
+`attestation_approval_mismatch`, `attestation_declaration_invalid` and
+`declaration_not_identical`. Retain the failure and repair its actual cause;
+changing an AC, relabeling a reason or retrying until pass is not a remedy.
+
+An anchored attested source uses one existing `{{HOME}}`, `{{ARGO_HOME}}` or
+`{{PROJECT_ROOT}}` root, optionally followed by a safe relative suffix. For example,
+`source: '{{ARGO_HOME}}/policy/config.json'` remains tokenized in the declaration,
+capture record and exact approval hash. Unknown/embedded anchors, traversal and
+literal host paths are invalid. Anchors use `path_vars` in fail-closed execute
+mode; missing ARGO_HOME never falls back to HOME.
+
+The private binding must identify the same resolved source before its bytes are
+read. Parent capture/revalidation supplies the trusted main root as PROJECT_ROOT,
+so a worker checkout or ambient cwd cannot rebind that name. A standalone probe
+uses its explicit subject root. An opaque identifier such as `host-config` retains
+its explicit private binding. Neither form grants projection, approval or pass.
+
+### Standalone prehandoff checks
+
+A project may declare `commands.prehandoff` for separately runnable static tooling;
+hosted native tests remain full-suite checks. See [the guard contract](guides/run-4.md#optional-standalone-static-guard-spec-ns-kit-317).
+
+## Preparing change-derived risk reviews (SPEC-NS-KIT-285)
+
+A spec may declare `risk_tier_floor: low|medium|high`; it can only raise the tier
+computed from approved main scope, actual pinned candidate changes and committed
+owner policy. `risk_tier` is a nonbinding author hint. Low stays disabled unless
+the owner explicitly enables it and supplies a positive clean-run count; no
+count is inferred. A missing or malformed authority input fails closed. Every
+tier retains the fresh independent verifier, red-proof binding, evidence gate
+and integrity verification. Deployment and scored-confidence holds remain
+independent requirements.
+
+The parent may use the existing `verification_report.py prepare-dispatch`
+command with `--risk-paired` to prepare the nominal roles required by that actual
+policy. Use main's trusted kit copy and supply the usual source, immutable
+baseline/head, spec, run, report and intake/attestation arguments, plus:
+
+```text
+--risk-paired
+--destination <primary standalone surface>
+--evidence <primary private containment evidence>
+--primary-verifier-id <primary assigned identity>
+--adversarial-destination <second standalone surface>
+--adversarial-evidence <second private containment evidence>
+--adversarial-verifier-id <different second assigned identity>
+--implementer-id <actual implementing identity>
+```
+
+Repeat `--implementer-id` for additional implementers. Identity labels are parent
+assignments, not proof of process identity or independent judgment. High requires
+two distinct nonimplementer nominal identities and disjoint standalone surfaces;
+medium/low prepare only the primary and leave the supplied second paths unused.
+All role arguments are supplied together. Both high-tier preparations must
+succeed before the CLI prints a launchable collection; a second-preparation
+failure retains the first evidence/surface but returns no launchable collection.
+Each collection entry contains `role`, `verifier_id` and its neutral public
+`plan`. Give each harness only its own entry's plan, assigned arm directories
+and existing neutral verifier instructions. Keep private containment evidence,
+source repositories, author reports and the other verifier's findings outside
+that harness. Preparation does not execute the configured suite or launch a
+verifier. Retain the original suite-selection/sampling authority and full review
+mode; `--no-suite` is never a risk-based waiver.
+
+After actual independent reviews, bind both verdicts to the same pinned
+candidate and review group. The shared `merge-gate` command accepts the secondary
+`--peer-plan`, `--peer-evidence` and `--peer-verdict` together; the parent API also
+accepts actual per-role operational sampling anchors and a typed scored
+confidence result when those existing contracts require them. A high-tier
+candidate additionally needs indexed exact-head/tier owner sign-off with an
+explicit evidence-read acknowledgement. `risk_tier.record_risk_authorization`
+records that decision in the existing owner decision store; it does not provide
+an alternative approval store or replace deployment approval. Any changed
+candidate requires fresh preparation, review and applicable approval. Missing,
+stale, failed, contaminated or mismatched evidence holds acceptance. A successful
+preparation is not a verdict, merge permission, proof result or delivery claim.
+## Optional prove receipt evidence (SPEC289)
+
+A checked Live Execution item may cite `(prove-receipt: <path>)` instead of
+`(evidence: <path>)`. The optional configured contract, strict schema1 receipt,
+actual retained source-of-truth bytes after cleanup and exact parent-pinned
+implementation candidate must validate. Parent completion binding records
+`candidate_revision` before evidence/lifecycle commits; implementation changes
+invalidate that proof. Synthetic verifier-head receipts use another coordinate
+and do not discharge project LE. See [the contract](guides/verify-cli.md).
+
+### Harness session lineage (SPEC255)
+
+The local status store's schema7 `harness_sessions` table is the only lineage store;
+never copy real rows/IDs, hints or transcript content into specs/reports/exports.
+Use `board_ctl.py sessions <ID> [--run RUN] [--json]` or `sessions --expiring` locally.
+[Session lineage](guides/harness-sessions.md) defines capture, retention, resume
+hints and unsupported states. Native identities do not grant lifecycle ownership.
+
+## Explicit live execution forms (SPEC312)
+
+## Draft formats and mid-run gate recovery (SPEC312)
+
+Scope Amendments authorize a widening; matching `scope.write` performs it and
+`scope.deny` removals need their own declared deny row. Use one bare glob per
+authored row: no backticks, lists or whitespace. BUG304 runtime normalization
+still accepts one optional code-span pair; normalization/matching parity and the
+stricter raw-style diagnostic are deliberately different. Dates, human approval,
+deny precedence and overlap containment remain required.
+
+For `required_before_done`, each current LE item declares `action: <performable
+action>; outcome: <observable outcome>`, `covered-by <named checks>` (or
+`(covered-by: <named checks>)`), or `owner step: <named actor>`. These are bounded
+forms, not proof or automatic ticks. Draft invalid forms warn; Planned/Ready
+promotion refuses before writes; actual unchanged active baselines retain
+adoption treatment and historical Done gets no new format judgment. Bold and
+unbold LE IDs, continuations and unchecked items share one parser; duplicates
+and malformed items refuse. Existing original evidence/attestation/project-prove
+requirements still apply to checked items.
+
+During an active admitted run, only kit-exempt paths may be committed on main.
+Cause: other main changes move the immutable comparison surface. The actual
+handoff reason is `managed_path_moved`; fix: retain the original candidate/run
+and receipts, then let the owner close the original attempt through existing
+normal persistence before a separately authorized fresh admission when needed.
+Never silently move its baseline or reset its retry allowance.
+
+Amend the running spec on main; do not merge or fast-forward main into the worker
+branch to absorb it. Cause: worker spec scope differs from the admitted baseline
+or an out-of-scope path appears. Check6 emits `SCOPE-CHECK: violated`, wrapped by
+handoff reason `scope_gate` with detail `violated`. Fix: preserve the held original
+run and diagnose with `git merge-base main <branch>` only. That command never
+rewrites an admitted base, receipt, verified head or retry budget. Use an
+owner-controlled fresh admission after normal closure, or the exact reconciliation
+route below when eligible; never manufacture a new run to evade a held retry.
+
+For AC-tick versus amendment conflicts, SPEC172/GIT.md equivalent self-spec
+reconciliation is supported only after the ordinary held conflict, for that
+assigned self-spec and the one existing retry. Original parent approval and
+accepted independent projection must bind the original base/main/candidate/run,
+receipt and complete normalized contract/amendment hashes. Only R/AC checkbox
+markers normalize; LE, prose, scope and amendments remain significant. The
+original candidate blob is the only resolution; verify the reproducible whole
+tree and two parents, then run actual configured fresh-main validation. Other
+conflicts stay held for owner-controlled recovery. No approval, evidence,
+independence, overlap or sole-owner lifecycle rule is waived.
+
+Cause: an LE item is still unchecked on the exact candidate/current LE contract.
+The same completeness helper now refuses before integration and at terminal
+close, naming the LE ID; the diagnostic family remains
+`real-use-evidence-live-execution-incomplete`. Fix: perform the declared step and
+retain genuine original evidence, or obtain the existing explicit owner
+evidence-method authority, then use normal candidate verification again. A
+covered-by or owner-step label never bypasses this check. Completed review may
+precede LE completion, but integration cannot. Existing recovery remains for
+unsupported paths; no early check grants Done.
+
+## Project spec rules
+
+An owner may opt in with `project_spec_rules: {files: [policy/spec-rules.json]}`
+in its kit config. Absent/null is disabled and reads no rule files. Schema3.5
+migration adds only null, preserving existing declarations, including invalid
+ones for ordinary diagnosis. Paths are relative to the owning project Git root,
+including nested installs; they must name contained regular files with no symlink
+components, traversal, URL or environment expansion. Policies are JSON data only.
+
+A policy has integer `schema_version: 1` and a `rules` list. Every rule has local
+`id`, `kind`, `severity: error|warning`, and only its kind's closed fields:
+
+| Kind | Required fields | Optional fields |
+| --- | --- | --- |
+| `required_section` | `section`: exact Markdown heading title without hashes | `line_prefix`: required nonempty line prefix inside the section |
+| `required_table` | `section`, ordered `columns` | none |
+| `forbidden_tokens` | `tokens`: literal strings matched anywhere in body | `case_sensitive`: Boolean, default true |
+
+Sections/tables ignore fenced examples. A table needs its exact header, Markdown
+separator row and a nonempty data row. Forbidden tokens are literals, never regex.
+Any rule may add `when: {metadata: {new_platform: true}, nfrs_any: [NFR-LOCAL-1]}`.
+All metadata fields must equal bounded scalars with their exact types; `true` is
+not integer1. When `nfrs_any` is present, one exact declared NFR must also match.
+Conditions do not inspect external state, interpolate values or execute expressions.
+
+```json
+{"schema_version":1,"rules":[
+  {"id":"platforms","kind":"required_table","severity":"error",
+   "section":"Platforms","columns":["Platform","Support"]},
+  {"id":"cut","kind":"required_section","severity":"error",
+   "section":"Requirements","line_prefix":"Cut:",
+   "when":{"metadata":{"new_platform":true}}},
+  {"id":"retired","kind":"forbidden_tokens","severity":"error",
+   "tokens":["RetiredFixtureMechanism"]}
+]}
+```
+
+Bounds are fixed:8 files,65536 bytes each/262144 total,64 rules,16 tokens per
+rule/128 bytes each,8 metadata conditions,16 NFRs,16 columns,64 findings and
+1048576 matched spec bytes; configuration capture is capped at2097152 bytes.
+IDs are local bounded identifiers; JSON duplicate
+keys/IDs, unknown keys/kinds, malformed scalars and exceeded budgets refuse with
+`project-spec-rule-invalid`. Findings retain local ID, relative source path,
+SHA256 and a bounded rule excerpt; the `project-spec-rules` Board/rules row routes
+the same families. No project data can remove any canonical diagnostic or waive
+NFR, privacy, identity, ownership, verifier, lifecycle, AC/LE or release authority.
+
+Working-file/directory and captured index/baseline/receipt snapshots use the same
+evaluator. Staged config and every rule blob are taken only from the captured
+index, including files outside the kit; the working tree never fills a missing
+source. Policies are captured separately from declarations, with no global cache
+by rule/project ID. An identical spec under the same committed policy may retain
+an adoption warning; changed policies/specs and actual promotion are checked anew.
+Owned writer/store callbacks cannot replace the original capture before writes.
+These checks do not claim OS-level atomicity against noncooperating processes.
+
+Retire a consumer wrapper only after the whole-kit release is installed and its
+qualified installed marker/version is retained, every migrated rule has a matching
+positive/refusal/condition/boundary case, and complete old/new results agree for
+the owned equivalence fixture. Keep any unmatched consumer rule and its wrapper.
+`tests/fixtures/project_spec_rules/retirement-equivalence.json` defines the required
+comparison; its authored cases are not measured equivalence or release evidence.
+No consumer script, installed copy or consumer campaign is changed by this spec.
+
+Enabled owner checkpoints retain config/policy/source hashes and byte sizes as a
+non-authorizing `project_spec_policy` audit receipt. It comes from the actual
+capture, replacing any caller field, and grants no acceptance or replay waiver.
+Disabled owner payloads gain no receipt field.
+## Owner-selected transcript insight proposals (SPEC256)
+
+Use [the bounded insight guide](guides/insight-harvest.md) for explicit owner
+selection and proposal routing. SQLite8 adds one private queue with lineage FKs,
+zero-result harvest receipts, disposition audit and typed parent run metadata.
+Structural proposals do not prove requirements, tests, independent verdicts or
+Live Execution. A follow-up draft stub reserves no spec ID or destination write.
+
+Fleet follow-up origin (SPEC-NS-KIT-299-001): `fleet_recurrence` shares the existing
+insight queue with explicit typed source provenance. Three distinct projects in
+30days are configurable defaults, separate from288's same-board spec threshold.
+Unknown original time is ineligible. Only an indexed owner decision can authorize
+a complete288-shaped proposal and helper-selected stub artifact; no spec is created.
+Accepted proposal/export evidence stays frozen until a fresh owner decision.
+
+
+### Trusted known-flaky qualification (SPEC-NS-KIT-300)
+
+Follow `guides/known-flaky.md` when the parent supplies IDs from the trusted Git
+ref. Registration alone grants no waiver: normal execution, matching observed
+messages and untouched registered paths must all hold. For parent-qualified
+failures only, do not investigate, rerun, re-baseline or fix the registered test,
+and never edit the project register. Any unregistered failure or refused guard
+remains real. Preserve native exits/counts; show the separate qualified decision
+and exact report block. Without a register, keep the existing strict workflow.
+
+## Project-configured advisory judge (SPEC-NS-KIT-292)
+
+A project may bind `verifier.judge` beside its deterministic verifier. Omitting
+that block disables the judge and preserves the existing verifier configuration
+and report bytes. The kit selects no model, provider, endpoint or runtime.
+
+```yaml
+verifier:
+  # Retain the project's existing deterministic verifier fields here.
+  judge:
+    model: <project-chosen-model>
+    harness: <project-chosen-registry-profile-name>
+    # api_base: <project-chosen-endpoint>  # optional exact endpoint constraint
+    sampling:
+      temperature: <project-chosen-temperature>
+      top_p: <project-chosen-top-p>
+      top_k: <project-chosen-top-k>
+      stop: []
+```
+
+Replace the sampling placeholders with explicit numeric values. The harness
+identifies a unique project `providers` registry profile, or an explicitly chosen
+supported registry adapter type with an explicit endpoint. With no `api_base`,
+the selected profile must supply the endpoint. Credentials stay in the project's
+existing profile credential environment binding. There is no first-profile or
+default-model fallback. An adapter that cannot preserve all pinned sampling
+parameters records `unavailable` before invocation. Local and hosted endpoints
+use this same configuration and command route.
+
+The normal installed entrypoint invokes the existing project registry transport:
+
+```sh
+python3 .nightshift/eval/advisory_judge.py judge \
+  --config .nightshift/config.yaml --journey retained-journey.json \
+  --expected-outcome expected-outcome.txt --report verification-report.json \
+  --output advisory-report.json
+python3 .nightshift/eval/advisory_judge.py agreement \
+  --config .nightshift/config.yaml --cases labelled-journeys.json \
+  --output agreement-report.json
+```
+
+A journey contains `steps`, `state_readbacks` and `final_observable_state`.
+For an original schema1 SPEC289 prove receipt, also pass `--readbacks-root`,
+`--expected-head` and `--coordinate`; these caller-held values bind retained
+readback files by path and digest. Step result strings are not substituted for
+readback state. This data enrichment does not replace deterministic receipt
+acceptance. Keep the original prove and verification report artifacts immutable.
+`--report` writes a distinct derived advisory annotation and refuses an existing
+output or an already annotated/native independent verdict receipt.
+
+An available judge returns `agree`, `disagree` or `unsure`, a rationale, and JSON
+Pointers citing actual receipt fields. Errors, invalid responses and timeouts
+record `unavailable`. The report's `advisory_judge` field cannot change an AC,
+Live Execution result, deterministic verdict, lifecycle state or merge decision.
+A disagreeing judge never fails a passing deterministic result, and agreement
+never repairs a failed result.
+
+Agreement input is a list of unique labelled cases with `id`, `journey`,
+`expected_outcome` and boolean `prove_passed`. Labels are withheld from the judge
+prompt. Reports retain counts, binary denominators and rates per effective
+project binding; unsure and unavailable cases are separately counted. The kit
+sets no acceptance threshold. The shipped twelve-case controlled fixture and
+loopback definitions are scripted controls, not measurements of a real model.
+Live Execution requires the project's actual chosen binding at execution time.
+
+## Optional first-time-user observations
+
+A project may bind the optional first-time-user role to its named throwaway
+fixture. Cite only a canary-accepted run’s advisory findings and retained
+transcript when describing where a new user got stuck. Acceptance classifies
+blindness and custody; it never supplies an AC or verifier verdict PASS. Void
+runs supply no accepted findings. This role cannot advance lifecycle, merge,
+close or fail an AC, change the deterministic verdict, or auto-file specs.
+Preserve the real store. The operator Live Execution requires a real project
+binding, supported isolation and an actual UNKNOWN transcript; scripted controls
+do not replace it.

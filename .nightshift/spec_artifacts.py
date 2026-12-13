@@ -454,6 +454,9 @@ def write_status_transition_artifact(
     reconsider_when: str | None = None,
     state_rationale_evidence: Iterable[Mapping[str, Any]] = (),
     provenance: str = "authored",
+    closure: Mapping[str, Any] | None = None,
+    lift_evidence: str | None = None,
+    superseded_by: Iterable[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Write the R3 ``status-transition`` artifact for one durable transition.
 
@@ -473,6 +476,16 @@ def write_status_transition_artifact(
         "evidence": list(evidence),
         "run_id": run_id,
     }
+    if closure is not None:
+        content["closure"] = dict(closure)
+    if lift_evidence is not None:
+        content["lift_evidence"] = lift_evidence
+    if superseded_by is not None:  # SPEC-NS-KIT-352 R7: the normalised successor targets
+        content["superseded_by"] = [dict(row) for row in superseded_by]
+    if to_status == "closed" or from_status == "closed":
+        lifecycle.validate_closure_transition(from_status, to_status, closure=closure,
+            latest_closure=latest_closure_record(reports_root, spec_id),
+            lift_evidence=lift_evidence, reason=reason)
     summary = f"{from_status} -> {to_status}: {reason.strip()[:120]}"
     if spec_path is not None:
         captured = capture_state_rationale(
@@ -481,6 +494,7 @@ def write_status_transition_artifact(
             artifact_content=content, status=to_status, reason=reason,
             reconsider_when=reconsider_when, evidence=state_rationale_evidence,
             provenance=provenance, created=created, expected_status=expected_status,
+            closure=closure, lift_evidence=lift_evidence,
         )
         if captured["unchanged"]:
             for item in reversed(read_index(reports_root, spec_id)):
@@ -496,6 +510,18 @@ def write_status_transition_artifact(
         type="status-transition", actor=actor,
         summary=summary, content=content, created=created,
     )
+
+
+def latest_closure_record(reports_root: Path, spec_id: str) -> dict[str, Any] | None:
+    """Newest indexed closure wins, including a malformed newest record (fail closed)."""
+    for entry in reversed(read_index(reports_root, spec_id)):
+        if entry.get("type") != "status-transition":
+            continue
+        artifact = read_indexed_artifact(reports_root, spec_id, entry["path"])
+        content = json.loads(artifact["content"])
+        if content.get("to") == "closed":
+            return content.get("closure")
+    return None
 
 
 def capture_state_rationale(
@@ -515,6 +541,8 @@ def capture_state_rationale(
     created: str | None = None,
     expected_status: str | None = None,
     expected_record: str | None = None,
+    closure: Mapping[str, Any] | None = None,
+    lift_evidence: str | None = None,
 ) -> dict[str, Any]:
     """SPEC-357 R3: the single shared state-rationale capture routine.
 
@@ -556,6 +584,10 @@ def capture_state_rationale(
         "provenance": provenance,
         "record": None,
     }
+    if closure is not None:
+        mapping["closure"] = dict(closure)
+    if lift_evidence is not None:
+        mapping["lift_evidence"] = lift_evidence
     mapping_errors = lifecycle.validate_state_rationale_mapping(mapping)
     missing_trigger_only = mapping_errors == [
         "reconsider_when is required (non-empty) when status is draft/planned/blocked"
@@ -1670,6 +1702,334 @@ def amend_ac_evidence(spec_path: Path, request: Mapping[str, Any]) -> dict[str, 
     return {'entry': entry, 'replayed': False, 'request_sha256': digest}
 
 
+def _attestation_approval_fields(approval: Mapping[str, Any]) -> dict[str, str]:
+    """The existing AC-amendment explicit-user shape; caller authority is a premise."""
+    from datetime import date
+    if (not isinstance(approval, Mapping)
+            or set(approval) != {'kind', 'actor', 'date', 'reason', 'evidence'}
+            or approval.get('kind') != 'explicit-user'
+            or not isinstance(approval.get('actor'), str)
+            or not re.fullmatch(r'human:\s*\S[^\n\r|]*', str(approval.get('actor', '')))
+            or any(not isinstance(approval.get(key), str) or not approval[key].strip()
+                   or any(c in approval[key] for c in '\n\r|') for key in ('reason', 'evidence'))):
+        raise ArtifactError('attestation_approval_mismatch: explicit user approval and provenance required')
+    try:
+        stamp = approval['date']
+        if not isinstance(stamp, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', stamp):
+            raise ValueError()
+        date.fromisoformat(stamp)
+    except (KeyError, ValueError) as error:
+        raise ArtifactError('attestation_approval_mismatch: valid explicit approval date required') from error
+    return dict(approval)
+
+
+def find_attested_evidence_approval(reports_root: Path, spec_id: str, declaration_sha256: str) -> dict[str, Any]:
+    """Read the newest indexed approval for these exact bytes, never a filename waiver.
+
+    The trusted caller selects the parent-owned reports root. This validates the
+    stored declaration, not the real-world identity of a person or process.
+    Malformed newer approval records cannot fall back to older approval.
+    """
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate approval key')
+            result[key] = value
+        return result
+
+    state, entries, _ = _read_index_strict(reports_root, spec_id)
+    if state != 'ok':
+        raise ArtifactError('attestation_approval_mismatch: approval index unavailable')
+    for entry in reversed(entries):
+        if entry.get('type') != 'decision':
+            continue
+        marked = (str(entry.get('summary', '')).startswith('attested-evidence approval')
+                  or str(entry.get('path', '')).split('/')[-1].startswith('attested-evidence-approval-'))
+        try:
+            payload = json.loads(read_indexed_artifact(reports_root, spec_id, entry.get('path'))['content'],
+                                 object_pairs_hook=unique_object)
+        except (ArtifactReadError, ValueError) as error:
+            if marked:
+                raise ArtifactError('attestation_approval_mismatch: indexed approval unreadable') from error
+            continue
+        if not isinstance(payload, dict) or 'attested_evidence_approval' not in payload:
+            if marked:
+                raise ArtifactError('attestation_approval_mismatch: indexed approval malformed')
+            continue
+        record = payload['attested_evidence_approval']
+        base_fields = {'schema_version', 'spec_id', 'declaration_sha256', 'approval', 'unreachable_sources'}
+        if (not isinstance(record, dict) or set(record) not in (base_fields, base_fields | {'capture_sha256'})
+                or type(record.get('schema_version')) is not int or record['schema_version'] != 1
+                or record.get('spec_id') != spec_id
+                or not isinstance(record.get('declaration_sha256'), str)
+                or not re.fullmatch(r'[0-9a-f]{64}', record['declaration_sha256'])
+                or not isinstance(record.get('unreachable_sources'), list)
+                or any(not isinstance(s, str) or not s for s in record['unreachable_sources'])
+                or record['unreachable_sources'] != sorted(set(record['unreachable_sources']))):
+            raise ArtifactError('attestation_approval_mismatch: indexed approval malformed')
+        captures = record.get('capture_sha256', {})
+        if (not isinstance(captures, dict) or any(not isinstance(path, str)
+                or not lifecycle.is_safe_relative_posix_path(path) or not isinstance(digest, str)
+                or not re.fullmatch(r'[0-9a-f]{64}', digest) for path, digest in captures.items())):
+            raise ArtifactError('attestation_approval_mismatch: malformed capture approval')
+        approval = _attestation_approval_fields(record['approval'])
+        if (payload.get('kind') != 'spec_artifact' or type(payload.get('schema_version')) is not int
+                or payload['schema_version'] != 1 or payload.get('type') != 'decision'
+                or payload.get('spec_id') != spec_id or payload.get('actor') != approval['actor']
+                or entry.get('actor') != approval['actor']):
+            raise ArtifactError('attestation_approval_mismatch: approval owner mismatch')
+        if record['declaration_sha256'] == declaration_sha256:
+            return {**record, 'capture_sha256': captures, 'artifact': entry['path']}
+    raise ArtifactError('attestation_approval_mismatch: no approval for exact declaration')
+
+
+def record_attested_evidence_approval(spec_path: Path, *, declaration_sha256: str,
+                                     approval: Mapping[str, Any], unreachable_sources=(),
+                                     declaration: list[dict[str, str]] | None = None,
+                                     capture_sha256: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Append a genuine parent-supplied approval to the existing decision index.
+
+    The explicit expected digest prevents approving bytes changed since review.
+    This records no lifecycle transition, capture result or accepted verdict.
+    """
+    from spec_frontmatter import parse_spec_file, normalize_attested_evidence, attested_evidence_sha256
+    checked = _attestation_approval_fields(approval)
+    parsed = parse_spec_file(Path(spec_path))
+    spec_id = parsed.frontmatter.get('id')
+    if not isinstance(spec_id, str) or not spec_id:
+        raise ArtifactError('attestation_approval_mismatch: spec identity required')
+    prospective = dict(parsed.frontmatter)
+    if declaration is not None:
+        prospective['attested_evidence'] = declaration
+    rows = normalize_attested_evidence(prospective, parsed.body)
+    if (not rows and declaration is None) or attested_evidence_sha256(rows) != declaration_sha256:
+        raise ArtifactError('attestation_approval_mismatch: declaration changed since approval')
+    if not isinstance(unreachable_sources, (list, tuple)):
+        raise ArtifactError('attestation_approval_mismatch: explicit unreachable source list required')
+    unknown = list(unreachable_sources)
+    if (any(not isinstance(source, str) or not source for source in unknown)
+            or len(set(unknown)) != len(unknown) or not set(unknown) <= {row['source'] for row in rows}):
+        raise ArtifactError('attestation_approval_mismatch: unknown unreachable source acknowledgement')
+    captures = {} if capture_sha256 is None else capture_sha256
+    if (not isinstance(captures, Mapping) or not set(captures) <= {row['artifact'] for row in rows}
+            or any(not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)
+                   for digest in captures.values())):
+        raise ArtifactError('attestation_approval_mismatch: capture approval must bind declared artifacts')
+    if captures:
+        from verification_report import _contained_retained_path
+        import hashlib
+        kit_root = Path(spec_path).resolve().parent.parent if Path(spec_path).parent.name == 'specs' else Path(spec_path).resolve().parent
+        project_root = kit_root.parent if kit_root.name in ('.nightshift', 'canonical') else kit_root
+        for relative, expected in captures.items():
+            contained = _contained_retained_path(project_root, relative)
+            try:
+                if contained is None or not contained[1].is_file():
+                    raise OSError('capture unavailable')
+                observed = hashlib.sha256(contained[1].read_bytes()).hexdigest()
+            except OSError as error:
+                raise ArtifactError('attestation_approval_mismatch: capture unavailable') from error
+            if observed != expected:
+                raise ArtifactError('attestation_approval_mismatch: capture changed since approval')
+    reports = reports_root_for_spec_path(Path(spec_path))
+    state, _, _ = _read_index_strict(reports, spec_id)
+    if state not in {'ok', 'absent'}:
+        raise ArtifactError('attestation_approval_mismatch: approval index unavailable')
+    record = {'schema_version': 1, 'spec_id': spec_id, 'declaration_sha256': declaration_sha256,
+              'approval': checked, 'unreachable_sources': sorted(unknown), 'capture_sha256': dict(captures)}
+    try:
+        prior = find_attested_evidence_approval(reports, spec_id, declaration_sha256)
+    except ArtifactError:
+        prior = None  # a new explicit approval may supersede a bad artifact; never rewrite it
+    if prior is not None and {key: prior[key] for key in record} == record:
+        return {'artifact': prior['artifact'], 'declaration_sha256': declaration_sha256, 'replayed': True}
+    entry = write_artifact(reports, spec_id, type='decision', actor=checked['actor'],
+        summary='attested-evidence approval', content={'attested_evidence_approval': record},
+        filename='attested-evidence-approval-'+declaration_sha256)
+    return {'artifact': entry['path'], 'declaration_sha256': declaration_sha256, 'replayed': False}
+
+
+def read_attested_capture_history(reports_root: Path, spec_id: str) -> list[dict[str, Any]]:
+    """Read exact retained generations for negative containment checks only.
+
+    Uses the existing indexed, no-follow regular-file reader with a separate
+    bounded internal envelope size; the board's one-MiB preview stays unchanged.
+    Returned bodies are transient bytes, never approvals or verifier evidence.
+    """
+    import hashlib
+    from verification_report import _unique_json_object, is_verifier_report_path
+    from spec_frontmatter import _attested_relative_path
+    if not isinstance(spec_id, str) or spec_id in ('', '.', '..') or any(c in spec_id for c in '/\\\0'):
+        raise ArtifactError('attestation_declaration_invalid: unsafe capture history owner')
+    state, entries, _ = _read_index_strict(reports_root, spec_id)
+    if state == 'absent':
+        return []
+    if state != 'ok':
+        raise ArtifactError('attestation_declaration_invalid: capture history index unavailable')
+    history = []
+    for entry in entries:
+        marked = (str(entry.get('summary', '')).startswith('attested-evidence capture generation')
+                  or str(entry.get('path', '')).split('/')[-1].startswith('attested-capture-'))
+        if not marked:
+            continue
+        key = entry.get('path')
+        try:
+            if (not isinstance(key, str) or not key.startswith('artifacts/')
+                    or not lifecycle.is_safe_relative_posix_path(key)):
+                raise ValueError('unsafe history key')
+            fd = _open_regular_file(reports_root, spec_id, key[len('artifacts/'):].split('/'))
+            with os.fdopen(fd, 'rb') as stream:
+                raw = stream.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024:
+                raise ValueError('oversized history envelope')
+            payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+            actor = entry.get('actor')
+            if (not isinstance(payload, dict) or payload.get('kind') != 'spec_artifact'
+                    or type(payload.get('schema_version')) is not int or payload['schema_version'] != 1
+                    or payload.get('type') != 'validation-evidence' or entry.get('type') != 'validation-evidence'
+                    or payload.get('spec_id') != spec_id or not isinstance(actor, str)
+                    or not re.fullmatch(r'parent:\S[^\r\n|]*', actor) or payload.get('actor') != actor):
+                raise ValueError('history provenance mismatch')
+            record = payload.get('attested_capture_history')
+            if (not isinstance(record, dict) or set(record) != {'schema_version', 'artifact', 'sha256', 'bytes_base64'}
+                    or type(record.get('schema_version')) is not int or record['schema_version'] != 1
+                    or not isinstance(record.get('artifact'), str)
+                    or not _attested_relative_path(record['artifact']) or ':' in record['artifact']
+                    or is_verifier_report_path(record['artifact'])
+                    or not isinstance(record.get('sha256'), str) or not re.fullmatch(r'[0-9a-f]{64}', record['sha256'])
+                    or not isinstance(record.get('bytes_base64'), str)):
+                raise ValueError('malformed capture generation')
+            body = base64.b64decode(record['bytes_base64'], validate=True)
+            if len(body) > 1024 * 1024 or hashlib.sha256(body).hexdigest() != record['sha256']:
+                raise ValueError('capture generation identity mismatch')
+        except (OSError, ValueError, ArtifactReadError, RecursionError) as error:
+            raise ArtifactError('attestation_declaration_invalid: retained capture generation unavailable') from error
+        history.append({'artifact': record['artifact'], 'sha256': record['sha256'],
+                        'byte_count': len(body), 'record': key, 'body': body,
+                        'envelope_sha256': hashlib.sha256(raw).hexdigest(),
+                        'envelope_byte_count': len(raw), 'envelope': raw})
+    return history
+
+
+def publish_attested_capture(project_root: Path, reports_root: Path, spec_id: str, *,
+                             artifact: str, body: bytes, actor: str) -> dict[str, Any]:
+    """Retain generations in the existing index before replacing a current capture.
+
+    This is the existing single parent writer, not a concurrent publication
+    service. History keeps exact bytes, including a pre-existing current file.
+    A retained generation is evidence of capture custody, never owner approval.
+    """
+    import hashlib
+    import secrets
+    from verification_report import is_verifier_report_path
+    if (not lifecycle.is_safe_relative_posix_path(artifact) or is_verifier_report_path(artifact)
+            or not isinstance(body, bytes) or len(body) > 1024 * 1024
+            or not isinstance(actor, str) or not re.fullmatch(r'parent:\S[^\r\n|]*', actor)):
+        raise ArtifactError('attestation_declaration_invalid: invalid capture publication')
+    state, _, _ = _read_index_strict(reports_root, spec_id)
+    if state not in {'ok', 'absent'}:
+        raise ArtifactError('attestation_declaration_invalid: capture history index unavailable')
+    directory_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    directory = os.open(project_root, directory_flags)
+    temporary = None
+    try:
+        members = artifact.split('/')
+        for member in members[:-1]:
+            try:
+                os.mkdir(member, dir_fd=directory)
+            except FileExistsError:
+                pass
+            child = os.open(member, directory_flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+
+        def read_current():
+            try:
+                fd = os.open(members[-1], os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                    | getattr(os, 'O_NONBLOCK', 0), dir_fd=directory)
+            except FileNotFoundError:
+                return None
+            with os.fdopen(fd, 'rb') as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ArtifactError('attestation_declaration_invalid: capture must be a regular singly linked file')
+                previous = stream.read(1024 * 1024 + 1)
+            if len(previous) > 1024 * 1024:
+                raise ArtifactError('attestation_declaration_invalid: existing capture exceeds size bound')
+            return previous
+
+        previous = read_current()
+        retained = []
+        for raw in ([previous] if previous is not None and previous != body else []) + [body]:
+            digest = hashlib.sha256(raw).hexdigest()
+            entry = write_artifact(reports_root, spec_id, type='validation-evidence', actor=actor,
+                summary='attested-evidence capture generation',
+                content={'attested_capture_history': {'schema_version': 1, 'artifact': artifact,
+                    'sha256': digest, 'bytes_base64': base64.b64encode(raw).decode('ascii')}},
+                filename='attested-capture-'+digest)
+            retained.append(entry['path'])
+        # Failed publication leaves retained generations available for diagnosis.
+        # It never discards the original file or silently overwrites a new writer.
+        if read_current() != previous:
+            raise ArtifactError('attestation_drift: current capture changed during retention')
+        temporary = '.attested-capture-' + secrets.token_hex(16)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                     0o600, dir_fd=directory)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, members[-1], src_dir_fd=directory, dst_dir_fd=directory)
+        temporary = None
+        return {'artifact': artifact, 'sha256': hashlib.sha256(body).hexdigest(), 'history': retained}
+    finally:
+        if temporary is not None:
+            os.unlink(temporary, dir_fd=directory)
+        os.close(directory)
+
+
+def approve_attested_evidence_request(spec_path: Path, request: Mapping[str, Any]) -> dict[str, Any]:
+    """Record the exact reviewed request through the existing approval writer.
+
+    A prospective declaration is explicit, including an empty removal list. The
+    caller must supply the reviewed digest; this entrypoint never approves a
+    newly computed digest on the user's behalf.
+    """
+    required = {'declaration_sha256', 'approval'}
+    optional = {'declaration', 'capture_sha256', 'unreachable_sources'}
+    if (not isinstance(request, Mapping) or not required <= set(request)
+            or set(request) - required - optional
+            or ('declaration' in request and not isinstance(request['declaration'], list))):
+        raise ArtifactError('attestation_approval_mismatch: malformed approval request')
+    return record_attested_evidence_approval(Path(spec_path), **dict(request))
+
+
+def _read_attested_approval_request(path: Path) -> dict[str, Any]:
+    """Bounded regular-file JSON input; duplicate keys are never approvals."""
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ArtifactError('attestation_approval_mismatch: duplicate request key')
+            result[key] = value
+        return result
+
+    def constant(value):
+        raise ArtifactError('attestation_approval_mismatch: non-JSON request value')
+
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ArtifactError('attestation_approval_mismatch: request must be a regular file')
+        raw = stream.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ArtifactError('attestation_approval_mismatch: request exceeds size bound')
+    request = json.loads(raw.decode('utf-8'), object_pairs_hook=pairs, parse_constant=constant)
+    if not isinstance(request, dict):
+        raise ArtifactError('attestation_approval_mismatch: request must be an object')
+    return request
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1726,6 +2086,10 @@ def build_parser() -> argparse.ArgumentParser:
     amendment = sub.add_parser('amend-ac-evidence', help='Record an exact explicitly approved AC locator amendment')
     amendment.add_argument('spec_file', type=Path)
     amendment.add_argument('--request', type=Path, required=True)
+    attestation = sub.add_parser('approve-attested-evidence',
+        help='Index an explicit user approval bound to reviewed declaration and capture hashes')
+    attestation.add_argument('spec_file', type=Path)
+    attestation.add_argument('--request', type=Path, required=True)
     return parser
 
 
@@ -1746,6 +2110,16 @@ def main(argv: list[str] | None = None) -> int:
     ns = build_parser().parse_args(argv)
 
     from spec_frontmatter import parse_spec_file
+
+    if ns.command == 'approve-attested-evidence':
+        try:
+            result = approve_attested_evidence_request(ns.spec_file,
+                _read_attested_approval_request(ns.request))
+        except (ArtifactError, ValueError, OSError) as exc:
+            print(json.dumps({'ok': False, 'error': str(exc)}))
+            return 1
+        print(json.dumps({'ok': True, **result}, indent=2))
+        return 0
 
     if ns.command == 'amend-ac-evidence':
         try:
@@ -1840,9 +2214,48 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 
+UNCHECKED_LE_PROJECTION_REFUSAL = 'first projection must bind every checked LE item exactly once'
+
+
+def retained_terminal_projection_trailers(inputs, retained, history_trailers=()):
+    """Reproduce the original parent's message contract for writer and store."""
+    from record_metrics import (render_terminal_trailers, verdict_evidence,
+                                verdict_attested_acs, TERMINAL_EVIDENCE_SCHEMA)
+
+    frozen = retained.get('terminal_trailers')
+    if 'terminal_trailers' in retained and not isinstance(frozen, str):
+        raise ArtifactError('first projection retained trailer block is malformed')
+    markers = [line for line in (frozen or '').splitlines()
+               if line.startswith('Nightshift-Evidence-Schema:')]
+    if markers not in ([], ['Nightshift-Evidence-Schema: ' + TERMINAL_EVIDENCE_SCHEMA]):
+        raise ArtifactError('first projection retained terminal schema is unknown or duplicated')
+    verifier, acs = verdict_evidence(inputs['verifier'])
+    try:
+        lines = render_terminal_trailers(**inputs['evidence_values'],
+            verifier=verifier, acs=acs, parent_tool_calls=inputs['parent_tool_calls'],
+            resolution_kind='verifier-dispatched', model='coordinator',
+            attested=verdict_attested_acs(inputs['verifier']),
+            evidence_schema=TERMINAL_EVIDENCE_SCHEMA if markers else 'legacy')
+    except ValueError as error:
+        raise ArtifactError('first projection retained schema cannot hide attested claims') from error
+    lines.extend(history_trailers)
+    if 'terminal_trailers' in retained and frozen != '\n'.join(lines):
+        raise ArtifactError('first projection retained trailers disagree with accepted evidence')
+    return lines
+
+
 def derive_terminal_first_projection(
     repo_root: Path, spec_id: str, run_id: str, decision: Mapping[str, Any],
-    relative: str, base_head: str, inputs: Mapping[str, Any],
+    relative: str, base_head: str, inputs: Mapping[str, Any], *, publication_store=None,
+) -> tuple[dict[str, bytes], list[str]]:
+    """Original strict checked-only first projection; never ticks a checklist."""
+    return _derive_terminal_projection_closure(repo_root, spec_id, run_id, decision,
+        relative, base_head, inputs, publication_store=publication_store)
+
+
+def _derive_terminal_projection_closure(
+    repo_root: Path, spec_id: str, run_id: str, decision: Mapping[str, Any],
+    relative: str, base_head: str, inputs: Mapping[str, Any], *, publication_store=None, accepted_unchecked_ids=None, metadata_base_head=None,
 ) -> tuple[dict[str, bytes], list[str]]:
     """Seal complete first-projection metadata from explicit parent inputs.
 
@@ -1855,15 +2268,17 @@ def derive_terminal_first_projection(
     import subprocess
     import tempfile
     import yaml
-    from record_metrics import render_terminal_trailers, verdict_evidence
+    from record_metrics import render_terminal_trailers, verdict_evidence, verdict_attested_acs
     from spec_frontmatter import _split_frontmatter, parse_spec_file
     from validate_specs import _live_execution_items, validate_file
 
     root = Path(repo_root).resolve()
     # Durable receipts sort nested JSON keys. Derive the same official bytes
     # before recording and after restart, independent of caller insertion order.
+    if not isinstance(inputs, Mapping):
+        raise ArtifactError("first projection parent envelope must be a mapping")
     encoded_inputs = json.dumps(inputs, sort_keys=True)
-    if len(encoded_inputs.encode()) > 1024 * 1024:
+    if len(json.dumps({key: value for key, value in inputs.items() if key != "publication"}, sort_keys=True).encode()) > 1024 * 1024:
         raise ArtifactError('first projection parent envelope exceeds 1 MiB')
     inputs = json.loads(encoded_inputs)
     keys = {'schema_version', 'spec_id', 'run_id', 'decision_id', 'repo_common_dir',
@@ -1871,7 +2286,7 @@ def derive_terminal_first_projection(
             'le_evidence', 'evidence_values', 'verifier', 'parent_tool_calls'}
     completion = (decision.get('payload') or {}).get('completion_evidence')
     fresh_main = (decision.get('payload') or {}).get('fresh_main')
-    if (not isinstance(inputs, Mapping) or set(inputs) != keys
+    if (not isinstance(inputs, Mapping) or set(inputs) - {"publication"} != keys
         or inputs.get('schema_version') != 1 or inputs.get('spec_id') != spec_id
         or inputs.get('run_id') != run_id or inputs.get('decision_id') != decision.get('decision_id')
         or decision.get('decision') != 'done' or inputs.get('base_head') != base_head
@@ -1905,6 +2320,10 @@ def derive_terminal_first_projection(
     verifier, acs = verdict_evidence(verdict)
     if verifier not in {'pass', 'disputes_premise'} or acs != 'pass':
         raise ArtifactError('first projection verifier is not an accepted terminal verdict')
+    try:
+        attested = verdict_attested_acs(verdict)
+    except ValueError as error:
+        raise ArtifactError('first projection attestation disclosure is malformed') from error
     premise = completion.get('premise_acceptance')
     if verifier == 'disputes_premise' and (
         not isinstance(premise, dict) or set(premise) != {'path', 'sha256'}
@@ -1922,14 +2341,15 @@ def derive_terminal_first_projection(
         raise ArtifactError('first projection requires bounded rationale and explicit UTC timestamp')
     datetime.strptime(created, '%Y-%m-%dT%H:%M:%SZ')
 
-    def blob(name):
+    def blob(name, *, revision=None):
+        revision = revision or base_head
         if not lifecycle.is_safe_relative_posix_path(name):
             raise ArtifactError(f'first projection unsafe repository evidence path: {name!r}')
-        mode = subprocess.run(['git', 'ls-tree', base_head, '--', name], cwd=root,
+        mode = subprocess.run(['git', 'ls-tree', revision, '--', name], cwd=root,
                               capture_output=True, text=True, check=True).stdout
         if not mode.startswith(('100644 ', '100755 ')):
             raise ArtifactError(f'first projection missing regular base blob: {name}')
-        result = subprocess.run(['git', 'show', f'{base_head}:{name}'], cwd=root,
+        result = subprocess.run(['git', 'show', f'{revision}:{name}'], cwd=root,
                                 capture_output=True, check=True).stdout
         return result
 
@@ -1946,9 +2366,20 @@ def derive_terminal_first_projection(
         or {item.get('id') for item in accepted_acs} != ac_ids):
         raise ArtifactError('first projection accepted verifier AC coverage differs from contract')
     evidence = inputs['le_evidence']
-    checked, _, refs = _live_execution_items(body.splitlines())
-    if not isinstance(evidence, dict) or set(evidence) != checked or len(evidence) > 256:
-        raise ArtifactError('first projection must bind every checked LE item exactly once')
+    checked, unchecked, refs = _live_execution_items(body.splitlines())
+    permitted = checked
+    if accepted_unchecked_ids is not None:
+        # Only the separate original-acceptance/failure-bound recovery derives
+        # this set. The public first-projection wrapper has no opt-in parameter.
+        original_evidence = completion.get('le_evidence')
+        if (not isinstance(original_evidence, dict) or evidence != original_evidence
+            or frozenset(original_evidence) != accepted_unchecked_ids
+            or not checked <= accepted_unchecked_ids <= checked | unchecked
+            or not accepted_unchecked_ids.intersection(unchecked)):
+            raise ArtifactError('unchecked LE recovery authority differs from original acceptance')
+        permitted = set(accepted_unchecked_ids)
+    if not isinstance(evidence, dict) or set(evidence) != permitted or len(evidence) > 256:
+        raise ArtifactError(UNCHECKED_LE_PROJECTION_REFUSAL)
     evidence_bytes = {}
     kit = Path(relative).parent.parent
     for item, proof in evidence.items():
@@ -1963,6 +2394,23 @@ def derive_terminal_first_projection(
             if name not in candidates:
                 raise ArtifactError(f'first projection cannot replace existing LE reference: {item}')
         evidence_bytes[name] = data
+    # SPEC289: preserve actual retained source-of-truth bytes in the captured
+    # temporary evidence snapshot. Its validator gets the real pinned Git
+    # coordinate separately; a non-Git temp directory cannot choose its head.
+    from verify_cli import parse_verifier, ReceiptSourceContext
+    from config_migrations import validate_config_structure
+    receipt_refs = _live_execution_items([line.replace('(evidence:', '(ordinary-evidence:')
+                                         for line in body.splitlines()])[2]
+    if any(receipt_refs.values()):
+        verify_contract = parse_verifier(validate_config_structure(blob(str(kit / 'config.yaml')).decode()))
+        if verify_contract is None:
+            raise ArtifactError('prove receipt requires configured verifier contract')
+        for le_id, reference in receipt_refs.items():
+            if reference:
+                receipt_name = evidence[le_id]['path']
+                for source_path in verify_contract['sources'].values():
+                    name = str(Path(receipt_name).parent / source_path)
+                    evidence_bytes[name] = blob(name)
     if sum(map(len, evidence_bytes.values())) > 8 * 1024 * 1024:
         raise ArtifactError('first projection evidence closure exceeds 8 MiB')
     lines = body.splitlines(keepends=True)
@@ -1970,24 +2418,29 @@ def derive_terminal_first_projection(
     for i, line in enumerate(lines):
         if line.startswith('## '):
             in_live = line.strip() == '## Live Execution Checklist'
-        match = re.match(r'^\s*- \[[xX]\]\s+\*\*(LE[1-9][0-9]*):\*\*', line)
-        if in_live and match and match[1] in evidence and not refs.get(match[1]):
-            ending = '\n' if line.endswith('\n') else ''
-            lines[i] = line.removesuffix('\n') + f" (evidence: {evidence[match[1]]['path']})" + ending
+        match = re.match(r'^\s*- \[[xX ]\]\s+(?:\*\*)?(LE[1-9][0-9]*):(?:\*\*)?', line)
+        if in_live and match and match[1] in evidence:
+            if accepted_unchecked_ids is not None and match[1] in unchecked:
+                line = re.sub(r'^(\s*- \[) (\])', r'\1x\2', line, count=1)
+            if not refs.get(match[1]):
+                ending = '\n' if line.endswith('\n') else ''
+                line = line.removesuffix('\n') + f" (evidence: {evidence[match[1]]['path']})" + ending
+            lines[i] = line
     target_fm, replaced = re.subn(r'(?m)^status:.*$', 'status: done', fm_text)
     if replaced != 1:
         raise ArtifactError('first projection requires one explicit status field')
     pending = ('---\n' + target_fm + '\n---' + ('\n' if end_nl else '') + ''.join(lines)).encode()
     reports = str(kit / 'reports')
     prefix = f'{reports}/{spec_id}/artifacts/'
-    old_names = subprocess.run(['git', 'ls-tree', '-r', '--name-only', base_head, '--', prefix],
+    metadata_head = metadata_base_head or base_head
+    old_names = subprocess.run(['git', 'ls-tree', '-r', '--name-only', metadata_head, '--', prefix],
                                cwd=root, capture_output=True, text=True, check=True).stdout.splitlines()
-    old_files = {name: blob(name) for name in old_names}
+    old_files = {name: blob(name, revision=metadata_head) for name in old_names}
     config_relative = str(kit / 'config.yaml')
     with tempfile.TemporaryDirectory(prefix='nightshift-first-projection-') as scratch:
         sandbox = Path(scratch)
         for name, data in {**old_files, **evidence_bytes, relative: pending,
-                           config_relative: blob(config_relative)}.items():
+                           config_relative: blob(config_relative, revision=metadata_head)}.items():
             target = sandbox / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
@@ -2008,13 +2461,14 @@ def derive_terminal_first_projection(
         _, captured_body, _ = _split_frontmatter(target_spec.read_text())
         target_spec.write_text('---\n' + target_fm + '\n---' + ('\n' if end_nl else '') + captured_body)
         corpus = []
-        names = subprocess.run(['git', 'ls-tree', '-r', '--name-only', base_head, '--', str(kit / 'specs')],
+        names = subprocess.run(['git', 'ls-tree', '-r', '--name-only', metadata_head, '--', str(kit / 'specs')],
                                cwd=root, capture_output=True, text=True, check=True).stdout.splitlines()
         for name in names:
             if name.endswith('.md') and not Path(name).name.startswith('_'):
-                corpus.append(yaml.safe_load(_split_frontmatter(blob(name).decode())[0]) or {})
+                corpus.append(yaml.safe_load(_split_frontmatter(blob(name, revision=metadata_head).decode())[0]) or {})
         findings = validate_file(target_spec, config_path=sandbox / config_relative,
-                                 all_specs=corpus, check_adoption=False)
+                                 all_specs=corpus, check_adoption=False,
+                                 prove_source_context=ReceiptSourceContext(root, base_head, relative))
         errors = [finding for finding in findings if not finding.startswith('WARNING:')]
         if errors:
             raise ArtifactError('first projection target validation failed: ' + '; '.join(errors))
@@ -2024,7 +2478,17 @@ def derive_terminal_first_projection(
             if old_files.get(name) != target.read_bytes():
                 closure[name] = target.read_bytes()
     trailers = render_terminal_trailers(**values, verifier=verifier, acs=acs,
-        parent_tool_calls=tally, resolution_kind='verifier-dispatched', model='coordinator')
+        parent_tool_calls=tally, resolution_kind='verifier-dispatched', model='coordinator',
+        attested=attested)
+    if 'publication' in inputs:
+        from telemetry_state import validate_close_publication
+        from status_store import StatusStore
+        store = publication_store or StatusStore.for_specs_dir((root / relative).parent)
+        telemetry_closure, history_trailers = validate_close_publication(root, relative, spec_id, run_id, inputs['publication'], store)
+        if set(closure) & set(telemetry_closure):
+            raise ArtifactError('telemetry closure overlaps terminal authority')
+        closure.update(telemetry_closure)
+        trailers.extend(history_trailers)
     return closure, trailers
 
 
@@ -2150,7 +2614,7 @@ def derive_terminal_metadata_recovery(
     for i, line in enumerate(lines):
         if line.startswith('## '):
             in_live = line.strip() == '## Live Execution Checklist'
-        match = re.match(r'^\s*- \[[xX]\]\s+\*\*(LE[1-9][0-9]*):\*\*', line)
+        match = re.match(r'^\s*- \[[xX]\]\s+(?:\*\*)?(LE[1-9][0-9]*):(?:\*\*)?', line)
         if in_live and match and match[1] in evidence:
             ending = '\n' if line.endswith('\n') else ''
             lines[i] = line.removesuffix('\n') + f" (evidence: {evidence[match[1]]['path']})" + ending
@@ -2206,3 +2670,214 @@ def derive_terminal_metadata_recovery(
         for name in result:
             safe_path(name)
         return result
+
+
+def derive_terminal_unchecked_le_recovery(
+    repo_root: Path, spec_id: str, run_id: str, decision: Mapping[str, Any],
+    original_failure: Mapping[str, Any], relative: str, request: Mapping[str, Any],
+) -> tuple[dict[str, bytes], list[str], dict[str, Any]]:
+    """Derive a before-started target solely from original accepted completion.
+
+    Pure derivation: no repository/index writes or application execution. The
+    store independently selects the original decision/failure; caller requests
+    carry no evidence map, checkbox, replacement target or acceptance override.
+    """
+    import hashlib
+    import subprocess
+    import stat
+    from datetime import timezone
+    from spec_frontmatter import _split_frontmatter
+    from validate_specs import _live_execution_items
+
+    root = Path(repo_root).resolve()
+    if (not isinstance(request, Mapping)
+        or set(request) - {'recovery_base_head'} != {'original_failure_event_id', 'reason'}
+        or type(request.get('original_failure_event_id')) is not int
+        or request['original_failure_event_id'] <= 0
+        or not isinstance(request.get('reason'), str) or not request['reason'].strip()
+        or request['reason'] != request['reason'].strip() or len(request['reason']) > 4096):
+        raise ArtifactError('unchecked LE recovery requires a closed operator request')
+    failure = original_failure.get('payload') if isinstance(original_failure, Mapping) else None
+    if (not isinstance(failure, Mapping)
+        or original_failure.get('event_id') != request['original_failure_event_id']
+        or original_failure.get('spec_id') != spec_id or original_failure.get('run_id') != run_id
+        or failure.get('event') != 'terminal_frontmatter_projection_failure'
+        or failure.get('phase') != 'pending' or failure.get('original_event_id') is not None
+        or failure.get('decision_id') != decision.get('decision_id')
+        or failure.get('reason') != UNCHECKED_LE_PROJECTION_REFUSAL
+        or type(decision.get('decision_id')) is not int
+        or decision.get('spec_id') != spec_id or decision.get('run_id') != run_id
+        or decision.get('decision') != 'done'):
+        raise ArtifactError('unchecked LE recovery requires the original before-started refusal')
+    completion = (decision.get('payload') or {}).get('completion_evidence')
+    fresh = (decision.get('payload') or {}).get('fresh_main')
+    if (not isinstance(completion, dict) or completion.get('ok') is not True
+        or completion.get('outcome') != 'accepted'
+        or not isinstance(fresh, dict) or fresh.get('ok') is not True
+        or not isinstance(fresh.get('output'), str)
+        or not re.fullmatch(r'[0-9a-f]{40}', str(fresh.get('revision')))
+        or not re.fullmatch(r'[0-9a-f]{40}', str(completion.get('candidate_revision')))):
+        raise ArtifactError('unchecked LE recovery lacks original accepted native completion')
+    evidence = completion.get('le_evidence')
+    if (not isinstance(evidence, dict) or not evidence or len(evidence) > 256
+        or any(not isinstance(key, str) or not re.fullmatch(r'LE[1-9][0-9]*', key) for key in evidence)):
+        raise ArtifactError('unchecked LE recovery original evidence IDs unavailable')
+    if not lifecycle.is_safe_relative_posix_path(relative):
+        raise ArtifactError('unchecked LE recovery spec path is unsafe')
+    base = fresh['revision']
+    recovery_base = request.get('recovery_base_head', base)
+    if not isinstance(recovery_base, str) or not re.fullmatch(r'[0-9a-f]{40}', recovery_base):
+        raise ArtifactError('unchecked LE recovery base must be an exact commit')
+    def git(*args):
+        return subprocess.run(['git', *args], cwd=root, capture_output=True, check=True)
+    if subprocess.run(['git', 'merge-base', '--is-ancestor', base, recovery_base], cwd=root,
+                      capture_output=True).returncode:
+        raise ArtifactError('unchecked LE recovery base is not an original-fresh-main descendant')
+    def blob(revision, name):
+        if not lifecycle.is_safe_relative_posix_path(name):
+            raise ArtifactError('unchecked LE recovery unsafe proof path')
+        tree = git('ls-tree', '-z', revision, '--', name).stdout
+        if not tree.startswith((b'100644 ', b'100755 ')) or tree.count(b'\0') != 1:
+            raise ArtifactError('unchecked LE recovery requires a regular immutable blob')
+        return git('show', revision + ':' + name).stdout
+    original_spec = blob(base, relative)
+    if blob(recovery_base, relative) != original_spec:
+        raise ArtifactError('unchecked LE recovery source contract changed')
+    fm_text, body, _ = _split_frontmatter(original_spec.decode())
+    import yaml
+    fm = yaml.safe_load(fm_text)
+    if not isinstance(fm, dict) or fm.get('id') != spec_id:
+        raise ArtifactError('unchecked LE recovery source identity mismatch')
+    checked, unchecked, _ = _live_execution_items(body.splitlines())
+    ids = frozenset(evidence)
+    if not checked <= ids <= checked | unchecked or not ids.intersection(unchecked):
+        raise ArtifactError('unchecked LE recovery missing/extra original stable IDs')
+    proof_hashes = {}
+    for le_id, descriptor in evidence.items():
+        if (not isinstance(descriptor, dict) or set(descriptor) != {'path', 'sha256'}
+            or not isinstance(descriptor['sha256'], str)
+            or not re.fullmatch(r'[0-9a-f]{64}', descriptor['sha256'])):
+            raise ArtifactError('unchecked LE recovery malformed original evidence descriptor')
+        name = descriptor['path']; original = blob(base, name)
+        if (len(original) > 8 * 1024 * 1024 or not original.strip()
+            or hashlib.sha256(original).hexdigest() != descriptor['sha256']
+            or blob(recovery_base, name) != original):
+            raise ArtifactError('unchecked LE recovery original proof bytes changed')
+        current = root
+        for component in Path(name).parts:
+            current = current / component
+            if current.is_symlink():
+                raise ArtifactError('unchecked LE recovery proof symlink refused')
+        mode = current.lstat()
+        if (not stat.S_ISREG(mode.st_mode) or mode.st_nlink != 1 or current.read_bytes() != original):
+            raise ArtifactError('unchecked LE recovery current proof differs from original')
+        indexed = subprocess.run(['git', 'show', ':' + name], cwd=root, capture_output=True)
+        if indexed.returncode or indexed.stdout != original:
+            raise ArtifactError('unchecked LE recovery proof index differs from original')
+        proof_hashes[name] = descriptor['sha256']
+    artifacts = completion.get('artifacts')
+    if not isinstance(artifacts, dict) or not {'report', 'tests', 'ac_checklist', 'verifier'} <= set(artifacts):
+        raise ArtifactError('unchecked LE recovery original acceptance artifacts unavailable')
+    candidate = completion['candidate_revision']
+    acceptance_hashes = {}
+    for kind in ('report', 'tests', 'ac_checklist'):
+        name = artifacts[kind]
+        data = blob(candidate, name)
+        if not data.strip():
+            raise ArtifactError('unchecked LE recovery original acceptance artifact empty')
+        acceptance_hashes[name] = hashlib.sha256(data).hexdigest()
+        if kind == 'tests':
+            native = json.loads(data)
+            total, passed = native.get('tests_total'), native.get('tests_passed')
+            commands = native.get('commands')
+            if (native.get('status') != 'pass' or type(total) is not int or total <= 0
+                or type(passed) is not int or passed != total or not isinstance(commands, list)
+                or not commands or any(not isinstance(row, dict) or type(row.get('exit_code')) is not int
+                    or row['exit_code'] != 0 or not isinstance(row.get('command'), str) or not row['command'].strip()
+                    for row in commands)):
+                raise ArtifactError('unchecked LE recovery original native acceptance is not passing')
+    # The original accepted verdict is already hash-bound by the acceptance
+    # owner. Do not invent a new verifier or reinterpret its classifications.
+    verdict = completion.get('verifier')
+    if not isinstance(verdict, dict) or not re.fullmatch(r'[0-9a-f]{64}', str(verdict.get('sha256'))):
+        raise ArtifactError('unchecked LE recovery original verifier binding unavailable')
+    verifier_name = artifacts['verifier']
+    if not lifecycle.is_safe_relative_posix_path(verifier_name):
+        raise ArtifactError('unchecked LE recovery original verifier path unsafe')
+    verifier_path = root
+    for component in Path(verifier_name).parts:
+        verifier_path = verifier_path / component
+        if verifier_path.is_symlink():
+            raise ArtifactError('unchecked LE recovery original verifier symlink refused')
+    verifier_info = verifier_path.lstat()
+    if (not stat.S_ISREG(verifier_info.st_mode) or verifier_info.st_nlink != 1
+        or hashlib.sha256(verifier_path.read_bytes()).hexdigest() != verdict['sha256']):
+        raise ArtifactError('unchecked LE recovery original verifier bytes changed')
+    common = git('rev-parse', '--git-common-dir').stdout.decode().strip()
+    common = str((root / common).resolve())
+    created = datetime.fromisoformat(str(decision.get('created_at')).replace('Z', '+00:00'))
+    if created.tzinfo is None:
+        raise ArtifactError('unchecked LE recovery original decision timestamp is ambiguous')
+    inputs = {'schema_version': 1, 'spec_id': spec_id, 'run_id': run_id,
+        'decision_id': decision['decision_id'], 'repo_common_dir': common, 'checkout_root': str(root),
+        'base_head': base, 'candidate_revision': candidate, 'reason': request['reason'],
+        'created': created.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'le_evidence': evidence, 'evidence_values': completion.get('evidence_values'),
+        'verifier': verdict, 'parent_tool_calls': completion.get('parent_tool_calls', 'unavailable')}
+    # Reproduce the actual strict failure, not just a caller-provided reason.
+    try:
+        derive_terminal_first_projection(root, spec_id, run_id, decision, relative, base, inputs)
+    except ArtifactError as error:
+        if str(error) != UNCHECKED_LE_PROJECTION_REFUSAL:
+            raise ArtifactError('unchecked LE recovery original failure is not solely bookkeeping') from error
+    else:
+        raise ArtifactError('unchecked LE recovery does not repair this first projection')
+    closure, trailers = _derive_terminal_projection_closure(root, spec_id, run_id, decision,
+        relative, base, inputs, accepted_unchecked_ids=ids, metadata_base_head=recovery_base)
+    binding = {'spec_id': spec_id, 'run_id': run_id, 'decision_id': decision['decision_id'],
+        'original_failure_event_id': original_failure['event_id'], 'spec_path': relative,
+        'repo_common_dir': common, 'checkout_root': str(root), 'base_head': base,
+        'recovery_base_head': recovery_base, 'candidate_revision': candidate,
+        'before_sha256': hashlib.sha256(original_spec).hexdigest(),
+        'accepted_le_evidence': evidence, 'original_acceptance_sha256': acceptance_hashes,
+        'original_proof_sha256': proof_hashes, 'original_verifier_sha256': verdict['sha256']}
+    return closure, trailers, binding
+
+
+def validate_unchecked_le_recovery_worktree(repo_root, binding, closure, *, sealed):
+    """One closed-set prewrite/index guard, shared by store and projector."""
+    import stat
+    import subprocess
+    root = Path(repo_root).resolve()
+    def git(*args):
+        return subprocess.run(['git', *args], cwd=root, capture_output=True, check=True).stdout
+    staged = set(git('diff', '--cached', '--name-only', '-z').decode().strip('\0').split('\0')) - {''}
+    if not staged <= set(closure):
+        raise ArtifactError('unchecked LE recovery unowned staged changes refused')
+    for name, target in closure.items():
+        if not lifecycle.is_safe_relative_posix_path(name):
+            raise ArtifactError('unchecked LE recovery unsafe closure path')
+        current = root
+        for component in Path(name).parts:
+            current = current / component
+            if current.is_symlink():
+                raise ArtifactError('unchecked LE recovery closure symlink refused')
+        tree = git('ls-tree', '-z', binding['recovery_base_head'], '--', name)
+        base = git('show', binding['recovery_base_head'] + ':' + name) if tree else None
+        expected_mode = tree.split(b' ', 1)[0].decode() if tree else '100644'
+        allowed = [base, target] if sealed else [base]
+        actual = None
+        if current.exists():
+            info = current.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ArtifactError('unchecked LE recovery closure requires unlinked regular files')
+            if ('100755' if info.st_mode & 0o111 else '100644') != expected_mode:
+                raise ArtifactError('unchecked LE recovery closure mode changed')
+            actual = current.read_bytes()
+        index = subprocess.run(['git', 'show', ':' + name], cwd=root, capture_output=True)
+        indexed = index.stdout if index.returncode == 0 else None
+        entries = git('ls-files', '--stage', '-z', '--', name).decode().strip('\0')
+        if entries and (entries.split()[0] != expected_mode or entries.split()[2] != '0'):
+            raise ArtifactError('unchecked LE recovery index mode/stage changed')
+        if actual not in allowed or indexed not in allowed:
+            raise ArtifactError('unchecked LE recovery unrelated file/index bytes refused')

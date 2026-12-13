@@ -23,8 +23,9 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, MutableMapping
 from dataclasses import asdict, dataclass, field
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -34,6 +35,74 @@ import release_handoff
 import spec_id
 from observability_enroll import classify_path as observability_classify
 from observability_enroll import release_disposition
+
+# Compatibility exports; completion authority lives in one implementation.
+from nightshift_verification.completion_policy import (
+    CANONICAL_SUITE_DURATION_GLOB,
+    QUALIFICATION_COMMAND,
+    QUALIFICATION_REFUSAL,
+    RELEASE_MECHANICAL_PATHS,
+    RELEASE_MECHANICAL_TESTS,
+    RELEASE_PREPARATION_FORMAL,
+    RELEASE_PREPARATION_SENTINELS,
+    RELEASE_VERSION_LINE_PATHS,
+    SUITE_REUSE_MAX_AGE_S,
+    _EXTERNAL_NATIVE_PATHS,
+    _GitSource,
+    _NATIVE_DISCOVERY_FILES,
+    _NATIVE_TEST_ARGUMENT_DIRS,
+    _PYTEST_CONFIG_NAMES,
+    _PYTEST_DISCOVERY_NAMES,
+    _SOURCE_BLOBS,
+    _SOURCE_BLOB_BYTES,
+    _SOURCE_BLOB_MAX,
+    _canonical_tree_state,
+    _capture_qualification_gates,
+    _formal_git_tree,
+    _formal_source_binding,
+    _gate_document_references,
+    _gate_floor_errors,
+    _gate_inputs,
+    _gate_module,
+    _gate_namespace_resolver,
+    _gate_path_identity,
+    _git_source_bytes,
+    _instruction_digest,
+    _mechanical_path,
+    _mechanical_qualification_valid,
+    _mechanical_sources,
+    _mechanical_subset_argv,
+    _native_discovery_files,
+    _native_selection_run_digest,
+    _native_version_metadata_only,
+    _native_worker_selection_errors,
+    _newest_suite_record,
+    _observe_completion_qualification,
+    _owned_qualification_path,
+    _qualification_binding,
+    _qualification_capture,
+    _qualification_frontmatter,
+    _qualification_refuse,
+    _qualification_registry,
+    _qualification_required,
+    _qualification_resolver,
+    _qualified_gate_check,
+    _refresh_qualification_gates,
+    _repair_environment_digest,
+    _run,
+    _suite_argv,
+    _terminal_projection_paths,
+    _terminal_spec_contract,
+    _validate_native_raw_capture,
+    _validate_qualified_native,
+    _validation_evidence,
+    canonical_source_for_spec,
+    check_staged_completion,
+    evaluate_qualification,
+    qualification_source_digest,
+    require_completion_qualification,
+    resolve_completion_spec,
+)
 
 
 @dataclass(frozen=True)
@@ -98,7 +167,15 @@ SuiteRunner = Callable[[list[str], Path], subprocess.CompletedProcess[str]]
 # far short of the required 2x margin -- tripping the same organic-growth
 # guard again (SPEC-377). Bumped to 4800 with real margin to spare.
 # SPEC-NS-KIT-116 (2026-10-07): suite measured 2441-2731s, so 4800 < 2x; bumped to 6000.
-CANONICAL_SUITE_TIMEOUT_S = 7200
+# SPEC-NS-KIT-335 (2026-11-17): the owner set the healthy limit to 75 minutes
+# (4500 s) after three complete runs measured 3953-4430 s; 2x that is 9000.
+# 3.29.0 (owner 2026-12-11): healthy runs on the release Mac measured
+# 3680-5575 s (SPEC-NS-KIT-350-003 pairs; qualification attempt 4 at 5574.637 s),
+# so a healthy release qualification no longer cleared 4500 s and its own record
+# would have refused the apply. The owner set the healthy limit to 150 minutes
+# (9000 s) so a busy Mac does not block a release: that clears every suite run
+# on record, including the loaded 7210 s run of 2026-11-15; 2x that is 18000.
+CANONICAL_SUITE_TIMEOUT_S = 18000
 SKILL_MANAGED_PATH = "Skills/nightshift/SKILL.md"
 # BUG-NS-KIT-102: manifest guides are delivered beside the global SKILL.md.
 SKILL_GUIDES_SOURCE_PREFIX = "guides/"
@@ -106,7 +183,6 @@ SKILL_GUIDES_TARGET_DIR = "Skills/nightshift/guides/"
 # SPEC-336: durable per-run canonical-suite duration measurements are written
 # as sibling artifacts to write_metrics()'s own reports/_wip/release-*.json
 # convention, using this glob to find the most recent one.
-CANONICAL_SUITE_DURATION_GLOB = "canonical-suite-duration-*.json"
 # SPEC-394 R3: the per-test durations of the same run are written as a JUnit XML
 # sibling of that record. The suite child writes to a unique pending path (via
 # PYTEST_ADDOPTS, so the pinned CANONICAL_SUITE.command argv is untouched) and
@@ -121,38 +197,10 @@ _JUNIT_MODULE_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$")
 # SPEC-NS-KIT-126: a recent green suite record may stand in for the --apply
 # preflight's full run when the cut changed only release-mechanical paths
 # (relative to canonical/). "dir/**" entries are prefixes.
-SUITE_REUSE_MAX_AGE_S = 24 * 3600
-RELEASE_MECHANICAL_PATHS = (
-    "config.yaml",  # kit version source
-    "config-reference.yaml",
-    "LOOP.md",
-    "Skills/nightshift/SKILL.md",
-    "CHANGELOG.md",
-    "release-manifest.json",
-    "release-handoffs/**",
-    "tests/fixtures/spec-229-006/**",
-    "spec-id-legacy/**",  # legacy spec-id lists the cut re-freezes
-)
 # Files that carry the version string among other content: reuse only when
 # every changed line in them holds a version number.
-RELEASE_VERSION_LINE_PATHS = (
-    "config.yaml",
-    "config-reference.yaml",
-    "LOOP.md",
-    "Skills/nightshift/SKILL.md",
-)
 # Tests that read the mechanical paths (manifest, CHANGELOG, version strings,
 # fixtures, legacy lists, handoffs); run instead of the full suite on reuse.
-RELEASE_MECHANICAL_TESTS = (
-    "tests/test_release.py",
-    "tests/test_release_handoff.py",
-    "tests/test_spec_229_006_live_e2e.py",
-    "tests/test_spec_417_005_slim_skill.py",
-    "tests/test_spec_id_validation.py",
-    "tests/test_spec_id_docs.py",
-    "tests/test_managed_payload_provenance.py",
-    "tests/test_managed_payload_acceptance.py",
-)
 SUITE_GROWTH_WARNING_RATIO_X10 = 16  # 1.6x, integer-compared
 _VERSION_TOKEN = re.compile(r"\d+\.\d+\.\d+")
 # The line hooks/pre-commit identifies itself by; the write-scope installer
@@ -166,22 +214,6 @@ COMMIT_MSG_REPLAY_WALK = 5000
 COMMIT_MSG_REFRESH_MODES = ("auto", "force", "never")
 
 
-def _run(
-    command: list[str],
-    *,
-    cwd: Path,
-    check: bool = False,
-    timeout: int | None = None,
-    binary: bool = False,
-) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        command,
-        cwd=cwd,
-        text=not binary,
-        capture_output=True,
-        check=check,
-        timeout=timeout,
-    )
 
 
 def _run_canonical_suite_step(
@@ -204,32 +236,86 @@ def _run_canonical_suite_step(
 def _canonical_suite_junit_pending_path(canonical: Path) -> Path:
     """Return a unique, not-yet-existing JUnit XML path for one suite run."""
     return (
-        canonical
-        / "reports"
-        / "_wip"
+        _owned_qualification_path(canonical / "reports" / "_wip",canonical)
         / f"{CANONICAL_SUITE_JUNIT_PENDING_PREFIX}{uuid.uuid4().hex}.xml"
     )
 
 
-def _repair_environment_digest() -> str:
-    """Bind the caller environment, excluding control-only invocation metadata."""
-    excluded = {"NIGHTSHIFT_ESCALATION_SIGNOFF", "NIGHTSHIFT_ACTIVE_SPEC",
-                "NIGHTSHIFT_COORDINATOR_SESSION", "NIGHTSHIFT_RUN_ID", "PYTEST_CURRENT_TEST"}
-    return hashlib.sha256(json.dumps({key: value for key, value in os.environ.items()
-                                     if key not in excluded}, sort_keys=True).encode()).hexdigest()
+
+
+
+
+
 
 
 def _repair_observer_source() -> str:
     # Reuse the existing serial/xdist collection and complete phase observer.
     from verification_report import _EXPECTED_FIX_PYTEST_OBSERVER
-    return _EXPECTED_FIX_PYTEST_OBSERVER + r'''
+    import inspect
+    shared = "\nimport hashlib, re\n" + inspect.getsource(_native_selection_run_digest) + "\n" + inspect.getsource(_native_worker_selection_errors)
+    return _EXPECTED_FIX_PYTEST_OBSERVER + shared + r'''
 import sys, hashlib, importlib.metadata
+_repair_worker_deselected = 0
+_repair_worker_receipts = {}
+_repair_subtests = []
+_original_logreport = pytest_runtest_logreport
+def pytest_runtest_logreport(report):
+    # pytest 9 reports each unittest subTest as an extra call-phase report with
+    # the parent's nodeid. Keep them out of the one-phase-per-node report list
+    # and retain them separately; the reader folds them into the parent outcome.
+    if _active and type(report).__name__ == "SubtestReport":
+        _repair_subtests.append({"nodeid": report.nodeid, "outcome": report.outcome})
+        return
+    _original_logreport(report)
+_original_down = pytest_testnodedown
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error):
+    _original_down(node, error)
+    if not _active:
+        return
+    worker = node.gateway.id
+    if worker in _repair_worker_receipts:
+        _errors.append("duplicate worker selection receipt:" + worker)
+        return
+    output = getattr(node, "workeroutput", None)
+    _repair_worker_receipts[worker] = output.get("nightshift_repair_selection") if isinstance(output, dict) else None
+
+def _repair_owned_worker():
+    return (os.environ.get("NIGHTSHIFT_PYTEST_OWNER") == __name__
+            and _config is not None and hasattr(_config, "workerinput"))
+
 _original_finish = pytest_sessionfinish
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session, exitstatus):
+    if _repair_owned_worker():
+        ids = [item.nodeid for item in session.items]
+        session.config.workeroutput["nightshift_repair_selection"] = {
+            "schema_version": 1, "worker": session.config.workerinput.get("workerid"),
+            "run_sha256": _native_selection_run_digest(_binding),
+            "collection_sha256": hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest(),
+            "collection_count": len(ids), "deselected": _repair_worker_deselected,
+            "complete": True}
     if _active:
+        # Corroborate the controller's launch context in the actual child.
+        # The normalized input digest is independently rechecked by the reader.
+        context = _binding.get("repair_execution_context")
+        if isinstance(context, dict):
+            try:
+                import subprocess
+                actual = Path.cwd().resolve()
+                head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=actual,
+                    text=True, capture_output=True, check=True).stdout.strip()
+                _binding["repair_execution_context"] = {**context, "cwd": str(actual),
+                    "canonical_commit": head,
+                    "producer_sha256": hashlib.sha256((actual / "release_coordinator.py").read_bytes()).hexdigest()}
+            except (OSError, ValueError, subprocess.SubprocessError):
+                _binding["repair_execution_context"] = None
+        _binding["repair_worker_selection"] = _repair_worker_receipts
+        _binding["repair_subtests"] = _repair_subtests
+        selection_errors = _native_worker_selection_errors(_binding, _collections, sorted(_workers))
+        _errors.extend(selection_errors)
         options = session.config.option
-        _binding["repair_complete_selection"] = not any(
+        _binding["repair_complete_selection"] = not selection_errors and not any(
             getattr(options, key, None) for key in
             ("keyword", "markexpr", "deselect", "ignore", "ignore_glob", "collectonly", "maxfail", "lf", "stepwise")) and not _binding.get("repair_deselected")
         try:
@@ -252,8 +338,11 @@ def pytest_sessionfinish(session, exitstatus):
             _binding["repair_runtime_unavailable"] = True
     _original_finish(session, exitstatus)
 def pytest_deselected(items):
+    global _repair_worker_deselected
     if _active:
         _binding["repair_deselected"] = _binding.get("repair_deselected", 0) + len(items)
+    elif _repair_owned_worker():
+        _repair_worker_deselected += len(items)
 '''
 
 
@@ -310,6 +399,9 @@ def _suite_environment(junit_xml: Path | None) -> dict[str, str]:
     _strip_owned_pytest_junit(environment)
     for flag in ("NIGHTSHIFT_ESCALATION_SIGNOFF", "NIGHTSHIFT_ACTIVE_SPEC", "NIGHTSHIFT_COORDINATOR_SESSION", "NIGHTSHIFT_RUN_ID"):
         environment.pop(flag, None)
+    # SPEC-NS-KIT-354: the release preflight runs the whole release-effectiveness sweep (all 702 cases); the default
+    # canonical suite only runs a smoke subset. Set unconditionally so no ambient value can select the subset.
+    environment["SWEEP_FULL"] = "1"
     if junit_xml is not None:
         junit_option = shlex.quote(f"--junitxml={junit_xml}")
         existing = environment.get("PYTEST_ADDOPTS", "").strip()
@@ -319,14 +411,6 @@ def _suite_environment(junit_xml: Path | None) -> dict[str, str]:
     return environment
 
 
-RELEASE_PREPARATION_FORMAL = (
-    "tests/test_formal_audit_trace_mutations.py",
-    "tests/test_formal_current_trace_capture.py",
-)
-RELEASE_PREPARATION_SENTINELS = (
-    "tests/test_board_search_benchmark.py::test_production_guard_has_no_functional_window_override_and_caps_arm",
-    "tests/test_board_search_benchmark.py::test_execution_phase_collection_orders_reuses_and_retains_first_abort",
-)
 
 
 def _release_preparation(canonical: Path, manifest: dict, runner: SuiteRunner) -> tuple[dict, list[str]]:
@@ -405,8 +489,26 @@ def _run_canonical_suite(
         module = "_nightshift_release_observer_" + uuid.uuid4().hex
         (Path(scratch) / (module + ".py")).write_text(_repair_observer_source())
         from verification_report import _pytest_observer_environment
+        # Retain the original execution location as provenance. Current consumers
+        # compare normalized source facts and Git objects, never this old path.
+        captured_cwd = str(cwd.resolve())
+        producer_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        context = None
+        try:
+            manifest = json.loads((cwd / "release-manifest.json").read_text())
+            head, _ = _canonical_tree_state(cwd)
+            if head is None:
+                raise ValueError("native capture Git context unavailable")
+            context = {"schema_version": 1, "cwd": captured_cwd,
+                "canonical_commit": head,
+                "source_sha256": _instruction_digest(_qualification_binding(cwd, manifest)),
+                "producer_sha256": producer_sha256}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # Actual execution still runs; unavailable context cannot qualify.
+        binding = {"command": argv, "repair_execution_context": context,
+                   "repair_selection_run_id": uuid.uuid4().hex}
         environment = _pytest_observer_environment(environment, module=module,
-            observer_dir=Path(scratch), binding={"command": argv},
+            observer_dir=Path(scratch), binding=binding,
             observation=observation, junit_xml=junit_xml)
         result = subprocess.run(argv, cwd=cwd, text=True, capture_output=True, check=False,
                                 timeout=CANONICAL_SUITE_TIMEOUT_S, env=environment)
@@ -422,6 +524,20 @@ def _run_canonical_suite(
                       "complete_selection": data["binding"].get("repair_complete_selection") is True,
                       "native_exit_code": result.returncode, "observation": data,
                       "junit_sha256": hashlib.sha256(junit_xml.read_bytes()).hexdigest()}
+            # Retain the producer's ORIGINAL returned text channels privately.
+            # These are capture receipts, not cryptographic process attestation.
+            channels = {}
+            for name,value in (('stdout',result.stdout),('stderr',result.stderr)):
+                path = junit_xml.with_suffix('.'+name+'.txt')
+                path.write_text(value,encoding='utf-8')
+                channels[name] = {'path':path.name,'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
+            execution = junit_xml.with_suffix('.execution.json')
+            write_metrics({'schema_version':2,'argv':argv,'cwd':captured_cwd,
+                'exit_code':result.returncode,'channels':channels,
+                'environment_sha256':native['environment_sha256'],
+                'producer_sha256':producer_sha256,
+                'context_sha256':_instruction_digest(context)},execution)
+            native['raw_capture'] = {'path':execution.name,'sha256':hashlib.sha256(execution.read_bytes()).hexdigest()}
             write_metrics(native, junit_xml.with_suffix(".native.json"))
         except (OSError, ValueError, KeyError):
             pass  # Missing complete native proof always falls back to the full gate.
@@ -522,7 +638,7 @@ def _record_canonical_suite_duration(
         "tree_clean_end": tree_clean_end,
         "phase": phase,
     }
-    output = canonical / "reports" / "_wip" / f"canonical-suite-duration-{stamp}Z.json"
+    output = _owned_qualification_path(canonical / "reports" / "_wip",canonical) / f"canonical-suite-duration-{stamp}Z.json"
     if junit_xml is not None and junit_xml.is_file():
         durations = output.with_name(CANONICAL_SUITE_JUNIT_TEMPLATE.format(stamp=stamp))
         native = junit_xml.with_suffix(".native.json")
@@ -552,10 +668,11 @@ def latest_canonical_suite_duration(canonical: Path) -> dict | None:
     ``None`` on a fresh checkout with no prior recorded healthy measurement
     (SPEC-336 R4).
     """
-    directory = canonical / "reports" / "_wip"
+    directory = _owned_qualification_path(canonical / "reports" / "_wip",canonical)
     if not directory.is_dir():
         return None
     for path in sorted(directory.glob(CANONICAL_SUITE_DURATION_GLOB), reverse=True):
+        _owned_qualification_path(path,canonical)
         try:
             record = json.loads(path.read_text())
         except (FileNotFoundError, json.JSONDecodeError):
@@ -565,25 +682,7 @@ def latest_canonical_suite_duration(canonical: Path) -> dict | None:
     return None
 
 
-def _canonical_tree_state(canonical: Path) -> tuple[str | None, bool]:
-    """Return (HEAD commit, tree clean) for canonical/ (SPEC-NS-KIT-126).
 
-    Clean means ``git status --porcelain`` is empty for canonical/ (tracked
-    changes and untracked, non-ignored files); outside a git work tree the
-    commit is ``None`` and the tree is never clean.
-    """
-    head = _run(["git", "rev-parse", "HEAD"], cwd=canonical)
-    if head.returncode:
-        return None, False
-    status = _run(["git", "status", "--porcelain", "--", "."], cwd=canonical)
-    return head.stdout.strip(), status.returncode == 0 and not status.stdout.strip()
-
-
-def _mechanical_path(path: str) -> bool:
-    return any(
-        path.startswith(rule[:-2]) if rule.endswith("/**") else path == rule
-        for rule in RELEASE_MECHANICAL_PATHS
-    )
 
 
 def _version_lines_only(canonical: Path, commit: str, path: str) -> bool:
@@ -601,18 +700,6 @@ def _version_lines_only(canonical: Path, commit: str, path: str) -> bool:
     return bool(lines) and all(_VERSION_TOKEN.search(line) for line in lines)
 
 
-def _newest_suite_record(canonical: Path) -> tuple[str, dict] | None:
-    directory = canonical / "reports" / "_wip"
-    if not directory.is_dir():
-        return None
-    for path in sorted(directory.glob(CANONICAL_SUITE_DURATION_GLOB), reverse=True):
-        try:
-            record = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(record, dict):
-            return path.name, record
-    return None
 
 
 def evaluate_suite_reuse(canonical: Path, *, now: datetime | None = None) -> dict:
@@ -681,6 +768,347 @@ def evaluate_suite_reuse(canonical: Path, *, now: datetime | None = None) -> dic
     }
 
 
+
+
+# SPEC250001: retained native qualification authority; no receipt shortcut.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def _retain_validation_refresh(canonical: Path, reuse: dict, evidence: dict) -> Path:
+    full = canonical / "reports/_wip" / reuse["record"]
+    path = canonical / "reports/_wip" / ("canonical-qualification-validation-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ-") + uuid.uuid4().hex + ".json")
+    saved = {"schema_version": 1, "phase": "qualification_validation_refresh",
+             "outcome": "passed", "full_record": full.name, "full_record_sha256": hashlib.sha256(full.read_bytes()).hexdigest(),
+             "source_commit": evidence["history_head"], "projection_paths": reuse["changed_paths"],
+             "qualification_gates": evidence}
+    saved["digest"] = _instruction_digest(saved)
+    write_metrics(saved, path)
+    return path
+
+
+
+
+
+
+
+
+def _bind_native_qualification(canonical: Path, path: Path, preparation: dict) -> bool:
+    """Seal only a new native FULL; every refusal preserves its original bytes."""
+    try:
+        record = json.loads(path.read_text())
+        if (not isinstance(record,dict) or not record.get('native_proof')
+                or record.get('suite_passed') is not True
+                or record.get('tree_clean_start') is not True or record.get('tree_clean_end') is not True
+                or preparation.get('status') != 'passed'):
+            return False
+        manifest = json.loads((canonical/'release-manifest.json').read_text())
+        candidate = copy.deepcopy(record)
+        candidate['qualification'] = {**_qualification_binding(canonical,manifest),
+            'environment_sha256':_repair_environment_digest(),'preparation':preparation}
+        _validate_qualified_native(canonical,path,candidate)
+        candidate['qualification_gates'] = _refresh_qualification_gates(canonical,manifest,None)
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,SyntaxError):
+        return False
+    write_metrics(candidate,path)
+    return True
+
+
+
+
+
+
+
+
+def _run_mechanical_qualification(canonical: Path, reuse: dict, manifest: dict) -> Path:
+    full_path = canonical / "reports/_wip" / reuse["record"]
+    commit, clean = _canonical_tree_state(canonical)
+    junit = _canonical_suite_junit_pending_path(canonical)
+    outcome = _run_canonical_suite_step(lambda argv, cwd: _run_canonical_suite(argv, cwd, junit_xml=junit),
+                                        _mechanical_subset_argv(manifest), canonical)
+    end_commit, end_clean = _canonical_tree_state(canonical)
+    evidence = {"schema_version": 1, "phase": "qualification_mechanical_subset",
+                "original_record": {"path": full_path.name, "sha256": hashlib.sha256(full_path.read_bytes()).hexdigest()},
+                "canonical_commit": commit, "tree_clean_start": clean,
+                "tree_clean_end": end_clean and end_commit == commit,
+                "mechanical_sources": reuse["mechanical_sources"],
+                "source_inputs": _qualification_binding(canonical, manifest),
+                "test_durations_artifact": junit.name}
+    native_path = junit.with_suffix(".native.json")
+    if native_path.is_file():
+        evidence["native_proof"] = json.loads(native_path.read_text())
+    path = canonical / "reports/_wip" / ("canonical-qualification-mechanical-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ-") + uuid.uuid4().hex + ".json")
+    write_metrics(evidence, path)
+    if outcome.returncode or not _mechanical_qualification_valid(canonical, full_path, json.loads(full_path.read_text()), reuse["mechanical_sources"], set(reuse["projection_paths"])):
+        raise ValueError("native qualification mechanical subset failed or incomplete; retained " + str(path))
+    return path
+
+
+def _canonical_suite_owner(function):
+    """Serialize cooperating qualification/apply owners across linked worktrees.
+
+    The persistent Git-common inode is never unlinked. This is repository-local
+    coordination, not a claim of isolation from unrelated host processes.
+    """
+    import functools
+    @functools.wraps(function)
+    def owned(canonical, *args, **kwargs):
+        if kwargs.get("dry_run") is True:
+            return function(canonical, *args, **kwargs)
+        common = _run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=canonical)
+        if common.returncode:
+            return function(canonical, *args, **kwargs)
+        import fcntl
+        lock = Path(common.stdout.strip()) / "nightshift-canonical-suite.lock"
+        with lock.open("a+") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                _qualification_refuse("another canonical qualification/apply owns the suite")
+            try:
+                return function(canonical, *args, **kwargs)
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    return owned
+
+
+
+
+
+
+def _qualification_failure_fields(result: dict) -> tuple[str,str]:
+    if result.get('canonical_suite_runs'): return 'suite','suite_failed'
+    if result.get('canonical_suite_probe') == 'failed': return 'probe','probe_failed'
+    if result.get('release_preparation',{}).get('status') not in (None,'passed'):
+        return 'preparation','preparation_failed'
+    return 'preflight','policy_refusal'
+
+
+
+
+def _qualify_observed(canonical: Path, operation, *, observation_class=None, observation_descriptor=None) -> dict:
+    capture = _qualification_capture(canonical,'qualification',observation_class=observation_class,
+                                     descriptor=observation_descriptor)
+    if capture is not None: capture.emit('release_qualification.started','eligible',stage='qualification')
+    try:
+        result = operation()
+    except BaseException:
+        if capture is not None:
+            capture.emit('release_qualification.finished','interrupted',stage='interrupted',reason='interrupted',diagnostic={})
+        raise
+    if capture is not None:
+        success = result.get('qualified') is True
+        stage, reason = ('qualification','accepted') if success else _qualification_failure_fields(result)
+        diagnostic = {'suite_runs':result.get('canonical_suite_runs',0)}
+        if type(result.get('native_exit_code')) is int: diagnostic['native_exit_code'] = result['native_exit_code']
+        output = None
+        if success and result.get('canonical_suite_runs') == 1:
+            output = Path(result['canonical_suite_duration_record'])
+            try: diagnostic['output_record_digest'] = hashlib.sha256(output.read_bytes()).hexdigest()
+            except OSError: output = None
+        capture.emit('release_qualification.finished','succeeded' if success else 'failed'
+            if result.get('canonical_suite_runs') and result.get('native_exit_code') not in (None,0) else 'refused',
+            stage=stage,reason=reason,qualified=success,diagnostic=diagnostic,output_record=output)
+    return result
+
+
+def qualify_canonical(canonical: Path, *, observation_class=None, observation_descriptor=None) -> dict:
+    """Run the actual native authority; no pass, duration or runner override."""
+    canonical = Path(canonical).resolve()
+    def operation():
+        try:
+            return _canonical_suite_owner(_qualify_canonical_owned)(canonical)
+        except (OSError,ValueError) as exc:
+            return {'qualified':False,'canonical_suite_runs':0,
+                'refusal':str(exc) if str(exc).startswith(QUALIFICATION_REFUSAL) else
+                    f'{QUALIFICATION_REFUSAL}: {exc}; recovery: {QUALIFICATION_COMMAND}'}
+    return _qualify_observed(canonical,operation,observation_class=observation_class,
+                             observation_descriptor=observation_descriptor)
+
+
+def _qualify_canonical_owned(canonical: Path) -> dict:
+    """Qualify clean committed source without discovering or touching any install.
+
+    Native runner, observer and recorder are the release implementation itself.
+    This API intentionally takes no caller runner/pass/duration override.
+    """
+    canonical = Path(canonical).resolve()
+    result = {"dry_run": True, "qualified": False, "canonical_suite_runs": 0, "_capture_qualification_gates": True}
+    try:
+        if canonical_source_for_spec(canonical/'specs/_qualification-source.md') != canonical:
+            raise ValueError('qualification requires the canonical source layout and managed identity')
+        _qualification_registry(canonical)
+        commit, clean = _canonical_tree_state(canonical)
+        if not clean or not commit:
+            raise ValueError("qualification requires clean committed canonical source")
+        from verification_report import safe_canonical_protocol_files
+        inventory = safe_canonical_protocol_files(canonical)
+        if inventory is None:
+            raise ValueError('canonical sync inventory unavailable')
+        valid, errors, manifest = release.validate_manifest(canonical,inventory,require_finalized=False)
+        if not valid:
+            raise ValueError("; ".join(errors))
+        errors = _record_cheap_preflight(result, canonical, manifest)
+        if errors:
+            raise ValueError("; ".join(errors))
+        preparation, errors = _release_preparation(canonical, manifest, _run_canonical_suite)
+        result["release_preparation"] = preparation
+        if errors or preparation.get("status") != "passed":
+            raise ValueError("; ".join(errors) or "release preparation incomplete")
+        probe = _run_canonical_suite_step(_run_canonical_suite,
+                                         _suite_argv(manifest["canonical_suite"], "probe"), canonical)
+        result["canonical_suite_probe"] = "passed" if probe.returncode == 0 else "failed"
+        if probe.returncode:
+            raise ValueError("declared dependency-capability probe failed: " + (probe.stderr or probe.stdout)[-1000:])
+        fresh_gates = result.get("qualification_gates")
+        if fresh_gates is None:
+            fresh_gates = _capture_qualification_gates(canonical, manifest)
+        reuse = evaluate_qualification(canonical, execution_context=True, _producer_gates=fresh_gates)
+        if reuse["reusable"]:
+            fresh_gates = _refresh_qualification_gates(canonical, manifest, fresh_gates)
+            result["validation_refresh_evidence"] = str(_retain_validation_refresh(canonical, reuse, fresh_gates))
+            if reuse.get("mechanical_sources"):
+                subset = _run_mechanical_qualification(canonical, reuse, manifest)
+                result["mechanical_subset_evidence"] = str(subset)
+                result["canonical_suite_subset_result"] = "passed"
+            final = evaluate_qualification(canonical)
+            if not final["reusable"]:
+                raise ValueError(final["reason"])
+            result.update(qualified=True, reused_from=reuse["record"])
+            return result
+        binding = _qualification_binding(canonical, manifest)
+        junit = _canonical_suite_junit_pending_path(canonical)
+        started = time.monotonic()
+        native = _run_canonical_suite_step(lambda argv, cwd: _run_canonical_suite(argv, cwd, junit_xml=junit),
+                                          _suite_argv(manifest["canonical_suite"], "command"), canonical)
+        elapsed = time.monotonic() - started
+        end_commit, end_clean = _canonical_tree_state(canonical)
+        path = _record_canonical_suite_duration(canonical, elapsed, suite_passed=native.returncode == 0,
+            junit_xml=junit, commit=commit, tree_clean_start=clean,
+            tree_clean_end=end_clean and commit == end_commit, phase="qualification")
+        record = json.loads(path.read_text())
+        record["qualification"] = {**binding, "environment_sha256": _repair_environment_digest(), "preparation": preparation}
+        write_metrics(record, path)
+        result.update(canonical_suite_runs=1, canonical_suite_duration_record=str(path),
+                      native_exit_code=native.returncode)
+        if native.returncode:
+            raise ValueError("native complete suite failed; retained record " + str(path))
+        if not end_clean or end_commit != commit:
+            raise ValueError("canonical source changed during qualification")
+        _validate_qualified_native(canonical, path, record)
+        record["qualification_gates"] = _refresh_qualification_gates(canonical, manifest, result.get("qualification_gates"))
+        write_metrics(record, path)
+        result["qualified"] = True
+    except (OSError, ValueError, KeyError, TypeError, ImportError) as exc:
+        result["refusal"] = f"{QUALIFICATION_REFUSAL}: {exc}; recovery: {QUALIFICATION_COMMAND}"
+        found = _newest_suite_record(canonical)
+        if found and found[1].get("qualification"):
+            full = canonical / "reports/_wip" / found[0]
+            failed = canonical / "reports/_wip" / ("canonical-qualification-validation-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ-") + uuid.uuid4().hex + ".json")
+            write_metrics({"schema_version": 1, "phase": "qualification_validation_refresh", "outcome": "failed",
+                           "full_record": full.name, "full_record_sha256": hashlib.sha256(full.read_bytes()).hexdigest(),
+                           "reason": str(exc), "producer_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}, failed)
+    return result
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def _normalize_commit_hook_git_environment(repo: Path) -> None:
+    """CLI startup only: normalize Git's hook-local paths before changing cwd.
+
+    Clearing a relative Git directory in a shared board process would race
+    unrelated requests. This runs only in the hook's private CLI process, after
+    proving that ordinary root inference selects the SAME repository and index.
+    """
+    command = ["git", "rev-parse", "--path-format=absolute", "--show-toplevel",
+               "--git-common-dir", "--git-path", "index"]
+    before = _run(command, cwd=repo)
+    lines = before.stdout.splitlines()
+    if before.returncode or len(lines) != 3:
+        _qualification_refuse("commit-hook Git source/index identity unavailable")
+    root, common, index = (str(Path(value).resolve()) for value in lines)
+    environment = dict(os.environ)
+    transient = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_PREFIX")
+    for name in transient: environment.pop(name, None)
+    environment["GIT_INDEX_FILE"] = index
+    after = subprocess.run(command, cwd=root, env=environment, text=True, capture_output=True)
+    resolved = [str(Path(value).resolve()) for value in after.stdout.splitlines()]
+    if after.returncode or resolved != [root, common, index]:
+        _qualification_refuse("commit-hook Git retargeting cannot be normalized safely")
+    for name in transient: os.environ.pop(name, None)
+    os.environ["GIT_INDEX_FILE"] = index
+
+
+
+
+
 def canonical_suite_growth_warning(canonical: Path) -> str | None:
     """SPEC-NS-KIT-126 R4: warn when the suite grew 1.6x past the apply baseline.
 
@@ -688,12 +1116,13 @@ def canonical_suite_growth_warning(canonical: Path) -> str | None:
     ``release_apply`` record (records without a phase predate the field and are
     apply records). Never blocks.
     """
-    directory = canonical / "reports" / "_wip"
+    directory = _owned_qualification_path(canonical / "reports" / "_wip",canonical)
     if not directory.is_dir():
         return None
     latest: float | None = None
     baseline: float | None = None
     for path in sorted(directory.glob(CANONICAL_SUITE_DURATION_GLOB), reverse=True):
+        _owned_qualification_path(path,canonical)
         try:
             record = json.loads(path.read_text())
             duration = float(record["duration_s"])
@@ -915,28 +1344,6 @@ def _tracked_registry_paths(repo: Path, installs: Iterable[Path]) -> set[str]:
     return tracked
 
 
-def _suite_argv(metadata: dict, phase: str) -> list[str]:
-    """Build the declared dependency-capable suite command without a shell."""
-    if metadata.get("runner") != "uv":
-        raise ValueError("canonical suite runner must be uv")
-    dependencies = metadata.get("dependencies")
-    command = metadata.get(phase)
-    if (
-        not isinstance(dependencies, list)
-        or not dependencies
-        or not all(isinstance(item, str) and item.strip() for item in dependencies)
-    ):
-        raise ValueError("canonical suite dependencies must be non-empty strings")
-    if (
-        not isinstance(command, list)
-        or not command
-        or not all(isinstance(item, str) and item.strip() for item in command)
-    ):
-        raise ValueError(f"canonical suite {phase} must be a non-empty argv list")
-    argv = ["uv", "run"]
-    for dependency in dependencies:
-        argv.extend(("--with", dependency))
-    return argv + command
 
 
 def _project_owned_managed_path(path: str) -> bool:
@@ -1216,8 +1623,6 @@ def _instruction_path(root: Path, value: str) -> Path:
     return path
 
 
-def _instruction_digest(value: dict) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def audit_instruction_versions(root: Path, declaration: Path | None, installs: Iterable[Path]) -> dict:
@@ -2230,7 +2635,16 @@ def _record_cheap_preflight(result: dict, canonical: Path, manifest: dict) -> li
     if failures:
         result["remaining_cheap_checks"] = "not_run_after_release_invariant_refusal"
         return failures
-    family_errors, skipped = release.finding_floor_check(canonical, manifest)
+    if result.get('_capture_qualification_gates'):
+        try:
+            gates = _capture_qualification_gates(canonical, manifest)
+            result['qualification_gates'] = gates
+            family_errors = gates['floor_errors']
+            skipped = None if gates['floor_summary'] is not None else 'no baseline declared'
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            family_errors, skipped = [str(exc)], None
+    else:
+        family_errors, skipped = release.finding_floor_check(canonical, manifest)
     result["finding_family_regression_healthy"] = not family_errors
     if skipped:
         result["finding_family_regression_skipped"] = skipped
@@ -2506,6 +2920,112 @@ def _set_outcome(result: dict) -> None:
         result["readiness_summary"] = build_readiness_summary(result)
 
 
+# Only the real producer in the enclosing locked call can establish this context.
+# It is neither a caller argument nor a substitute for ordinary proof validation.
+_FRESH_OWNED_RELEASE_FULL = ContextVar("fresh_owned_release_full", default=None)
+
+
+def _fresh_owned_release_full(canonical: Path, reuse: dict):
+    fresh = _FRESH_OWNED_RELEASE_FULL.get()
+    if (not isinstance(fresh, tuple) or len(fresh) != 5
+            or fresh[0] != str(canonical.resolve()) or fresh[3] != 'passed'
+            or not reuse.get('reusable') or reuse.get('changed_paths') != []
+            or reuse.get('mechanical_sources') != {} or reuse.get('projection_paths') != []):
+        return None
+    path = _owned_qualification_path(canonical / 'reports/_wip' / reuse['record'], canonical)
+    if str(path) != fresh[1] or reuse.get('commit') != fresh[4]:
+        return None
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != fresh[2]:
+        return None
+    record = json.loads(raw)
+    if record.get('suite_passed') is not True or record.get('canonical_commit') != fresh[4]:
+        return None
+    return path, record
+
+
+def _qualified_release_owner(function):
+    """Hold one suite owner across genuine qualification and the actual rollout.
+
+    Small legacy policy-unit fixtures retain their injected runners. A managed
+    canonical coordinator never accepts caller-supplied native success instead
+    of its real producer. Telemetry is outside every decision branch.
+    """
+    import functools
+    @functools.wraps(function)
+    def invoke(canonical, installs, manifest, **kwargs):
+        # SPEC-NS-KIT-357: telemetry-only inputs. They select the capture's population and
+        # preregistered descriptor; no decision, result field or write reads them.
+        observation_class = kwargs.pop('observation_class', None)
+        observation_descriptor = kwargs.pop('observation_descriptor', None)
+        canonical = Path(canonical).resolve()
+        installs = tuple(installs)
+        supplied_names = {row.get('path') for row in manifest.get('files',[]) if isinstance(row,dict)}
+        actual_path = canonical/'release-manifest.json'
+        actual = None
+        if actual_path.is_file():
+            try: actual = json.loads(actual_path.read_text())
+            except (ValueError,OSError):
+                if (canonical/'release_coordinator.py').exists(): _qualification_refuse('canonical manifest identity unavailable')
+        strict = ((canonical/'release_coordinator.py').exists() or 'release_coordinator.py' in supplied_names
+                  or isinstance(actual,dict) and 'release_coordinator.py' in
+                     {row.get('path') for row in actual.get('files',[]) if isinstance(row,dict)})
+        if not strict:
+            strict = _run(['git','cat-file','-e','HEAD:canonical/release_coordinator.py'],cwd=canonical).returncode == 0
+        if not strict or kwargs.get('dry_run'):
+            return function(canonical,installs,manifest,**kwargs)
+        def operation(canonical):
+            if actual is None or manifest != actual:
+                _qualification_refuse('release manifest argument differs from canonical bound source')
+            if kwargs.get('canonical_suite_runner') is not None:
+                _qualification_refuse('native release qualification cannot use a caller runner')
+            qualification = _qualify_observed(canonical,lambda:_qualify_canonical_owned(canonical),
+                                              observation_class=observation_class,
+                                              observation_descriptor=observation_descriptor)
+            if not qualification.get('qualified'):
+                _qualification_refuse(qualification.get('refusal','native qualification refused'))
+            capture = _qualification_capture(canonical,'attempt',targets=installs,
+                                             observation_class=observation_class,
+                                             descriptor=observation_descriptor)
+            if capture is not None:
+                capture.emit('release_attempt.started','eligible',stage='rollout')
+                capture.emit('release_attempt.qualified','succeeded',stage='qualification',qualified=True,diagnostic={})
+            fresh = None
+            if (type(qualification.get('canonical_suite_runs')) is int
+                    and qualification['canonical_suite_runs'] == 1
+                    and qualification.get('native_exit_code') == 0):
+                full_path = _owned_qualification_path(Path(qualification['canonical_suite_duration_record']), canonical)
+                full_raw = full_path.read_bytes()
+                full_record = json.loads(full_raw)
+                fresh = (str(canonical), str(full_path), hashlib.sha256(full_raw).hexdigest(),
+                         qualification.get('canonical_suite_probe'), full_record['canonical_commit'])
+            token = _FRESH_OWNED_RELEASE_FULL.set(fresh)
+            try:
+                result = function(canonical,installs,manifest,**kwargs)
+            except BaseException:
+                if capture is not None:
+                    capture.emit('release_attempt.finished','interrupted',stage='interrupted',
+                        reason='interrupted',qualified=True,diagnostic={})
+                raise
+            finally:
+                _FRESH_OWNED_RELEASE_FULL.reset(token)
+            if capture is not None:
+                success = result.get('outcome') == 'completed'
+                stage = 'rollout' if success else 'apply'
+                reason = 'accepted' if success else 'apply_failed'
+                if result.get('failure_class') == 'canonical_preflight': stage,reason = 'preflight','policy_refusal'
+                capture.emit('release_attempt.finished','succeeded' if success else 'refused'
+                    if result.get('outcome') == 'completed_with_skips' else 'failed',
+                    stage=stage,reason=reason,qualified=True,diagnostic={
+                        'suite_runs':result.get('canonical_suite_runs',0)})
+            # Qualification is an actual producer result, not a telemetry field.
+            result['qualification'] = qualification
+            return result
+        return _canonical_suite_owner(operation)(canonical)
+    return invoke
+
+
+@_qualified_release_owner
 def coordinate_release(
     canonical: Path,
     installs: Iterable[Path],
@@ -2636,6 +3156,8 @@ def coordinate_release(
         ]
 
     # R1: reported, never a stop, in the dry-run; R2 enforces it in the apply.
+    strict_qualification = not dry_run and 'release_coordinator.py' in {row.get('path') for row in manifest.get('files',[]) if isinstance(row,dict)}
+    if strict_qualification: result['_capture_qualification_gates'] = True
     cheap_failures = _record_cheap_preflight(result, canonical, manifest)
 
     ownership_errors = validate_release_ownership(plans, manifest)
@@ -2721,9 +3243,21 @@ def coordinate_release(
             result["completed_at"] = datetime.now(UTC).isoformat()
             _set_outcome(result)
             return result
-        reuse = evaluate_suite_reuse(canonical)
+        reuse = (evaluate_qualification(canonical,execution_context=True,
+                    _producer_gates=result.get('qualification_gates')) if strict_qualification
+                 else evaluate_suite_reuse(canonical))
         result["canonical_suite_reuse_decision"] = reuse["reason"]
-        if reuse["reusable"] and reuse.get("outcome") == "repair-composed":
+        fresh_full = _fresh_owned_release_full(canonical, reuse) if strict_qualification else None
+        if fresh_full is not None:
+            # The complete suite already ran in this operation. No source or
+            # terminal/mechanical projection changed since its native proof.
+            full_path, full_record = fresh_full
+            result.update(canonical_suite_result="passed", canonical_suite_runs=1,
+                          canonical_suite_probe="passed",
+                          canonical_suite_duration_s=full_record['duration_s'],
+                          canonical_suite_duration_record=str(full_path),
+                          canonical_suite_reuse_decision="fresh native qualification in this owned release")
+        elif reuse["reusable"] and reuse.get("outcome") == "repair-composed":
             result["canonical_suite_result"] = "repair-composed"
             result["canonical_suite_composition"] = reuse["composition"]
         elif reuse["reusable"]:
@@ -2740,7 +3274,13 @@ def coordinate_release(
             subset_runner = canonical_suite_runner or (
                 lambda argv, cwd: _run_canonical_suite(argv, cwd)
             )
-            subset_result = _run_canonical_suite_step(subset_runner, subset_argv, canonical)
+            if strict_qualification:
+                # Exact source/command/native subset proof, not exit-only success.
+                subset_path = _run_mechanical_qualification(canonical,reuse,manifest)
+                result['mechanical_subset_evidence'] = str(subset_path)
+                subset_result = subprocess.CompletedProcess(subset_argv,0,'','')
+            else:
+                subset_result = _run_canonical_suite_step(subset_runner, subset_argv, canonical)
             subset_passed = subset_result.returncode == 0
             result["canonical_suite_reused_from"] = {
                 "record": reuse["record"],
@@ -2766,6 +3306,8 @@ def coordinate_release(
                 _set_outcome(result)
                 return result
         else:
+            if strict_qualification:
+                _qualification_refuse('qualification changed before release native reuse: '+reuse['reason'])
             start_commit, start_clean = _canonical_tree_state(canonical)
             suite_started = time.monotonic()
             suite_result = _run_canonical_suite_step(runner, suite_argv, canonical)
@@ -2928,9 +3470,19 @@ def coordinate_release(
                 result["commit_msg_hooks"].append(refreshed)
             continue
 
+        if strict_qualification:
+            current_qualification = evaluate_qualification(canonical,execution_context=True)
+            if not current_qualification['reusable']:
+                _qualification_refuse('qualification changed before first write: '+current_qualification['reason'])
         repository_errors = []
         for install in plan.installs:
-            ok, details = release.apply_install(canonical, install, manifest)
+            try:
+                ok, details = release.apply_install(canonical, install, manifest)
+            except OSError as exc:
+                # BUG-NS-KIT-365: a write the file system refuses (permissions,
+                # a full disk) fails this repository and stops the rollout like
+                # any other install failure; it must not escape as a traceback.
+                ok, details = False, [f"managed file write failed: {exc}"]
             if not ok:
                 repository_errors.extend(f"{install}: {detail}" for detail in details)
                 break
@@ -3098,7 +3650,9 @@ def coordinate_release(
 
 def write_metrics(result: dict, output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    # Machine evidence retains every field while avoiding indentation overhead
+    # against the existing bounded administrative-evidence readers.
+    output.write_text(json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n")
 
 
 def discover_installs(
@@ -3172,6 +3726,11 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
+    mode.add_argument('--qualify',action='store_true',help='Canonical-only complete native qualification; no fleet access')
+    mode.add_argument('--check-staged-completion',action='store_true')
+    parser.add_argument('--terminal-spec-id')
+    parser.add_argument('--observation-descriptor',type=Path)
+    parser.add_argument('--observation-class',choices=('passive','controlled'))
     mode.add_argument(
         "--checkpoint-plan",
         action="store_true",
@@ -3221,6 +3780,9 @@ def main() -> int:
     parser.add_argument('--instruction-audit', type=Path)
     parser.add_argument('--instruction-approval', type=Path)
     args = parser.parse_args()
+    if (args.observation_descriptor is not None or args.observation_class is not None) and not (args.qualify or args.apply):
+        # SPEC-NS-KIT-357: refused in every other mode, before any mode runs.
+        parser.error('observation options require --qualify or --apply')
     if args.audit_instructions or args.reconcile_instructions:
         if args.root is None:
             parser.error('instruction audit needs --root <project>')
@@ -3245,6 +3807,42 @@ def main() -> int:
     if any((args.instruction_declaration, args.instruction_install, args.instruction_audit, args.instruction_approval)):
         parser.error('instruction options require --audit-instructions or --reconcile-instructions')
     canonical = Path(__file__).resolve().parent
+    if args.terminal_spec_id is not None and not args.check_staged_completion:
+        parser.error('--terminal-spec-id requires --check-staged-completion')
+    if args.check_staged_completion:
+        try:
+            _normalize_commit_hook_git_environment(Path.cwd())
+            check_staged_completion(Path.cwd(),args.terminal_spec_id)
+            return 0
+        except (OSError,ValueError) as exc:
+            print(str(exc),file=sys.stderr)
+            return 1
+    if args.qualify:
+        if args.duration_s is not None or args.passed or args.failed:
+            parser.error('--qualify refuses manual duration/pass outcomes; it runs the native authority')
+        descriptor = None
+        if args.observation_descriptor is not None:
+            from experiment_protocol import load_descriptor
+            descriptor = load_descriptor(args.observation_descriptor)
+        result = qualify_canonical(canonical,observation_class=args.observation_class,
+                                   observation_descriptor=descriptor)
+        if args.metrics_out: write_metrics(result,args.metrics_out)
+        print(json.dumps(result,indent=2))
+        return 0 if result.get('qualified') else 1
+    apply_descriptor = None
+    if args.observation_descriptor is not None or args.observation_class is not None:
+        # SPEC-NS-KIT-357: --apply also takes them (rehearsal vs real release, and a descriptor
+        # preregistered for the cut's fingerprint). Every other mode still refuses them.
+        if args.observation_descriptor is not None:
+            from experiment_protocol import load_descriptor
+            try:
+                apply_descriptor = load_descriptor(args.observation_descriptor)
+            except Exception:
+                # An unusable descriptor is an instrumentation gap, never a refusal (R3): the
+                # capture rejects this empty mapping and records nothing.
+                print('[nightshift effectiveness] instrumentation_gap: observation descriptor unusable',
+                      file=sys.stderr)
+                apply_descriptor = {}
     if args.record_suite_run:
         if args.duration_s is None or args.duration_s < 0 or not (args.passed or args.failed):
             parser.error("--record-suite-run needs --duration-s <seconds> and --passed or --failed")
@@ -3285,18 +3883,27 @@ def main() -> int:
             write_metrics(plan, args.metrics_out)
         print(json.dumps(plan, indent=2))
         return 0
-    result = coordinate_release(
-        canonical,
-        installs,
-        manifest,
-        dry_run=args.dry_run,
-        migration_runner=(
-            default_migration_runner if args.migration_runner == "reference" else None
-        ),
-        include_opt_out=args.include_opt_out,
-        release_root=args.root.resolve(),
-        refresh_commit_msg_hooks=args.refresh_commit_msg_hooks,
-    )
+    try:
+        result = coordinate_release(
+            canonical,
+            installs,
+            manifest,
+            dry_run=args.dry_run,
+            migration_runner=(
+                default_migration_runner if args.migration_runner == "reference" else None
+            ),
+            include_opt_out=args.include_opt_out,
+            release_root=args.root.resolve(),
+            refresh_commit_msg_hooks=args.refresh_commit_msg_hooks,
+            **({'observation_class': args.observation_class} if args.observation_class else {}),
+            **({'observation_descriptor': apply_descriptor} if apply_descriptor is not None else {}),
+        )
+    except ValueError as exc:
+        if not str(exc).startswith(QUALIFICATION_REFUSAL): raise
+        result = {'failure_class':'canonical_preflight','unexpected_failure':str(exc),
+            'outcome':'failed','exit_code':1,'canonical_suite_runs':0,
+            'fleet_validation':[],'commit_msg_hooks':[],
+            'readiness_summary':{'discovery_complete':True,'rows':[]}}
     result["discovery"] = discovery
     result["rerun_command"] = (
         f"python3 {canonical / 'release_coordinator.py'}"
@@ -3309,6 +3916,9 @@ def main() -> int:
             if args.refresh_commit_msg_hooks != "auto"
             else ""
         )
+        # SPEC-NS-KIT-357: a supported retry stays in the same observation population.
+        + (f" --observation-class {args.observation_class}" if args.observation_class else "")
+        + (f" --observation-descriptor {args.observation_descriptor}" if args.observation_descriptor else "")
     )
     output = args.metrics_out or canonical / "reports" / "_wip" / (
         f"release-{manifest['kit_version']}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}.json"

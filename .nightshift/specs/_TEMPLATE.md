@@ -76,6 +76,7 @@ type: feature        # See SPEC-GUIDE.md § Spec Types for all valid values
                      # For bugfix: use _TEMPLATE-BUGFIX.md and include `violates:` field (required)
                      # For nfr or any NFR-* ID: use _TEMPLATE-NFR.md — standing quality constraints, never picked by the loop
 status: draft        # draft | planned | ready | in_progress | done | blocked | superseded
+# superseded_by: SPEC-XXX  # only with status superseded (or a retired NFR): the successor ID, or a list of IDs / {project, spec}; see SPEC-GUIDE.md "Superseded-by pointer"
                      # planned and ready have the same intrinsic quality gate; planned is intentionally future work.
                      # Dependencies and external/time/resource waits are derived run states, never reasons to mark blocked.
                      # NFR-family specs (id starts NFR- or type: nfr) use active | retired only.
@@ -120,6 +121,12 @@ prior_attempts: []   # Previous attempts at this problem (e.g., [SPEC-005-sqlite
 # --- Sub-spec additions (optional, only for child specs of a main spec) ---
 parent:              # Parent main-spec ID (e.g., SPEC-004). Back-reference to the feature this belongs to.
 nfrs: []             # REQUIRED for type: feature/bugfix/refactor. List applicable NFR IDs (e.g., [NFR-001])
+# formal_family: lifecycle       # Optional formal coherence fields (NFR-NS-KIT-266 I6).
+# formal_role: child             # parent | child | composition | exempt
+# exempt_reason: Pure model authoring. # Companion reason when formal_role is exempt.
+# cites_invariants: [LifecycleCore.DeliveredFinal]
+# touches_core_state: [lifecycle, Active, Delivered]
+# composed_with: [SPEC-002]
 nfr_waivers: []      # Matched-but-inapplicable NFRs only: [{id: NFR-001, reason: "why"}]
                      # or [] to declare "reviewed all active NFRs, none apply to this spec."
                      # validate_specs.py errors on status: ready specs missing this field.
@@ -612,6 +619,8 @@ Soft dependencies are hints, not blockers. Use them when one spec builds on anot
 - Link to existing code or documentation where relevant.
 
 ### Writing Acceptance Criteria
+
+**Drive, reload, read persisted state.** An AC claiming persisted, saved, created, updated, deleted or written state names a readback from the source of truth (store, file or API of record) after a restart or reload. Drive the change, reload or restart, then read persisted state. A UI message, toast, HTTP status or response echo alone is insufficient.
 
 These become the test cases. They should be:
 

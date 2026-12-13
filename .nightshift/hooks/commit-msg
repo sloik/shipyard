@@ -45,8 +45,30 @@ if [ -f "$ID_HELPER" ] && command -v python3 >/dev/null 2>&1; then
     fi
 fi
 
+# SPEC250002: every successful grammar branch reaches one shared index gate.
+# The actual Git checkout is authoritative; ID-registry presentation overrides
+# cannot select a foreign repository for completion qualification.
+completion_qualification_gate() {
+    local repository tool physical_kit
+    repository=$(git rev-parse --show-toplevel 2>/dev/null) || return 0
+    physical_kit="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+    tool="$physical_kit/release_coordinator.py"
+    if [ ! -f "$tool" ]; then tool="$repository/canonical/release_coordinator.py"; fi
+    if [ ! -f "$tool" ]; then tool="$repository/.nightshift/release_coordinator.py"; fi
+    if [ ! -f "$tool" ] || ! command -v python3 >/dev/null 2>&1; then
+        echo "[nightshift commit-msg] NS-RELEASE-QUALIFICATION: completion policy unavailable" >&2
+        return 1
+    fi
+    local -a qualification_args=(--check-staged-completion)
+    if [ "${TERMINAL:-}" = "done" ]; then
+        qualification_args+=(--terminal-spec-id "$SPEC_ID")
+    fi
+    (cd "$repository" && python3 "$tool" "${qualification_args[@]}")
+}
+
 # Allow merge commits and reverts without prefix
 if echo "$FIRST_LINE" | grep -qE "^(Merge|Revert) "; then
+    completion_qualification_gate
     exit 0
 fi
 
@@ -69,6 +91,8 @@ if echo "$FIRST_LINE" | grep -qE "^chore: mark ${COMMIT_ID_ERE} (done|blocked)$"
     SPEC_ID=$(printf '%s\n' "$FIRST_LINE" | sed -nE 's/^chore: mark ([^ ]+) (done|blocked)$/\1/p')
     TERMINAL=$(printf '%s\n' "$FIRST_LINE" | sed -nE 's/^chore: mark ([^ ]+) (done|blocked)$/\2/p')
     REQUIRED_LIFECYCLE_TRAILERS=(
+        "Nightshift-Evidence-Schema"
+        "Nightshift-Evidence-Attested"
         "Nightshift-Evidence-Report"
         "Nightshift-Evidence-Tests"
         "Nightshift-Evidence-Code"
@@ -82,11 +106,34 @@ if echo "$FIRST_LINE" | grep -qE "^chore: mark ${COMMIT_ID_ERE} (done|blocked)$"
         "Nightshift-Resolution-Kind"
     )
     missing=()
+    # SPEC281: the per-commit marker selects the evidence schema. Unmarked
+    # historical/in-flight messages retain their original eleven-name contract.
+    # Release-owned provenance of the marker is qualified separately.
+    ATTESTED_SCHEMA=0
+    if grep -qE '^Nightshift-Evidence-Schema:' "$COMMIT_MSG_FILE"; then
+        if [ "$(grep -cE '^Nightshift-Evidence-Schema:' "$COMMIT_MSG_FILE")" != "1" ] || ! grep -qE '^Nightshift-Evidence-Schema:[[:space:]]*attested-v1[[:space:]]*$' "$COMMIT_MSG_FILE"; then
+            echo "[nightshift commit-msg] ERROR: unknown or duplicate terminal evidence schema" >&2
+            exit 1
+        fi
+        ATTESTED_SCHEMA=1
+    elif grep -qE '^Nightshift-Evidence-Attested:' "$COMMIT_MSG_FILE"; then
+        echo "[nightshift commit-msg] ERROR: attestation disclosure requires its terminal evidence schema" >&2
+        exit 1
+    fi
     for trailer in "${REQUIRED_LIFECYCLE_TRAILERS[@]}"; do
+        if [ "$ATTESTED_SCHEMA" = "0" ] && { [ "$trailer" = "Nightshift-Evidence-Schema" ] || [ "$trailer" = "Nightshift-Evidence-Attested" ]; }; then
+            continue
+        fi
         if ! grep -qE "^${trailer}:[[:space:]]*[^[:space:]]" "$COMMIT_MSG_FILE"; then
             missing+=("$trailer")
         fi
     done
+    if [ "$ATTESTED_SCHEMA" = "1" ] && grep -qE '^Nightshift-Evidence-Attested:' "$COMMIT_MSG_FILE"; then
+        if [ "$(grep -cE '^Nightshift-Evidence-Attested:' "$COMMIT_MSG_FILE")" != "1" ] || ! grep -qE '^Nightshift-Evidence-Attested:[[:space:]]*(none|AC[0-9]+(,AC[0-9]+)*)[[:space:]]*$' "$COMMIT_MSG_FILE"; then
+            echo "[nightshift commit-msg] ERROR: malformed or duplicate attestation disclosure" >&2
+            exit 1
+        fi
+    fi
     if [ "${#missing[@]}" -gt 0 ]; then
         echo "[nightshift commit-msg] ERROR: terminal lifecycle commit is missing required trailer(s): ${missing[*]}" >&2
         exit 1
@@ -119,6 +166,7 @@ if echo "$FIRST_LINE" | grep -qE "^chore: mark ${COMMIT_ID_ERE} (done|blocked)$"
         python3 .nightshift/terminal_outcomes.py --check-staged --repo . \
             --config .nightshift/config.yaml --spec-id "$SPEC_ID" --terminal "$TERMINAL"
     fi
+    completion_qualification_gate
     exit 0
 fi
 
@@ -127,6 +175,7 @@ fi
 # record_metrics.find_in_progress_sha reads. Anchored, so it cannot match done|blocked and
 # carries no terminal trailer requirement.
 if echo "$FIRST_LINE" | grep -qE "^chore: mark ${COMMIT_ID_ERE} (draft|planned|ready|in_progress|superseded|retired)$"; then
+    completion_qualification_gate
     exit 0
 fi
 
@@ -170,6 +219,7 @@ if [ -f "$CONFIG_FILE" ] && [ -f "$SCANNER" ] && command -v python3 >/dev/null 2
             # Conventional-commit subject: type(optional scope): description
             if [ "$ALL_UNDER" -eq 1 ] && \
                echo "$FIRST_LINE" | grep -qE '^(feat|fix|docs|chore|refactor|test|style|perf|build|ci)(\([^)]+\))?!?: .+'; then
+                completion_qualification_gate
                 exit 0
             fi
         fi
@@ -193,16 +243,19 @@ fi
 
 # Ordinary commits: spec prefix, separator, and non-empty subject.
 if echo "$FIRST_LINE" | grep -qE "^\[${COMMIT_ID_ERE}\] .+"; then
+    completion_qualification_gate
     exit 0
 fi
 
 # E. `<ID>: description`
 if echo "$FIRST_LINE" | grep -qE "^${COMMIT_ID_ERE}: .+"; then
+    completion_qualification_gate
     exit 0
 fi
 
 # C. Maintenance subjects need no ID.
 if echo "$FIRST_LINE" | grep -qE '^(chore|telemetry|release|merge): .+'; then
+    completion_qualification_gate
     exit 0
 fi
 
@@ -211,6 +264,7 @@ fi
 if echo "$FIRST_LINE" | grep -qE '^(feat|fix|docs|test|refactor|perf|build|ci|style|chore|spec|evidence|audit|draft|formal|research|wip)(\([^)]*\))?!?: .+' && \
    { echo "$FIRST_LINE" | grep -qE "$GRAMMAR_ID_ERE" ||
      echo "$FIRST_LINE" | grep -qE "(^|[^[:alnum:]-])${COMMIT_ID_ERE}([^[:alnum:]-]|$)"; }; then
+    completion_qualification_gate
     exit 0
 fi
 

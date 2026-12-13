@@ -79,6 +79,16 @@ def publish_checkpoint(
     experiment_observer: Any | None = None,
 ) -> dict:
     """Optional extension failures never alter the authoritative caller result."""
+    # Observe the official checkpoint even when extensions are disabled. This
+    # timestamp is the actual run/work checkpoint boundary, not worker dispatch.
+    if event in {'run.started', 'work.completed'}:
+        from extension_protocol import now
+        from loop_events import open_run_log
+        try:
+            open_run_log(project_root / '.nightshift', run_id).emit(event, spec_id=payload.get('spec_id'),
+                ts=now(), source_event_id=f'checkpoint:{run_id}:{sequence}:{event}')
+        except (OSError, ValueError) as error:
+            print(f'warning: checkpoint timing observation unavailable: {error}', file=sys.stderr)
     registry = ExtensionRegistry(
         project_root / ".nightshift" / "extensions",
         user_root,

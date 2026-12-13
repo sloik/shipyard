@@ -35,7 +35,7 @@ import yaml
 
 from spec_frontmatter import nfr_is_bound_or_waived, nfr_match_reasons
 
-_NON_DONE_STATUSES = frozenset({"draft", "ready", "in_progress", "blocked", "planning", "superseded"})
+_NON_DONE_STATUSES = frozenset({"draft", "ready", "in_progress", "blocked", "planning", "superseded", "closed"})
 
 
 def _parse_frontmatter(text: str) -> dict[str, Any]:

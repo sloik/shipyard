@@ -77,3 +77,6 @@ __pycache__/
 # If using standalone branches instead of worktrees:
 # - Branches are tracked normally
 # - No gitignore needed for them
+# BUG305 ledger transport at project-root reports/_wip/ is registered in the
+# repository's private Git info/exclude by the shared producer/consumer helper.
+# A nested installed .nightshift/.gitignore cannot ignore its parent directory.

@@ -202,6 +202,8 @@ PROJECT_CODES: Mapping[str, str] = {
     "GAMENIGHTLEDGER": "GNL",
     "WORKSHOPFRACTIONSHEET": "WFS",
     "CLOUDSYNCKIT": "CSK",  # Owner-authority addition, SPEC-NS-KIT-248 (2026-10-22).
+    "CSKTESTBENCH": "CTB",  # Owner-authority addition, SPEC-NS-KIT-263 (2026-10-26).
+    "AGENT-MODS": "MODS",  # Owner-authority addition, SPEC-NS-KIT-330 (2026-11-12).
 }
 
 

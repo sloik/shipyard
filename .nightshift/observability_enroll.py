@@ -32,6 +32,51 @@ MANAGED_PUBLIC_PREFIXES = (
 # blocks every audit/migrate run until someone resolves it, so update both
 # lists together when the kit gains a new managed file.
 MANAGED_PUBLIC_FILES = {
+    # SPEC326: exact public source/guide members; adjacent runtime data stays unknown.
+    '.nightshift/domain-dependencies.json',
+    '.nightshift/execution_context.py',
+    '.nightshift/guides/verification-domains.md',
+    '.nightshift/nightshift_board/__init__.py',
+    '.nightshift/nightshift_board/spec_service.py',
+    '.nightshift/nightshift_contracts/__init__.py',
+    '.nightshift/nightshift_contracts/managed_payload.py',
+    '.nightshift/nightshift_contracts/payload_validation.py',
+    '.nightshift/nightshift_verification/__init__.py',
+    '.nightshift/nightshift_verification/completion_policy.py',
+    '.nightshift/nightshift_verification/native_capture.py',
+    '.nightshift/nightshift_verification/native_ledger.py',
+    '.nightshift/nightshift_verification/native_evidence.py',
+    '.nightshift/nightshift_verification/native_context.py',
+    '.nightshift/nightshift_verification/native_backend.py',
+    '.nightshift/nightshift_verification/native_timing.py',
+    '.nightshift/nightshift_verification/producer_observation.py',
+    '.nightshift/native_verification.py',
+    '.nightshift/nightshift_verification/domain_catalog.py',
+    '.nightshift/nightshift_verification/domain_commands.py',
+    '.nightshift/nightshift_verification/domain_inventory.py',
+    '.nightshift/nightshift_verification/domain_producer.py',
+    '.nightshift/nightshift_verification/domain_qualification.py',
+    '.nightshift/nightshift_verification/domain_resolution.py',
+    '.nightshift/nightshift_verification/domain_runs.py',
+    '.nightshift/nightshift_verification/domain_runtime.py',
+    '.nightshift/nightshift_verification/domain_state.py',
+    '.nightshift/nightshift_verification/platform_dispatch.py',  # SPEC-NS-KIT-340
+    '.nightshift/nightshift_verification/platform_dispatch_worker.py',  # SPEC-NS-KIT-340
+    '.nightshift/nightshift_viewer/__init__.py',
+    '.nightshift/nightshift_viewer/presentation.py',
+    ".nightshift/first_time_user.py",  # SPEC293 exact public role member
+    ".nightshift/hooks/code-blind-read-guard.sh",  # SPEC293 exact public role member
+    ".nightshift/agents/first-time-user.md",  # SPEC293 exact public role member
+    ".nightshift/experiments/EXP-NS-KIT-250-RELEASE-01.yaml",  # SPEC250009 exact prospective descriptor
+    ".nightshift/suite_lanes.py",  # SPEC306 shared suite authority
+    ".nightshift/ac_literal_pins.py", ".nightshift/project_spec_rules.py",  # SPEC320 shared pure classifier
+    ".nightshift/persona_review.py",  # SPEC287 source; private ledger stays private
+    ".nightshift/kickoff_preflight.py", ".nightshift/owner_status.py", ".nightshift/nightshift.py",
+    ".nightshift/source_fix_trigger.py",
+    ".nightshift/guides/source-fix-proposals.md",
+    ".nightshift/findings_ledger.py",  # source only; metrics JSONL remains private
+    # SPEC-NS-KIT-302: exact public helper and derived reference; no prefix widening.
+    ".nightshift/formal_coherence_check.py", ".nightshift/references/formal-coherence-reference.md",
     ".nightshift/config.yaml", ".nightshift/STOP",
     ".nightshift/.gitignore", ".nightshift/BOOTSTRAP.md", ".nightshift/CHANGELOG.md",
     ".nightshift/README.md",
@@ -61,9 +106,17 @@ MANAGED_PUBLIC_FILES = {
     ".nightshift/private_state.py", ".nightshift/propagate_scores.py", ".nightshift/record_metrics.py",
     ".nightshift/recovery_convergence.py", ".nightshift/red_proof.py", ".nightshift/reflexion_producer.py",
     ".nightshift/release-manifest-unretained.json", ".nightshift/release.py", ".nightshift/release_coordinator.py",
-    ".nightshift/release_handoff.py", ".nightshift/replay.py", ".nightshift/retry_loop.py",
+    ".nightshift/release_handoff.py", ".nightshift/release_effectiveness.py", ".nightshift/replay.py", ".nightshift/retry_loop.py",
     ".nightshift/run_validation.py", ".nightshift/scanner.py", ".nightshift/skill_tutorial.py",
     ".nightshift/source_fingerprints.py", ".nightshift/spec_frontmatter.py", ".nightshift/status_store.py",
+    ".nightshift/harness_sessions.py",
+    ".nightshift/insight_harvest.py",
+    ".nightshift/guides/insight-harvest.md",
+    ".nightshift/hooks/harness-session-capture.sh",
+    ".nightshift/hooks/guard-registry.yaml",
+    ".nightshift/guides/harness-sessions.md",
+    ".nightshift/telemetry_state.py",
+    ".nightshift/timing_observations.py",
     ".nightshift/synthesis_gate.py", ".nightshift/terminal_outcomes.py", ".nightshift/trace_export.py",
     ".nightshift/unblock_ladder.py", ".nightshift/unblock_spec.py", ".nightshift/validate_install.py",
     ".nightshift/validate_metrics.py", ".nightshift/validate_specs.py", ".nightshift/verification_report.py",
@@ -73,7 +126,31 @@ MANAGED_PUBLIC_FILES = {
     ".nightshift/release-marker.json",
     # SPEC-383: drifted out before tests/test_observability_enroll.py guarded it.
     ".nightshift/artifact_reachability.py", ".nightshift/config_migrations.py",
+    ".nightshift/le_contract.py",
+    '.nightshift/verify_cli.py',
+    '.nightshift/guides/verify-cli.md',
+    '.nightshift/guides/known-flaky.md',
+    '.nightshift/guides/verifier-calibration.md',
+    '.nightshift/eval/__init__.py',
+    '.nightshift/eval/advisory_judge.py',
+    '.nightshift/eval/judge.py',
+    '.nightshift/eval/verifier_calibration.py',
+    '.nightshift/eval/verifier_corpus/README.md',
+    '.nightshift/eval/verifier_corpus/catalog.json',
+    '.nightshift/known_flaky.py',
+    '.nightshift/known_limitations.py',  # SPEC-NS-KIT-271
+    '.nightshift/known_limitations_ctl.py',  # SPEC-NS-KIT-271
+    '.nightshift/guides/known-limitations.md',  # SPEC-NS-KIT-271
+    '.nightshift/llm_client.py',
+    '.nightshift/references/verify-cli/features/README.md',
+    '.nightshift/references/verify-cli/features/feature.md',
+
+    ".nightshift/handoff_coverage.py",
+    ".nightshift/source_compliance.py",
     ".nightshift/deployment_tiers.py", ".nightshift/liveness_classifier.py",
+    # SPEC-NS-KIT-285: required risk/sign-off composition modules.
+    ".nightshift/risk_tier.py", ".nightshift/confidence_gate.py",
+    ".nightshift/findings_ledger.py",
     ".nightshift/resilience_ladder.py", ".nightshift/scope_guard.py",
     ".nightshift/spec_artifacts.py", ".nightshift/spec_promotion.py",
     ".nightshift/spec_replacement.py",

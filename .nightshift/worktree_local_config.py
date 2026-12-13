@@ -165,7 +165,10 @@ def _copy_one(repo: Path, worktree: Path, path: str, deny: list[str]) -> tuple[s
                 stream.flush()
                 os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode))
         except BaseException:
-            os.unlink(parts[-1], dir_fd=target_parent)
+            try:
+                os.unlink(parts[-1], dir_fd=target_parent)
+            except OSError as error:
+                raise LocalConfigError('copy_cleanup_failed') from error
             raise
     finally:
         os.close(target_parent)
@@ -180,8 +183,10 @@ def copy_local_config(repo_root: Path, worktree: Path, *, config: dict | None = 
     for path in dict.fromkeys(settings['copy']):
         try:
             action, reason = _copy_one(repo, target, path, settings['deny'])
-        except (OSError, subprocess.SubprocessError, LocalConfigError):
-            action, reason = 'failed', 'copy_failed'
+        except OSError as error:
+            action, reason = 'failed', ('unsafe_destination' if error.errno in (errno.ELOOP, errno.ENOTDIR) else 'copy_failed')
+        except (subprocess.SubprocessError, LocalConfigError):
+            action, reason = 'failed', 'copy_refused'
         # Absolute invalid input is not exposed as an OS path in diagnostics.
         safe_path = path if not Path(path).is_absolute() else '<invalid-path>'
         records.append({'path': safe_path, 'action': action, 'reason': reason})

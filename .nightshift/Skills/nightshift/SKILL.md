@@ -1,25 +1,24 @@
 ---
 name: nightshift
-version: 3.26.12
+version: 3.29.0
 description: "Interactive companion for the Nightshift Kit autonomous dev loop. Use this skill whenever the user mentions nightshift, night shift, autonomous dev loop, creating specs, bootstrapping a dev loop, retrofitting a project with nightshift, spec drift, spec sync, or anything related to setting up or managing an autonomous code execution pipeline. Also triggers on: 'write a spec', 'create a spec', 'add nightshift', 'check specs', 'spec drift', 'nightshift config', 'nightshift status', 'nightshift validate', 'nightshift board', 'board api', 'spec status transition', 'search specs', 'check rules'. If the user is working with .nightshift/ folders, specs/ directories, config.yaml for dev loops, or mentions LOOP.md / BOOTSTRAP.md / ORCHESTRATOR.md, use this skill."
 ---
 
 # Nightshift Kit Skill
 
-For inline run and kickoff, explicit canonical-source authoring uses GIT.md's
-receipt-bound SPEC-365 contract. The parent alone injects `authoring_provider`
-into the existing result-acceptance seam, separately from worker packets. Retain
-the original receipt and strict result; require external authorization and an
-independently validated verdict binding the exact candidate before bootstrap.
-Missing proof stops acceptance, lifecycle, merge and cleanup. Installed copies
-stay strict; the sole serialized queue, fresh-main suite and pending release
-handoff remain required. Never regenerate admission to authorize changed bytes.
+Inline run/kickoff canonical-source authoring uses GIT.md's receipt-bound SPEC-365
+contract. Only the parent injects `authoring_provider`, outside worker packets.
+Retain original receipt/strict result; before bootstrap require external authority
+and independently validated exact-candidate verdict. Missing proof stops acceptance,
+lifecycle, merge and cleanup. Installed copies remain strict. Retain the sole serial
+queue, fresh-main suite and pending release handoff. Never regenerate admission
+to authorize changed bytes.
 
-The canonical kit's own test suite runs in parallel through pytest-xdist, capped at 4
-workers by default. To lower the worker count for one run, set
-`PYTEST_XDIST_AUTO_NUM_WORKERS=<n>` (the cap cannot be raised through it).
+The kit suite uses pytest-xdist with at most4 workers by default. Lower it for one run via
+`PYTEST_XDIST_AUTO_NUM_WORKERS=<n>`; this cannot raise the cap.
 
-The interactive companion for the Nightshift Kit — an autonomous dev loop that reads specs, writes tests, implements code, reviews its own work, and commits results. This skill handles everything humans do *around* the loop: setting it up, writing specs, maintaining the knowledge base, and keeping specs aligned with reality.
+Nightshift reads specs, writes tests, implements, reviews and commits. This skill
+handles setup, spec writing, knowledge-base maintenance and spec alignment.
 
 Private Dropbox observability is opt-in only: set `observability.sink: private-dropbox`
 and provide `NIGHTSHIFT_DROPBOX_ROOT` privately at runtime. Never place paths,
@@ -27,11 +26,9 @@ URLs, credentials, raw logs, prompts, commands, or environment values in public
 configuration or reports. If Dropbox is unavailable, preserve the run outcome and
 use the sealed `NIGHTSHIFT_OUTBOX_ROOT` fallback for later reconciliation.
 
-For registered public projects, audit tracked Nightshift artifacts with
-`observability_enroll.py audit` before a release. Migration copies and
-hash-verifies private artifacts before an operator-approved future-index
-cleanup. It never rewrites history; history remediation remains a separate,
-explicit dry-run-first operator action.
+Before releasing registered public projects run `observability_enroll.py audit`.
+Migration copies/hash-verifies private artifacts before operator-approved future-index
+cleanup. Never rewrite history; remediation needs separate explicit dry-run-first action.
 
 For future real-use questions, preregister a falsifiable adoption, effectiveness,
 or reliability hypothesis and collect closed privacy-safe events at normal
@@ -44,19 +41,16 @@ later unsupported evidence creates a linked follow-up without rewriting history.
 
 ## Liveness contract (SPEC-225)
 
-The heartbeat is the sole liveness signal for a Nightshift run. Do not infer a
-stall from file mtimes, branch-tip movement, commit counts, or any equivalent
-activity proxy: read-only verification and correctly completed zero-commit runs
-are valid. A long read-only phase must heartbeat with its phase and expected
-duration; a run with no expected commit declares `no_commit_expected: true`.
-Only a stale heartbeat with no declared phase is a real stall, subject to the
-configured threshold.
+Heartbeat alone signals liveness. Never infer stalls from mtimes, branch tips,
+commit counts or equivalent proxies: read-only and zero-commit runs are valid.
+Long read-only phases declare phase/expected duration; runs expecting no commit
+declare `no_commit_expected: true`. Only a stale heartbeat without a declared
+phase is a real stall, subject to the configured threshold.
 
 ## Where to look
 
-Detail lives in guides, loaded only when needed. In an install they are
-`.nightshift/guides/<topic>.md`; in the kit repository the same files are
-`canonical/guides/<topic>.md`. Guides exist only in installs of a kit that ships them.
+Load guides as needed: installed `.nightshift/guides/<topic>.md` corresponds to
+`canonical/guides/<topic>.md` in the kit. Only kits shipping a guide install it.
 
 Run `python3 .nightshift/skill_tutorial.py <command>` to print a command's when-to-use,
 not-when and `guide:` path (the registry below is the only place they are written).
@@ -731,6 +725,11 @@ Scan for implemented features with NO spec at all. Offer to generate new specs f
 
 ## `/nightshift status` — Project Overview
 
+For active run progress use `python3 .nightshift/nightshift.py status [--spec ID]
+--project-root <project-root> [--alarm-after 20] [--min-samples 3]`. It prints phase,
+elapsed, measured-history ETA or unknown, and distinct owner/stale blockers without
+writing state; exit3 is the alarm. See [kickoff.md](guides/kickoff.md) for clocks and limits.
+
 Quick dashboard of Nightshift state:
 
 - **Spec queue:** count by status (ready / in_progress / done / blocked / draft)
@@ -789,7 +788,7 @@ Read `.nightshift/guides/knowledge.md` (kit repository: `canonical/guides/knowle
 Use this command only from the canonical Nightshift repository. The release unit
 is the whole managed kit; never add or simulate a file-only release.
 
-Read `.nightshift/guides/release.md` (kit repository: `canonical/guides/release.md`) before any release step: it holds Steps 1-5 (preflight, fleet dry-run, apply, verification, report).
+Read `.nightshift/guides/release.md` (kit repository: `canonical/guides/release.md`) before any qualification or release step: it holds Steps 1-5 (preflight, fleet dry-run, apply, verification, report).
 
 ### Required handoff completion (SPEC-189)
 
@@ -918,12 +917,6 @@ Used by `/nightshift run` to auto-map `technologies` → DevKB files for agent b
 
 If the spec has multiple technologies, include all matching DevKB files. Always prepend `Argo Home/` to the path in the brief (agents need the absolute anchor).
 
----
-
-## `/nightshift address-issues` — Surface and Resolve Open Questions in Draft Specs
-
-Read `.nightshift/guides/address-issues.md` (kit repository: `canonical/guides/address-issues.md`) before any address-issues step: the QUESTIONS spec format, scan, discussion flow and guidelines are there.
-
 ### Invalid old-run administrative recovery
 
 For the retained wrong-identity/duplicate-contradiction case, use GIT.md's
@@ -939,4 +932,19 @@ never accept, merge, complete or clean the old run. A new run requires its own
 original admission. Ordinary installed, authoring, expiry and parallel callback
 gates remain strict.
 
+---
+
+## `/nightshift address-issues` — Surface and Resolve Open Questions in Draft Specs
+
+Read `.nightshift/guides/address-issues.md` (kit repository: `canonical/guides/address-issues.md`) before any address-issues step: the QUESTIONS spec format, scan, discussion flow and guidelines are there.
+
 Commit hooks accept exact registered frozen legacy IDs offline. Release and doctor report `project_owned_commit_msg` with compatibility probes and a manual backup/adoption path; doctor never replaces forks. See GIT.md and guides/doctor.md (BUG-NS-KIT-246).
+
+For private identifiers-only harness capture and local `sessions` reads, follow
+[session lineage](guides/harness-sessions.md); register hooks explicitly and keep real IDs out of reports.
+
+At session end (including host `/boot end`), query `board_ctl.py sessions --expiring`.
+If nonempty, offer the owner `insight_harvest.py select`; if empty, make no offer.
+Do not read transcripts, launch analysis or route/write anything before explicit
+owner selection. Follow `.nightshift/guides/insight-harvest.md` for bounded harvest
+and proposal-only decisions. After a blocked run, consider offering the same select command.

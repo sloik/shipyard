@@ -37,7 +37,11 @@ def _warn(message: str) -> None:
 
 
 def _checkpoints_dir(nightshift_dir: Path, run_id: str) -> Path:
-    return Path(nightshift_dir) / "runs" / run_id / "checkpoints"
+    from telemetry_state import settings, state_root
+    install = Path(nightshift_dir)
+    if settings(install)["in_progress_publication"] == "status-store":
+        install = state_root(install)
+    return install / "runs" / run_id / "checkpoints"
 
 
 def _checkpoint_path(nightshift_dir: Path, run_id: str, step: int) -> Path:
@@ -338,12 +342,9 @@ def clear_checkpoints(nightshift_dir: Path, run_id: str) -> None:
 def _find_last_completed_event(
     nightshift_dir: Path, spec_id: str
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
-    runs_dir = Path(nightshift_dir) / "runs"
-    if not runs_dir.exists():
-        return None
-
+    from telemetry_state import event_files
     best: Optional[Tuple[str, Dict[str, Any], str]] = None
-    for events_file in runs_dir.glob("*/events.jsonl"):
+    for events_file in event_files(Path(nightshift_dir)):
         run_id = events_file.parent.name
         events = loop_events.load_events(events_file)
         for event in events:
@@ -363,6 +364,19 @@ def _find_last_completed_event(
 def find_resume_state(
     nightshift_dir: Path, spec_id: str
 ) -> Optional[Tuple[int, CheckpointState, List[str]]]:
+    from telemetry_state import settings
+    if settings(Path(nightshift_dir))["in_progress_publication"] == "status-store":
+        from status_store import StatusStore
+        store = StatusStore.for_specs_dir(Path(nightshift_dir) / "specs")
+        durable = store.get_state(spec_id)
+        if durable and durable.get("status") == "in_progress" and (durable.get("payload") or {}).get("publication") == "status-store":
+            path = Path((durable.get("payload") or {})["spec_path"])
+            local = next((p for p in (Path(nightshift_dir) / "specs").glob("*.md")
+                          if p.name == path.name), path)
+            store.recover_in_progress(local, run_id=durable["run_id"])
+            checkpoint = load_latest_checkpoint(Path(nightshift_dir), durable["run_id"])
+            if checkpoint is not None:
+                return checkpoint.step, checkpoint, []
     last_completed = _find_last_completed_event(nightshift_dir, spec_id)
     if last_completed is None:
         return None

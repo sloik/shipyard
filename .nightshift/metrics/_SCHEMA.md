@@ -688,8 +688,8 @@ Description of what failed.
 ### `failure.root_cause` (string, optional)
 
 Analysis of the root cause. Optional as of SPEC-045 — when absent, the
-knowledge extractor (`knowledge_writer.synthesize`) derives a fallback
-summary from `error_type`. Handlers SHOULD populate this when they have
+metric producer may use the controlled `error_type` fallback. The retained
+`knowledge_writer.extract_failure_info` preserves supplied diagnosis fields. Handlers SHOULD populate this when they have
 a specific diagnosis.
 
 **Type:** `string`
@@ -756,11 +756,13 @@ Constraints:
   controller-backed unblock ladder (see `SPEC-GUIDE.md`'s recovery-route note).
 - `blocker_scope`: `none | in_scope | out_of_scope | mixed | unknown`.
 - `scope_check` (SPEC-300-002 R4, optional): `clean | amended | violated |
-  not_run | absent`. Read from the terminal commit's `Nightshift-Scope-Check`
+  refused | not_run | absent`. Read from the terminal commit's `Nightshift-Scope-Check`
   trailer by `record_metrics.py --mark-commit`. `clean` and `amended` are
   passing outcomes of evidence-gate check 6 (`amended` means every
   out-of-scope path matched a `## Scope Amendments` row on main); `violated`
-  is the failing outcome; `not_run` records that `scope_guard.py` was missing
+  is the failing outcome; `refused` (BUG-NS-KIT-328) is the failing outcome
+  when check 6 refused an obsolete or undecidable comparison pair before
+  classifying any path; `not_run` records that `scope_guard.py` was missing
   from the install, never silently folded into `clean`; `absent` is the
   legacy case — a terminal commit with no `Nightshift-Scope-Check` trailer at
   all, not an error.
@@ -1186,3 +1188,77 @@ instance.
 - **validate_metrics.py**: Automated schema validator
 - **ORCHESTRATOR.md Step 3d**: How metrics are validated in the orchestration loop
 - **token_usage.py**: SPEC-298 adapter, aggregation, report, forecast, and quota-projection module
+
+## Optional finding disposition projection (SPEC-NS-KIT-284)
+
+The existing emitter reads `metrics/findings-ledger.jsonl` beside its output.
+No existing required field or SPEC-298 token field changes. Legacy rows without
+these optional fields remain valid; an absent ledger/spec yields no projection.
+
+| Optional root field | Type | Meaning |
+| --- | --- | --- |
+| `findings` | object | Versioned counts and recorded review rounds for this spec |
+| `human_touches` | nonnegative integer | Recorded owner-signoff plus escalation events, deduplicated by stable event ID |
+| `post_done_reopen` | boolean | At least one explicitly recorded reopening observation with a `prior_done_ref`; never permission to reopen |
+
+`findings` contains `schema_version: 1`,
+`observation_scope: recorded_events_only`, integer `findings`, `open` and
+`unclassified` counts, plus `rounds_to_pass.verifier` and
+`rounds_to_pass.personas` (persona name to nullable integer). Counts refer to the
+latest state of each stable finding ID within a spec, not the number of append
+events. Unclassified findings remain in precision denominators when dispositioned.
+
+Rounds-to-pass comes only from literal recorded round results, never from the
+absence of findings or closed dispositions. A source's first pass is reported
+only when every numbered round from1 through that pass is recorded. Missing
+sources or gaps yield null. The scope records observations rather than claiming
+complete human-activity coverage: a zero count means zero recorded events.
+
+Actual terminal metrics publication refuses open CRITICAL/WARNING findings while
+holding the same file lock as append. Open SUGGESTION findings are allowed. The
+check includes findings from older heads until explicitly dispositioned; changing
+a head cannot hide an obligation. Corrupt/torn ledger data fails closed and stays
+unchanged. Dry-run inspection does not create a ledger; actual first terminal
+publication may create its empty file to serialize concurrent first creation.
+
+Run `python3 findings_ledger.py --ledger metrics/findings-ledger.jsonl report`
+for per-board verifier precision (`fixed / non_open`, nullable without a
+denominator), explicit open/unclassified counts and per-spec rounds. `append
+--record <json-file>`, `validate` and `terminal-check --spec <id>` use the same
+module. A finding row names its stable `finding_id`, `source` (`verifier` or
+`persona:<name>`), recorded `source_identity`, spec, head, round, severity, class,
+disposition (`fixed|wrong|intentional|immaterial|open`) and disposition `actor`.
+Controller recording preserves the original raiser and rejects self-disposition;
+recorded identity strings are not authentication of arbitrary CLI callers.
+
+
+### BUG-NS-KIT-311 observational timing
+
+Lane wall fields are optional. Omitted/`unavailable` values use this run's actual
+`run.started` checkpoint to worker completion/handoff, and the union of its verifier
+dispatch intervals. Worker launch is a separate boundary. Invalid, missing, equal
+or reversed endpoints remain `unavailable`; overlapping intervals count once.
+Finite caller numbers (including reported zero) retain `reported` provenance.
+Derived values have `<field>_measurement_state: derived` and `<field>_sources`;
+terminal `lane_timing` retains those labels. Phase fallback fills only unavailable
+zero/missing durations, uses `measurement_method: derived|reported`, and preserves
+measured values, measured zero and their sources. No terminal completion time is
+invented at preparation.
+
+Dispatches bind `run_id`; native samples additionally retain `invocation_identity`,
+`arm`, suite/sample ordinal, `started_at`, `ended_at`, `duration_s` and integer
+`exit` (or `unavailable`). Run/attempt identities are bounded identifiers. Repeated
+imports are idempotent; conflicting native identities refuse overwrite, while
+separate attempts and historical runs remain visible. Use `--run-id` with timing
+record/trailer CLIs when no active checkpoint/environment supplies it. Both tracked
+and shared ignored telemetry roots are read; only the configured root is written.
+
+Accepted parent assembly and actual baseline/fresh-main paths append observations
+without rerunning suites. `assemble-verdict --metrics-dir` selects an explicit
+authoritative metrics destination; otherwise the installed kit/spec or supplied
+main-root resolves it, with private standalone fallback. Adjacent hash-bound native
+receipts supply endpoints/exit; legacy raw output alone leaves them unavailable.
+Parent-derived `observation_origin: parent_import`, `budget_eligible: false` is
+internal observational provenance, never accepted from caller JSON. Such imports
+cannot replace ordinary sampler history or inflate verifier budget allowance.
+The budget-only projection retains the legacy latest ordinary sample per suite/arm/ordinal, while raw sidecars preserve every invocation. The existing native `wall_s` budget source and budget formulas remain unchanged.

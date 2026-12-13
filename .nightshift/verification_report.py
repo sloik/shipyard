@@ -8,6 +8,7 @@ import contextlib
 import copy
 import fnmatch
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -21,6 +22,7 @@ import sys
 import tempfile
 import time
 import uuid
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field, replace
@@ -28,15 +30,35 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
+# A legacy standalone static reader need not execute native evidence helpers.
+try:
+    from nightshift_verification import native_evidence as _native_evidence
+except ImportError as error:
+    if error.name not in {'nightshift_verification', 'nightshift_verification.native_evidence'}:
+        raise
+    _native_evidence = None
+
+
+try:
+    from nightshift_verification import native_context as _native_context
+except ImportError:
+    _native_context = None  # Static-only inspection, not native fallback evidence.
+
+
+def _evidence_codec():
+    from nightshift_verification import native_evidence
+    return native_evidence
+
+
 try:  # pragma: no cover - deployed install may be incomplete
-    from preflight import KitRootError, load_commands, resolve_kit_root
+    from execution_context import KitRootError, load_commands, resolve_kit_root
 except Exception:  # pragma: no cover - deployed install may be incomplete
     KitRootError = None  # type: ignore[assignment,misc]
     load_commands = None  # type: ignore[assignment]
     resolve_kit_root = None  # type: ignore[assignment]
 
 try:  # pragma: no cover - deployed install may be incomplete
-    from preflight import sanitized_preflight_projection as _preflight_projection
+    from execution_context import sanitized_preflight_projection as _preflight_projection
 except Exception:  # pragma: no cover - deployed install may be incomplete
     _preflight_projection = None  # type: ignore[assignment]
 
@@ -53,6 +75,9 @@ except Exception:  # pragma: no cover - deployed install may be incomplete
 SEVERITIES = {"CRITICAL", "WARNING", "SUGGESTION"}
 DIMENSIONS = {"completeness", "correctness", "coherence"}
 FINAL_ASSESSMENTS = {"pass", "pass_with_warnings", "fail"}
+ATTESTATION_REFUSALS = frozenset({'projectable_source', 'attestation_order_violation',
+    'attestation_drift', 'no_independent_clause', 'attested_test_evidence',
+    'attestation_approval_mismatch', 'attestation_declaration_invalid', 'declaration_not_identical'})
 
 # SPEC-284 retired ``VERIFIER_FOOTPRINT_EXCLUSIONS`` from this module.  It named
 # a single project's generated artifact in order to paper over an emptiness test
@@ -74,7 +99,7 @@ CONTAMINATION_CLASSES = frozenset({
     "spec_bookkeeping", "author_artifact_name", "required_deliverable", "author_conclusion",
 })
 CONTAMINATION_TIMINGS = frozenset({"before_derivation", "after_derivation"})
-CONTAMINATION_KEYS = frozenset({"class", "timing", "detail"})
+CONTAMINATION_KEYS = frozenset({"class", "timing", "detail", "kit_mandated_command"})
 VERIFIER_IDENTITY_SCHEMA_VERSION = "1.0.0"
 CONTAINMENT_EVIDENCE_SCHEMA_VERSION = "1.7.0"
 # SPEC-398: the one fixed body written at a withheld same-spec report path that
@@ -134,7 +159,7 @@ PREFLIGHT_CHECKER_RELATIVE_PATHS = (
 )
 SPEC_IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
-GIT_OBJECT_ID_RE = re.compile(r"[0-9a-f]{40,64}")
+GIT_OBJECT_ID_RE = _native_evidence.GIT_OBJECT_ID_RE if _native_evidence is not None else (re.compile('[0-9a-f]{40,64}'))
 CANDIDATE_REVISION_DOMAIN = b"nightshift.verifier.candidate-revision.v1\0"
 CONTAINMENT_BINDING_DOMAIN = b"nightshift.verifier.containment-binding.v1\0"
 IMPLEMENTATION_HEAD_DOMAIN = b"nightshift.verifier.implementation-head.v1\0"
@@ -142,6 +167,15 @@ IMPLEMENTATION_HEAD_DOMAIN = b"nightshift.verifier.implementation-head.v1\0"
 
 class VerifierSurfacePreparationError(RuntimeError):
     """Controlled pre-dispatch failure; the harness must launch no verifier."""
+
+
+def _public_risk_policy(policy, surface_head):
+    """Project head coordinates; original candidate approval remains private."""
+    projected = copy.deepcopy(policy)
+    projected['head'] = surface_head
+    projected['binding']['head'] = surface_head
+    projected['head_coordinate'] = 'verifier-surface'
+    return projected
 
 
 @dataclass(frozen=True)
@@ -174,6 +208,7 @@ class PreparedVerifierDispatch:
     expected_baseline_fix: dict[str, Any] | None = None
     sampling_anchor: SamplingAnchor | None = None
     suite_environment: dict[str, Any] | None = None
+    economics_binding: str | None = None
 
     def public_plan(self) -> dict[str, Any]:
         commits = self.evidence["surface_commits"]
@@ -202,10 +237,35 @@ class PreparedVerifierDispatch:
             "sampling": sampling_plan(flaky_suspected=self.flaky_suspected),
             "arm_isolation": self.arm_isolation or build_arm_isolation(),
         }
+        if 'source_review_contract' in self.evidence:
+            plan['source_review_contract'] = copy.deepcopy(self.evidence['source_review_contract'])
+        if self.evidence.get('project_verifier') is not None:
+            plan['project_verifier'] = copy.deepcopy(self.evidence['project_verifier']['contract'])
+            plan['prove_receipt_head_coordinate'] = 'verifier-surface'
+        if self.evidence.get('handoff_coverage') is not None:
+            from handoff_coverage import public_projection
+            plan['handoff_coverage'] = public_projection(self.evidence['handoff_coverage'])
+        if self.economics_binding is not None:
+            plan['economics_binding'] = self.economics_binding
+            plan['sampling']['policy'] = 'candidate_first_conditional_baseline'
         if self.suite_environment is not None:
             plan['suite_environment'] = copy.deepcopy(self.suite_environment)
         if self.expected_baseline_fix is not None:
             plan["sampling"]["expected_baseline_fix"] = copy.deepcopy(self.expected_baseline_fix)
+        if self.evidence.get('suite_capture') is not None:
+            record = self.evidence['suite_capture']['record']
+            plan['suite_selection'] = copy.deepcopy(record)
+            plan['verification_lane'] = record['verification_lane']
+        if self.evidence.get('risk_assessment') is not None:
+            plan['risk_policy'] = _public_risk_policy(
+                self.evidence['risk_assessment']['policy'], plan['head_commit'])
+        if 'risk_review_assignment' in self.evidence:
+            from risk_tier import risk_review_assignment_projection
+            plan['risk_review_assignment'] = risk_review_assignment_projection(self.evidence['risk_review_assignment'])
+        if self.evidence.get('attested_capture') is not None:
+            plan['attested_clauses'] = attested_clause_map(self.evidence['attested_evidence_declaration']['entries'])
+        if self.evidence.get('retained_capture_history') is not None:
+            plan['parent_capture_history_required'] = True
         normalisation = self.evidence.get("spec_normalisation")
         if isinstance(normalisation, dict) and normalisation.get("scope_summary"):
             # SPEC-NS-KIT-002-005 R1a: the brief's `{scope_summary}`, with withheld
@@ -217,6 +277,11 @@ class PreparedVerifierDispatch:
             plan["spec_projection"] = "declined"
         if self.footprint_before is not None:
             plan["footprint_before"] = self.footprint_before
+        if self.evidence.get(DOCUMENT_INTAKE_KEY) is not None:
+            plan[DOCUMENT_INTAKE_KEY] = copy.deepcopy(self.evidence[DOCUMENT_INTAKE_KEY])
+            contract = _document_contract_binding(self.evidence)
+            if contract is not None:
+                plan["document_intake_contract"] = contract
         if self.trusted_tooling is not None:
             plan["trusted_tooling"] = self.trusted_tooling
         proof = self.evidence.get("declared_preflight_proof")
@@ -327,6 +392,54 @@ def containment_prebinding_projection(
         raise ValueError("synthetic head tree is missing")
     if projection["shared_object_database"] is not False:
         raise ValueError("verifier surface shares an object database")
+    if evidence.get(DOCUMENT_INTAKE_KEY) is not None:
+        intake = evidence[DOCUMENT_INTAKE_KEY]
+        if not isinstance(intake, dict) or not SHA256_HEX_RE.fullmatch(str(intake.get("manifest_sha256", ""))):
+            raise ValueError("document intake binding is incomplete")
+        if (not isinstance(intake.get("manifest"), dict)
+                or hashlib.sha256(json.dumps(intake["manifest"], sort_keys=True, separators=(",", ":")).encode()).hexdigest() != intake["manifest_sha256"]
+                or not isinstance(intake.get("object_probes"), list)
+                or not isinstance(intake.get("retained_probes"), list)):
+            raise ValueError("document intake manifest/probes are malformed")
+        projection["document_intake_manifest_sha256"] = intake["manifest_sha256"]
+        projection["document_intake_object_probes"] = intake.get("object_probes")
+        projection["document_intake_retained_probes"] = intake.get("retained_probes")
+    if 'source_review_contract' in evidence:
+        from source_compliance import digest
+        projection['source_review_contract_sha256'] = digest(evidence['source_review_contract'])
+    if evidence.get('suite_capture') is not None:
+        from suite_lanes import digest
+        projection['suite_capture_sha256'] = digest(evidence['suite_capture'])
+    if evidence.get('project_verifier') is not None:
+        from verify_cli import parse_verifier
+        binding = evidence['project_verifier']
+        if (not isinstance(binding, dict) or set(binding) != {'contract', 'config_path', 'config_sha256'}
+                or parse_verifier({'verifier': binding['contract']}) is None):
+            raise ValueError('verify_dispatch_binding_invalid')
+        projection['project_verifier_sha256'] = hashlib.sha256(
+            json.dumps(binding, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    if evidence.get('handoff_coverage') is not None:
+        from handoff_coverage import digest
+        coverage = evidence['handoff_coverage']
+        if coverage.get('candidate_revision_digest') != candidate_digest or coverage.get('structural_only') is not True:
+            raise ValueError('coverage_candidate_stale')
+        projection['handoff_coverage_sha256'] = digest(coverage)
+        projection['handoff_coverage_context_sha256'] = digest(evidence['handoff_coverage_context'])
+    if evidence.get('risk_assessment') is not None:
+        from risk_tier import _risk_json_hash
+        assessment = evidence['risk_assessment']
+        if (not isinstance(assessment, dict) or type(assessment.get('schema_version')) is not int
+            or assessment['schema_version'] != 1 or not isinstance(assessment.get('context'), dict)
+            or not isinstance(assessment.get('policy'), dict)
+            or candidate_revision_digest(assessment['context'].get('head_ref', '')) != candidate_digest):
+            raise ValueError('risk_assessment_binding_invalid')
+        projection['risk_assessment_sha256'] = _risk_json_hash(assessment)
+    if 'risk_review_assignment' in evidence:
+        from risk_tier import risk_review_assignment_projection, _risk_json_hash
+        risk_review_assignment_projection(evidence['risk_review_assignment'])
+        if evidence.get('risk_assessment', {}).get('policy', {}).get('tier') != 'high':
+            raise ValueError('risk_review_assignment_not_required')
+        projection['risk_review_assignment_sha256'] = _risk_json_hash(evidence['risk_review_assignment'])
     return projection
 
 
@@ -357,12 +470,43 @@ def derive_verifier_identity(
     }
 
 
+def validate_prepared_dispatch_identity(
+    *, dispatch_plan: dict[str, Any], containment_evidence: dict[str, Any],
+    spec_id: str, run_id: str, candidate_revision: str,
+) -> dict[str, str]:
+    """Bind a prepared launch to its private capture; grant no verdict acceptance.
+
+    No independent review or suite result exists before the verifier launches.
+    Their final acceptance requirements remain in validate_dispatch_identity.
+    """
+    return _validate_dispatch_binding(dispatch_plan=dispatch_plan,
+        containment_evidence=containment_evidence, verdict=None,
+        spec_id=spec_id, run_id=run_id, candidate_revision=candidate_revision)
+
+
 def validate_dispatch_identity(
     *, dispatch_plan: dict[str, Any], containment_evidence: dict[str, Any],
     verdict: dict[str, Any], spec_id: str, run_id: str,
     candidate_revision: str,
 ) -> dict[str, str]:
-    """Validate the public/private identity pair at the parent admission seam."""
+    """Validate final identity, independent source review and assigned suite proof."""
+    if not isinstance(verdict, dict):
+        raise ValueError("verifier final verdict must be an object")
+    return _validate_dispatch_binding(dispatch_plan=dispatch_plan,
+        containment_evidence=containment_evidence, verdict=verdict,
+        spec_id=spec_id, run_id=run_id, candidate_revision=candidate_revision)
+
+
+def _validate_dispatch_binding(
+    *, dispatch_plan: dict[str, Any], containment_evidence: dict[str, Any],
+    verdict: dict[str, Any] | None, spec_id: str, run_id: str,
+    candidate_revision: str,
+) -> dict[str, str]:
+    """Shared binding checks; only the final entrypoint supplies a verdict."""
+    final_verdict = verdict
+    verdict = {} if verdict is None else verdict
+    if containment_evidence.get('prehandoff_context') is not None:
+        validate_prehandoff_evidence(containment_evidence, candidate_revision)
     identity = derive_verifier_identity(
         {
             key: value for key, value in containment_evidence.items()
@@ -376,6 +520,12 @@ def validate_dispatch_identity(
         run_id=run_id,
         candidate_revision=candidate_revision,
     )
+    if containment_evidence.get('handoff_coverage') is not None:
+        from handoff_coverage import validate_bound
+        coverage_context = containment_evidence['handoff_coverage_context']
+        validate_bound(containment_evidence['handoff_coverage'], Path(coverage_context['repository']),
+            candidate=candidate_revision, spec_id=spec_id, current_ref=coverage_context['current_ref'],
+            authority_root=Path(coverage_context['authority_root']) if coverage_context['authority_root'] else None)
     evidence_bytes = (
         json.dumps(containment_evidence, indent=2, sort_keys=True) + "\n"
     ).encode("utf-8")
@@ -387,42 +537,121 @@ def validate_dispatch_identity(
     setup = containment_evidence.get('suite_environment')
     if setup is not None and (not isinstance(setup, Mapping) or dispatch_plan.get('suite_environment') != setup or setup.get('launch_allowed') is not True):
         raise ValueError('verifier setup environment unavailable or mismatched')
+    from handoff_coverage import public_projection
     checks = (
+        dispatch_plan.get('project_verifier') == (containment_evidence.get('project_verifier') or {}).get('contract'),
+        dispatch_plan.get('prove_receipt_head_coordinate') == ('verifier-surface' if containment_evidence.get('project_verifier') else None),
+        dispatch_plan.get('handoff_coverage') == public_projection(containment_evidence.get('handoff_coverage')),
+        dispatch_plan.get(DOCUMENT_INTAKE_KEY) == containment_evidence.get(DOCUMENT_INTAKE_KEY),
+        dispatch_plan.get("document_intake_contract") == _document_contract_binding(containment_evidence),
         dispatch_plan.get("ledger_head") == containment_evidence.get("ledger_head"),
         dispatch_plan.get("schema_version") == "2.0.0",
         dispatch_plan.get("identity_schema_version") == VERIFIER_IDENTITY_SCHEMA_VERSION,
         containment_evidence.get("identity_schema_version") == VERIFIER_IDENTITY_SCHEMA_VERSION,
         dispatch_plan.get("spec_id") == containment_evidence.get("spec_id") == spec_id,
         dispatch_plan.get("run_id") == containment_evidence.get("run_id") == run_id,
-        dispatch_plan.get("head_commit") == expected_head == verdict.get("head_commit"),
+        dispatch_plan.get("head_commit") == expected_head,
         dispatch_plan.get("implementation_head_digest")
         == containment_evidence.get("implementation_head_digest")
-        == verdict.get("implementation_head_digest")
         == identity["implementation_head_digest"],
         containment_evidence.get("candidate_revision_digest")
         == identity["candidate_revision_digest"],
         containment_evidence.get("containment_binding_digest")
         == identity["containment_binding_digest"],
         dispatch_plan.get("containment_evidence_sha256") == evidence_sha,
-        verdict.get("identity_schema_version") == VERIFIER_IDENTITY_SCHEMA_VERSION,
-        verdict.get("spec_id") == spec_id,
     )
+    if final_verdict is not None:
+        checks += (
+            expected_head == verdict.get("head_commit"),
+            identity["implementation_head_digest"] == verdict.get("implementation_head_digest"),
+            verdict.get("identity_schema_version") == VERIFIER_IDENTITY_SCHEMA_VERSION,
+            verdict.get("spec_id") == spec_id,
+        )
     if not all(checks):
         raise ValueError("verifier dispatch identity mismatch")
+    if 'risk_review_assignment' in containment_evidence:
+        from risk_tier import risk_review_assignment_projection, _risk_json_hash
+        assigned = risk_review_assignment_projection(containment_evidence['risk_review_assignment'])
+        if _risk_json_hash(dispatch_plan.get('risk_review_assignment')) != _risk_json_hash(assigned):
+            raise ValueError('risk_review_assignment_mismatch')
+    elif 'risk_review_assignment' in dispatch_plan:
+        raise ValueError('risk_review_assignment_unbound')
+    if containment_evidence.get('source_review_contract') is not None:
+        from source_compliance import digest, validate_verdict
+        if digest(dispatch_plan.get('source_review_contract')) != digest(containment_evidence['source_review_contract']):
+            raise ValueError('source_review_private_binding_changed')
+        if final_verdict is not None:
+            validate_verdict(dispatch_plan, verdict)
+    suite_capture = containment_evidence.get('suite_capture')
+    if suite_capture is not None:
+        from suite_lanes import validate_capture, digest
+        record = validate_capture(suite_capture, candidate_revision=candidate_revision,
+            parent_root=_registered_main_capture_root(Path(suite_capture['source_root']), suite_capture['main_branch']))
+        if (digest(dispatch_plan.get('suite_selection')) != digest(record)
+                or dispatch_plan.get('suite_commands') != record['commands']
+                or dispatch_plan.get('verification_lane') != record['verification_lane']):
+            raise ValueError('suite_selection_binding_invalid')
+        if final_verdict is not None and (
+                digest(verdict.get('suite_selection')) != digest(record)
+                or verdict.get('verification_lane') != record['verification_lane']):
+            raise ValueError('suite_selection_binding_invalid')
+    elif 'suite_selection' in dispatch_plan or 'verification_lane' in dispatch_plan:
+        raise ValueError('suite_capture_required')
+    assessment = containment_evidence.get('risk_assessment')
+    if assessment is not None:
+        from risk_tier import _risk_json_hash, validate_committed_risk
+        if (not isinstance(dispatch_plan.get('risk_policy'), dict)
+            or _risk_json_hash(dispatch_plan['risk_policy']) != _risk_json_hash(
+                _public_risk_policy(assessment['policy'], dispatch_plan['head_commit']))
+            or assessment['context'].get('spec_id') != spec_id):
+            raise ValueError('risk_policy_assignment_mismatch')
+        context = assessment['context']
+        parent = _registered_main_capture_root(
+            Path(context.get('parent_root') or context['source_repository']), context['main_branch'])
+        validate_committed_risk(assessment, parent_root=parent, candidate_revision=candidate_revision)
+    elif 'risk_policy' in dispatch_plan:
+        raise ValueError('risk_policy_unbound')
+    retained_history = containment_evidence.get('retained_capture_history')
+    required_history = dispatch_plan.get('parent_capture_history_required', False)
+    if type(required_history) is not bool or required_history != (retained_history is not None):
+        raise ValueError('attestation_approval_mismatch: parent capture history binding missing')
+    if retained_history is not None and verdict.get('verdict') == 'pass':
+        _validate_retained_capture_history_binding(containment_evidence, retained_history,
+            spec_id=spec_id, candidate_revision=candidate_revision)
+    if 'attested_clauses' in dispatch_plan and not isinstance(dispatch_plan['attested_clauses'], dict):
+        raise ValueError('attestation_approval_mismatch: invalid public clause mapping')
+    capture = containment_evidence.get('attested_capture')
+    declaration = containment_evidence.get('attested_evidence_declaration')
+    if capture is not None or declaration is not None:
+        if not isinstance(capture, dict) or not isinstance(declaration, dict):
+            raise ValueError('attestation_approval_mismatch: missing private capture binding')
+        expected = attested_clause_map(declaration.get('entries', ()))
+        if not expected or dispatch_plan.get('attested_clauses') != expected:
+            raise ValueError('attestation_approval_mismatch: public clauses differ from parent evidence')
+        if 'verdict' in verdict:
+            validate_parent_attested_verdict(containment_evidence, verdict,
+                candidate_revision=candidate_revision, spec_id=spec_id, run_id=run_id)
+    elif dispatch_plan.get('attested_clauses') or (isinstance(verdict.get('acs'), list) and any(
+            isinstance(row, Mapping) and row.get('attested_clauses') not in (None, []) for row in verdict['acs'])):
+        raise ValueError('attestation_approval_mismatch: undeclared attestation')
     return identity
 
 
-@dataclass(frozen=True)
-class GitFootprint:
-    """A read-only snapshot of the worktree assigned to a verifier.
+try:
+    from nightshift_verification.native_context import GitFootprint
+except ImportError:  # Static-only standalone inspection; native calls require the bundle.
+    @dataclass(frozen=True)
+    class GitFootprint:
+        """A read-only snapshot of the worktree assigned to a verifier.
 
-    The caller supplies the worktree under test.  Deliberately accepting no
-    parent-checkout argument prevents a dirty coordinator checkout from
-    contaminating the verifier's footprint decision.
-    """
+        The caller supplies the worktree under test.  Deliberately accepting no
+        parent-checkout argument prevents a dirty coordinator checkout from
+        contaminating the verifier's footprint decision.
+        """
 
-    tree: str
-    porcelain: str
+        tree: str
+        porcelain: str
+
 
 
 def _force_add_tracked_paths(worktree: Path, paths: Iterable[str]) -> None:
@@ -460,47 +689,25 @@ def _force_add_tracked_paths(worktree: Path, paths: Iterable[str]) -> None:
 
 
 def _run_git(worktree: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(worktree), *args],
-        text=True,
-        capture_output=True,
-        check=False,
-        env=_git_environment(),
-    )
-    if result.returncode:
-        raise RuntimeError(result.stderr.strip() or f"git {' '.join(args)} failed")
-    return result.stdout
+    from nightshift_verification.native_context import _run_git as implementation
+    return implementation(worktree, *args)
 
 
 def _git_bytes(repository: Path, *args: str) -> bytes:
-    result = subprocess.run(
-        ["git", "-C", str(repository), *args], capture_output=True, check=False,
-        env=_git_environment(),
-    )
-    if result.returncode:
-        raise RuntimeError(
-            result.stderr.decode("utf-8", "replace").strip()
-            or f"git {' '.join(args)} failed"
-        )
-    return result.stdout
+    from nightshift_verification.native_context import _git_bytes as implementation
+    return implementation(repository, *args)
 
 
 def _git_environment(**extra: str) -> dict[str, str]:
     """Return a deterministic Git environment without ambient repository links."""
-    blocked = {
-        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE",
-    }
-    return {**{key: value for key, value in os.environ.items() if key not in blocked}, **extra}
+
+    from nightshift_verification.native_context import _git_environment as implementation
+    return implementation(**extra)
 
 
 def _normalise_repo_path(path: str) -> str:
-    normalised = path.replace("\\", "/")
-    while normalised.startswith("./"):
-        normalised = normalised[2:]
-    if not normalised or normalised.startswith("/") or ".." in Path(normalised).parts:
-        raise ValueError(f"unsafe repository path: {path!r}")
-    return normalised
+    from nightshift_verification.native_context import _normalise_repo_path as implementation
+    return implementation(path)
 
 
 def is_verifier_report_path(path: str, *, explicit: Iterable[str] = ()) -> bool:
@@ -725,6 +932,49 @@ def declared_external_inputs(spec_text: str) -> list[str]:
         item for item in spec_required_inputs(spec_text)
         if item.startswith(EXTERNAL_INPUT_PREFIX)
     ]
+
+
+def resolve_declared_attested_evidence(
+    source_repository: Path, *, baseline_ref: str, head_ref: str, spec_path: str | None,
+) -> dict[str, Any] | None:
+    """Compare the fourth declaration kind at exact committed verifier arms.
+
+    This records declaration identity only, never approval, capture validity or
+    permission to accept an attested clause. The parent retains this record.
+    """
+    if spec_path is None:
+        return None
+    import yaml
+    from spec_frontmatter import normalize_attested_evidence, attested_evidence_sha256, AttestedEvidenceError
+
+    relative = _normalise_repo_path(spec_path)
+    arms = {}
+    for label, ref in (("baseline", baseline_ref), ("head", head_ref)):
+        text = _blob_text_at_ref(source_repository, ref, relative) or ""
+        try:
+            fm = yaml.safe_load(_spec_frontmatter(text))
+        except yaml.YAMLError as error:
+            raise DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid',
+                                       'unreadable committed spec frontmatter') from error
+        if fm is None:
+            fm = {}
+        if not isinstance(fm, dict):
+            raise DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid',
+                                       'committed spec frontmatter must be a mapping')
+        arms[label] = (fm, text)
+    if arms['baseline'][0].get('attested_evidence', []) != arms['head'][0].get('attested_evidence', []):
+        raise DeclaredInputRefusal('attested_evidence', 'declaration_not_identical',
+            f'attested_evidence in {relative} differs between verifier arms; a candidate cannot change its own evidence declaration')
+    normalized = []
+    for fm, text in arms.values():
+        try:
+            normalized.append(normalize_attested_evidence(fm, text))
+        except AttestedEvidenceError as error:
+            raise DeclaredInputRefusal('attested_evidence', error.reason, error.detail) from error
+    if not normalized[1]:
+        return None
+    return {'spec_path': relative, 'declaration_sha256': attested_evidence_sha256(normalized[1]),
+            'entries': list(normalized[1])}
 
 
 def required_external_input_findings(frontmatter: Mapping[str, Any]) -> list[str]:
@@ -1029,8 +1279,12 @@ def _resolve_one_declaration(
             f"declared path {relative_path!r} is, or is reached through, a symlink",
         )
 
+    if _source_claim_is_live(root, absolute) is True:
+        raise _refuse(declaration, 'live_session',
+            'a process-proofed coordinator session holds an unexpired source claim')
+
     entries = _tracked_entries(root, "HEAD")
-    prefix = relative_path + "/"
+    prefix = '' if relative_path == '.' else relative_path + "/"
     members = {
         path: entry for path, entry in entries.items() if path.startswith(prefix)
     }
@@ -1075,6 +1329,9 @@ def _resolve_one_declaration(
     member_records: list[dict[str, Any]] = []
     running = total_bytes
     for path, (mode, object_id) in sorted(selected.items()):
+        if relative_path == '.' and (token in path.lower() or is_verifier_report_path(path, explicit=report_paths)):
+            raise _refuse(declaration, 'report_root',
+                'whole-repository selection contains withheld report or same-spec paths')
         if mode == "120000":
             raise _refuse(
                 declaration, "symlink_member" if kind == "directory" else "symlink",
@@ -1113,8 +1370,8 @@ def _resolve_one_declaration(
         "source_commit": commit,
         "source_path": relative_path,
         "kind": kind,
-        "object_id": _run_git(root, "rev-parse", f"HEAD:{relative_path}").strip(),
-        "projected_path": f"{namespace}/{relative_path}",
+        "object_id": _run_git(root, "rev-parse", 'HEAD^{tree}' if relative_path == '.' else f"HEAD:{relative_path}").strip(),
+        "projected_path": namespace if relative_path == '.' else f"{namespace}/{relative_path}",
         "byte_count": sum(member["byte_count"] for member in member_records),
         "handling": "admitted",
     }
@@ -1844,6 +2101,746 @@ def check_projected_evidence(
     )
 
 
+def _source_claim_is_live(repository: Path, selected: Path) -> bool | None:
+    """Read existing coordinator claims and verify PID plus process start time.
+
+    None means ownership could not be established, never a live-session waiver.
+    An active label, recent heartbeat or PID alone is insufficient. This adapter
+    creates no coordinator state and does not acquire or renew a claim.
+    """
+    import sqlite3
+    from urllib.parse import quote
+    root = repository.resolve()
+    selected = Path(os.path.abspath(selected))
+    if not selected.is_relative_to(root):
+        return None
+    database = os.environ.get('AGENT_CHAT_LOCAL_COORDINATOR_DB') or str(
+        Path.home() / '.agent-chat-mcp/local-coordinator.db')
+    escaped = str(root).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '/%'
+    try:
+        connection = sqlite3.connect('file:' + quote(str(Path(database).absolute())) + '?mode=ro',
+                                     uri=True, timeout=0.2)
+        try:
+            rows = connection.execute(
+                "SELECT c.canonical_path,c.expires_at,s.status,s.ended_at,"
+                "s.harness_pid,s.harness_started_at FROM local_path_claims c "
+                "JOIN local_sessions s ON s.session_id=c.session_id "
+                "WHERE c.canonical_path=? OR c.canonical_path LIKE ? ESCAPE '\\'",
+                (str(root), escaped)).fetchmany(257)
+        finally:
+            connection.close()
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+    if len(rows) > 256:
+        return None  # bounded inspection cannot establish ownership
+    now = datetime.now(timezone.utc)
+    selected_directory = selected.is_dir()
+    candidates: dict[int, set[str]] = {}
+    for path, expires_at, status, ended_at, pid, started_at in rows:
+        if (not isinstance(path, str) or not Path(path).is_absolute()
+                or status == 'ended' or ended_at is not None
+                or type(pid) is not int or pid <= 0
+                or not isinstance(started_at, str) or not started_at.strip()):
+            continue
+        claimed = Path(path)
+        if not claimed.is_relative_to(root):
+            continue
+        # A parent claim covers the selected member; a child claim covers part
+        # of a selected directory. Sibling claims do not own this source.
+        if not (selected.is_relative_to(claimed) or (selected_directory and claimed.is_relative_to(selected))):
+            continue
+        expiry = _parse_iso(expires_at)
+        if expiry is None or expiry.tzinfo is None or expiry <= now:
+            continue
+        candidates.setdefault(pid, set()).add(' '.join(started_at.split()))
+    if not candidates:
+        return False
+    try:
+        process = subprocess.run(['ps', '-p', ','.join(str(pid) for pid in sorted(candidates)),
+            '-o', 'pid=', '-o', 'lstart=', '-o', 'stat='], capture_output=True,
+            text=True, check=False, timeout=2, env={**os.environ, 'LC_ALL': 'C'})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if process.returncode != 0:
+        return False
+    for line in process.stdout.splitlines():
+        fields = line.split()
+        if (len(fields) == 7 and fields[0].isdigit()
+                and not fields[-1].startswith(('Z', 'X'))
+                and ' '.join(fields[1:6]) in candidates.get(int(fields[0]), set())):
+            return True
+    return False
+
+
+def _attested_source_identity(path: Path, *, repository_root: bool = False) -> dict[str, str]:
+    """Hash reachable file/link/directory state without following directory links."""
+    import stat
+
+    def node(item: Path):
+        mode = item.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            return ['symlink', os.readlink(item)]
+        if stat.S_ISREG(mode):
+            digest = hashlib.sha256()
+            with item.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            return ['file', digest.hexdigest()]
+        if stat.S_ISDIR(mode):
+            return ['directory']
+        raise OSError('unsupported source type')
+
+    first = node(path)
+    if first[0] == 'file':
+        return {'sha256': first[1]}
+    records = [['.', *first]]
+    if first[0] == 'directory':
+        def fail(error):
+            raise error
+        for directory, directories, files in os.walk(path, followlinks=False, onerror=fail):
+            if repository_root and Path(directory) == path:
+                directories[:] = [name for name in directories if name != '.git']
+                files[:] = [name for name in files if name != '.git']
+            directories.sort()
+            for name in sorted(directories + files):
+                item = Path(directory) / name
+                records.append([item.relative_to(path).as_posix(), *node(item)])
+    payload = json.dumps(sorted(records), separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    return {'sha256': hashlib.sha256(payload).hexdigest()}
+
+
+def _host_source_is_outside_git(target: Path) -> bool | None:
+    """Qualify host-only state using the resolved source and Git discovery.
+
+    An unreadable path, broken Git marker or failed discovery is unknown. A
+    successful bare/worktree discovery is never host-only, even when the caller
+    bound a directory below the repository or supplied ambient discovery limits.
+    """
+    try:
+        resolved = target.resolve(strict=True)
+        directory = resolved if resolved.is_dir() else resolved.parent
+        for parent in (directory, *directory.parents):
+            try:
+                (parent / '.git').lstat()
+            except FileNotFoundError:
+                continue
+            else:
+                return False
+        result = subprocess.run(['git', '-C', str(directory), 'rev-parse', '--absolute-git-dir'],
+            capture_output=True, text=True, check=False, timeout=2,
+            env=_git_environment(LC_ALL='C', GIT_CEILING_DIRECTORIES='',
+                                 GIT_DISCOVERY_ACROSS_FILESYSTEM='1'))
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0 and result.stdout.strip():
+        return False
+    if result.returncode != 0 and result.stderr.strip().startswith('fatal: not a git repository'):
+        return True
+    return None
+
+
+def _validate_attested_source_anchor(source_id: str, source_root: Path, source_path: str,
+                                    project_root: Path) -> None:
+    """Bind a portable anchored name before any source read, using path_vars.
+
+    The parent chooses the explicit project root. Normal capture/validation use
+    the same trusted main root; standalone probes use their subject root.
+    Identifiers without anchors retain their exact private binding semantics.
+    """
+    from spec_frontmatter import attested_source_is_portable
+    if not attested_source_is_portable(source_id):
+        raise DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid',
+            'source must be a portable identifier or supported anchored path')
+    if not source_id.startswith('{{'):
+        return
+    try:
+        if path_vars is None:
+            raise ValueError('path resolver unavailable')
+        expanded = path_vars.resolve(source_id, Path(project_root).resolve(), mode='execute')
+        if '{{' in expanded or not Path(expanded).is_absolute():
+            raise ValueError('unresolved source anchor')
+        relative = '.' if source_path == '.' else _normalise_repo_path(source_path)
+        bound = Path(source_root).resolve() / relative
+        if bound.resolve() != Path(expanded).resolve():
+            raise ValueError('binding does not match source anchor')
+    except Exception as error:
+        raise DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid',
+            'anchored source must resolve to its exact private parent binding') from error
+
+
+def probe_projection(
+    source_repository: Path, *, source_id: str, source_root: Path, source_path: str,
+    baseline_ref: str, head_ref: str, spec_path: str | None, spec_id: str,
+    report_paths: Iterable[str] = (), preflight_proof_sha256: str | None = None,
+    anchor_root: Path | None = None,
+) -> dict[str, Any]:
+    """Observe the three real projection routes without creating a surface.
+
+    Host bindings are private call arguments, never emitted. A route observation
+    is not attestation approval, source ownership proof or capture validation.
+    JSON projection availability uses the actual arm-identical spec declaration;
+    missing selectors are reported rather than invented from authored content.
+    """
+    from spec_frontmatter import ATTESTATION_REASONS, _attested_relative_path
+    relative = '.' if source_path == '.' else _normalise_repo_path(source_path)
+    if relative != '.' and not _attested_relative_path(relative):
+        raise ValueError('source path must be repository-relative')
+    subject = source_repository.resolve()
+    root = source_root.resolve()
+    _validate_attested_source_anchor(source_id, root, relative, anchor_root or subject)
+    target = root / relative
+    # A private binding may name a directory inside or above the repository.
+    # Probe the actual available route rather than manufacture a refusal by
+    # passing that arbitrary directory as the external repository root.
+    try:
+        discovered = Path(_run_git(target if target.is_dir() else target.parent,
+                                   'rev-parse', '--show-toplevel').strip()).resolve()
+    except Exception:
+        discovered = None
+    if discovered is not None and target.is_relative_to(discovered):
+        root = discovered
+        relative = target.relative_to(root).as_posix()
+        if relative != '.' and not _attested_relative_path(relative):
+            raise ValueError('source must identify a contained repository member or its root')
+    reports = tuple(report_paths)
+    routes = []
+    identity: dict[str, str] = {}
+    # Observe mutable directory/file bytes as well as committed provenance.
+    parts = PurePosixPath(relative).parts
+    symlink_parent = any((root.joinpath(*parts[:index])).is_symlink() for index in range(1, len(parts)))
+    if not symlink_parent:
+        try:
+            identity.update(_attested_source_identity(target, repository_root=(discovered is not None and target == discovered)))
+        except OSError:
+            pass  # capture admission must separately qualify unreachable sources
+    try:
+        identity['head'] = _run_git(root, 'rev-parse', '--verify', 'HEAD^{commit}').strip()
+        identity['blob'] = _run_git(root, 'rev-parse', '--verify',
+            'HEAD^{tree}' if relative == '.' else 'HEAD:' + relative).strip()
+    except Exception:
+        pass  # no fabricated HEAD/blob for an untracked or non-repository source
+    external_reason = None
+    try:
+        _resolve_one_declaration(f'{EXTERNAL_INPUT_PREFIX}{root}{EXTERNAL_INPUT_SEPARATOR}{relative}',
+            spec_id=spec_id, report_paths=reports, total_bytes=0, project_root=subject)
+        routes.append({'route': 'external-evidence', 'admitted': True, 'reason': None})
+    except DeclaredInputRefusal as error:
+        external_reason = error.reason
+        routes.append({'route': 'external-evidence', 'admitted': False, 'reason': error.reason})
+    # Use the retained-proof reader even when the source is outside the project;
+    # its containment check then supplies the real refusal.
+    retained = target.relative_to(subject).as_posix() if target.is_relative_to(subject) else str(target)
+    _, proof, _ = resolve_preflight_proof(subject, [PREFLIGHT_PROOF_PREFIX + retained],
+                                          reference_sha256=preflight_proof_sha256)
+    routes.append({'route': 'preflight-proof', 'admitted': proof['retrieval'] == 'ok',
+                   'reason': None if proof['retrieval'] == 'ok' else proof['retrieval']})
+    projection_reason = 'source_not_declared'
+    projection_admitted = False
+    try:
+        report_objects = {label: _tracked_report_objects(subject, ref, report_paths=reports)
+                          for label, ref in (('baseline', baseline_ref), ('head', head_ref))}
+        same_reports = same_spec_report_exclusions(subject, spec_id=spec_id, report_objects=report_objects)
+        same_metrics = same_spec_report_exclusions(subject, spec_id=spec_id,
+            report_objects={label: _tracked_metrics_objects(subject, ref)
+                            for label, ref in (('baseline', baseline_ref), ('head', head_ref))})
+        withheld = _withheld_report_paths(reports, report_objects['baseline'], report_objects['head'],
+                                           same_reports, same_metrics)
+        projection = resolve_evidence_projection(subject, baseline_ref=baseline_ref,
+            head_ref=head_ref, spec_path=spec_path, withheld_paths=lambda: withheld)
+        if projection is not None and root == subject:
+            entry = next((row for row in projection[0]['entries'] if row['path'] == relative), None)
+            if entry is not None:
+                projection_admitted = entry['retrieval'] == 'ok'
+                projection_reason = None if projection_admitted else entry['retrieval']
+    except DeclaredInputRefusal as error:
+        projection_reason = error.reason
+    routes.append({'route': 'verifier_evidence_projection', 'admitted': projection_admitted,
+                   'reason': projection_reason})
+    admitted = any(row['admitted'] for row in routes)
+    reason = None if admitted or external_reason not in ATTESTATION_REASONS else external_reason
+    if not admitted and external_reason == 'not_a_git_repository':
+        declaration = resolve_declared_attested_evidence(subject, baseline_ref=baseline_ref,
+            head_ref=head_ref, spec_path=spec_path)
+        requested = {row['reason'] for row in declaration['entries'] if row['source'] == source_id} if declaration else set()
+        if requested == {'host_only_state'} and _host_source_is_outside_git(target) is True:
+            reason = 'host_only_state'
+    tool = Path(__file__)
+    return {'schema_version': 1, 'source': source_id, 'source_identity': identity,
+            'tool_version': 'verification_report.py:sha256:' + hashlib.sha256(tool.read_bytes()).hexdigest(),
+            'routes': routes, 'admitted': admitted,
+            'reason': reason}
+
+
+def attested_artifact_is_test_evidence(body: bytes) -> bool:
+    """Recognize native/structured test results by content, including wrappers.
+
+    A negative classification is not capture validity or proof of independence.
+    Native text uses the same parsers as verifier sample assembly. Structured
+    signatures include malformed samples: corrupting counts cannot make a test
+    result eligible for attestation.
+    """
+    try:
+        xml_root = ET.fromstring(body)
+    except (ET.ParseError, LookupError, ValueError):
+        pass
+    else:
+        if xml_root.tag.rsplit('}', 1)[-1] in ('testsuite', 'testsuites'):
+            return True
+    encoding = 'utf-16' if body.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
+    text = body.decode(encoding, errors='replace')
+    try:
+        pending = [json.loads(text)]
+    except (ValueError, RecursionError):
+        pending = [text]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if {'executed', 'failing', 'failed', 'passed', 'skipped'} <= value.keys():
+                return True
+            checks = value.get('checks')
+            commands = checks.get('commands') if isinstance(checks, dict) else None
+            declared = commands.get('test') if isinstance(commands, dict) else None
+            projected = value.get('declared_test')
+            if any(isinstance(result, dict) and {'exit', 'exit_code', 'skipped'}.intersection(result)
+                   for result in (declared, projected)):
+                return True  # raw/sanitized preflight test outcomes cannot be laundered through a capture hash
+            if {'nodeid', 'outcome'} <= value.keys():
+                return True
+            summary = value.get('summary')
+            if (isinstance(value.get('tests'), list) and isinstance(summary, dict)
+                    and {'total', 'passed', 'failed', 'error', 'skipped', 'collected'}.intersection(summary)):
+                return True
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str):
+            stripped = value.lstrip()
+            if stripped.startswith(('{', '[')):
+                try:
+                    nested = json.loads(value)
+                except (ValueError, RecursionError):
+                    pass
+                else:
+                    if isinstance(nested, (dict, list)):
+                        pending.append(nested)
+            if re.match(r'(?:<\?xml[^>]*>\s*)?<(?:[\w-]+:)?testsuites?\b', stripped):
+                return True
+            try:
+                parse_raw_sample(value)
+                return True
+            except (VerdictAssemblyError, LookupError, ValueError):
+                # Invalid native output remains test evidence when its native
+                # runner signature is present. It cannot earn a waiver by
+                # deleting a failure name or introducing contradictory totals.
+                if ((_PYTEST_COUNT_RE.search(value) and re.search(r'\bin\s+[0-9.]+s\b', value))
+                        or _UNITTEST_RAN_RE.search(value)
+                        or _XCODE_SUMMARY_RE.search(value) or _XCODE_CASE_RE.search(value)):
+                    return True
+    return False
+
+
+def capture_attested_evidence(source_repository: Path, *, baseline_ref: str, head_ref: str,
+    spec_path: str, spec_id: str, declaration_sha256: str, context: Mapping[str, Any],
+    capturing_actor: str, main_branch: str = 'main', report_paths: Iterable[str] = ()) -> dict[str, Any]:
+    """Create parent captures from actual probes; neither approve nor accept them.
+
+    Capture time comes from this process. The retained declaration and current
+    main must agree, and the source checkout itself must be main. Subsequent
+    approval and heartbeat/dispatch gates still enforce exact bytes and ordering.
+    """
+    from spec_artifacts import publish_attested_capture, reports_root_for_spec_path
+    import yaml
+
+    def refuse(reason, detail):
+        raise DeclaredInputRefusal('attested_evidence', reason, detail)
+
+    parent = Path(source_repository).resolve()
+    spec_id = normalise_spec_identity(spec_id)
+    if (not isinstance(context, Mapping) or set(context) != {'parent_root', 'source_bindings'}
+            or not isinstance(context['parent_root'], (str, Path))
+            or not Path(context['parent_root']).is_absolute()
+            or Path(context['parent_root']).resolve() != parent
+            or not isinstance(capturing_actor, str)
+            or not re.fullmatch(r'parent:\S[^\r\n|]*', capturing_actor)):
+        refuse('attestation_approval_mismatch', 'capture requires this main checkout and a parent actor')
+    if (_run_git(parent, 'rev-parse', '--show-toplevel').strip() != str(parent)
+            or _run_git(parent, 'symbolic-ref', '--quiet', '--short', 'HEAD').strip() != main_branch):
+        refuse('attestation_approval_mismatch', 'capture must run in the repository main checkout')
+    declaration = resolve_declared_attested_evidence(parent, baseline_ref=baseline_ref,
+        head_ref=head_ref, spec_path=spec_path)
+    if (declaration is None or declaration['declaration_sha256'] != declaration_sha256
+            or resolve_declared_attested_evidence(parent, baseline_ref=main_branch,
+                head_ref=main_branch, spec_path=spec_path) != declaration):
+        refuse('attestation_approval_mismatch', 'reviewed declaration must match both arms and current main')
+    for ref in (baseline_ref, head_ref, main_branch):
+        metadata = yaml.safe_load(_spec_frontmatter(_blob_text_at_ref(parent, ref, declaration['spec_path']) or ''))
+        if not isinstance(metadata, dict) or metadata.get('id') != spec_id:
+            refuse('attestation_approval_mismatch', 'capture belongs to a different committed spec')
+    spec_coordinate = _contained_retained_path(parent, declaration['spec_path'])
+    if spec_coordinate is None:
+        refuse('attestation_declaration_invalid', 'parent spec cannot traverse symlinks')
+    reports = reports_root_for_spec_path(spec_coordinate[1])
+    if _contained_retained_path(parent, reports.relative_to(parent).as_posix()) is None:
+        refuse('attestation_declaration_invalid', 'capture history cannot traverse symlinks')
+    entries = declaration['entries']
+    bindings = context['source_bindings']
+    if not isinstance(bindings, Mapping) or set(bindings) != {row['source'] for row in entries}:
+        refuse('attestation_declaration_invalid', 'capture bindings must cover exactly the declared sources')
+    observations = {}
+    report_paths = tuple(report_paths)
+    for identifier, binding in bindings.items():
+        if (not isinstance(binding, Mapping) or not {'root', 'path'} <= set(binding)
+                or set(binding) - {'root', 'path', 'preflight_proof_sha256'}
+                or not isinstance(binding['root'], (str, Path)) or not Path(binding['root']).is_absolute()
+                or not isinstance(binding['path'], str)
+                or (binding.get('preflight_proof_sha256') is not None and
+                    (not isinstance(binding['preflight_proof_sha256'], str)
+                     or not re.fullmatch(r'[0-9a-f]{64}', binding['preflight_proof_sha256'])))):
+            refuse('attestation_declaration_invalid', 'invalid private source binding')
+        _validate_attested_source_anchor(identifier, Path(binding['root']), binding['path'], parent)
+        source = _contained_retained_path(Path(binding['root']), binding['path'])
+        if source is not None and source[1].is_file() and attested_artifact_is_test_evidence(source[1].read_bytes()):
+            refuse('attested_test_evidence', 'test-result source cannot become an attested capture')
+        probe = probe_projection(parent, source_id=identifier, source_root=Path(binding['root']),
+            source_path=binding['path'], baseline_ref=baseline_ref, head_ref=head_ref,
+            spec_path=spec_path, spec_id=spec_id, report_paths=report_paths,
+            preflight_proof_sha256=binding.get('preflight_proof_sha256'), anchor_root=parent)
+        if probe['admitted']:
+            refuse('projectable_source', 'a projection route admits the source')
+        if {row['reason'] for row in entries if row['source'] == identifier} != {probe['reason']}:
+            refuse('attestation_drift', 'observed reason differs from the declared capture reason')
+        if 'sha256' not in probe['source_identity']:
+            refuse('attestation_drift', 'a new capture requires reachable source bytes')
+        observations[identifier] = {'identifier': identifier,
+            'identity': {'sha256': probe['source_identity']['sha256']},
+            'capture_command': 'verification_report.py capture-attested-evidence',
+            'captured_at': _iso(utc_now()), 'capturing_actor': capturing_actor, 'probe': probe}
+    # Read/probe every source before publishing any artifact. A partial publish
+    # failure still cannot create approval or pass the later all-artifact gate.
+    publications = []
+    for artifact in sorted({row['artifact'] for row in entries}):
+        identifiers = sorted({row['source'] for row in entries if row['artifact'] == artifact})
+        capture = {'schema_version': 1, 'kind': 'attested_evidence_capture', 'spec_id': spec_id,
+            'declaration_sha256': declaration_sha256, 'sources': [observations[key] for key in identifiers]}
+        body = (json.dumps(capture, sort_keys=True, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+        publications.append(publish_attested_capture(parent, reports, spec_id,
+            artifact=artifact, body=body, actor=capturing_actor))
+    return {'declaration_sha256': declaration_sha256,
+        'capture_sha256': {record['artifact']: record['sha256'] for record in publications},
+        'publications': publications, 'approved': False}
+
+
+def validate_attested_captures(
+    source_repository: Path, *, baseline_ref: str, head_ref: str, spec_path: str | None,
+    spec_id: str, capture_root: Path, approval_root: Path, source_bindings: Mapping[str, Any],
+    worker_done_at: str, dispatch_at: str, report_paths: Iterable[str] = (),
+) -> dict[str, Any] | None:
+    """Validate parent-owned captures using actual source reads and fresh probes.
+
+    The parent chooses immutable approval/capture roots and private source bindings;
+    completion/dispatch timestamps must come from its real heartbeat/launch path.
+    This helper neither authenticates that caller nor accepts a verdict. Normal
+    dispatch and final verdict wiring must retain those premises.
+    """
+    from spec_artifacts import find_attested_evidence_approval, ArtifactError
+    declaration = resolve_declared_attested_evidence(source_repository,
+        baseline_ref=baseline_ref, head_ref=head_ref, spec_path=spec_path)
+    if declaration is None:
+        return None
+    report_paths = tuple(report_paths)
+
+    def refuse(reason, detail):
+        raise DeclaredInputRefusal('attested_evidence', reason, detail)
+
+    import yaml
+    for ref in (baseline_ref, head_ref):
+        metadata = yaml.safe_load(_spec_frontmatter(
+            _blob_text_at_ref(source_repository, ref, declaration['spec_path']) or ''))
+        if not isinstance(metadata, dict) or metadata.get('id') != spec_id:
+            refuse('attestation_approval_mismatch', 'capture approval belongs to a different committed spec')
+
+    def utc_stamp(value):
+        parsed = _parse_iso(value)
+        if parsed is None or parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+            refuse('attestation_order_violation', 'explicit UTC capture/completion/dispatch timestamps required')
+        return parsed
+
+    done, launched = utc_stamp(worker_done_at), utc_stamp(dispatch_at)
+    if done > launched:
+        refuse('attestation_order_violation', 'worker completion cannot be later than dispatch')
+    try:
+        approval = find_attested_evidence_approval(approval_root, spec_id, declaration['declaration_sha256'])
+    except ArtifactError as error:
+        raise DeclaredInputRefusal('attested_evidence', 'attestation_approval_mismatch', 'exact parent approval unavailable') from error
+    rows = declaration['entries']
+    expected_artifacts = {row['artifact'] for row in rows}
+    if set(approval['capture_sha256']) != expected_artifacts:
+        refuse('attestation_approval_mismatch', 'owner approval must pin every exact capture artifact')
+    if (not isinstance(source_bindings, Mapping)
+            or set(source_bindings) != {row['source'] for row in rows}):
+        refuse('attestation_declaration_invalid', 'parent source bindings must cover exactly the declared sources')
+    result = {'declaration_sha256': declaration['declaration_sha256'], 'capture_sha256': {}, 'sources': []}
+    for artifact in sorted(expected_artifacts):
+        contained = _contained_retained_path(capture_root, artifact)
+        try:
+            if contained is None or not contained[1].is_file():
+                raise OSError('capture unavailable')
+            body = contained[1].read_bytes()
+        except OSError as error:
+            raise DeclaredInputRefusal('attested_evidence', 'attestation_drift', 'approved capture unavailable') from error
+        digest = hashlib.sha256(body).hexdigest()
+        if digest != approval['capture_sha256'][artifact]:
+            refuse('attestation_approval_mismatch', 'capture bytes changed; explicit reapproval required')
+        candidate_capture = _git_blob_or_none(source_repository, head_ref, artifact)
+        if candidate_capture is not None and hashlib.sha256(candidate_capture).hexdigest() != digest:
+            refuse('attestation_approval_mismatch', 'candidate capture differs from the approved parent artifact')
+        if attested_artifact_is_test_evidence(body):
+            refuse('attested_test_evidence', 'test-result capture cannot be attested')
+        try:
+            capture = json.loads(body, object_pairs_hook=_unique_json_object)
+        except (ValueError, UnicodeError, RecursionError) as error:
+            raise DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid', 'capture must be unambiguous JSON') from error
+        if (not isinstance(capture, dict) or set(capture) != {'schema_version', 'kind', 'spec_id', 'declaration_sha256', 'sources'}
+                or type(capture.get('schema_version')) is not int or capture['schema_version'] != 1
+                or capture.get('kind') != 'attested_evidence_capture' or capture.get('spec_id') != spec_id
+                or capture.get('declaration_sha256') != declaration['declaration_sha256']
+                or not isinstance(capture.get('sources'), list)):
+            refuse('attestation_declaration_invalid', 'capture envelope does not match the declaration')
+        expected_sources = {row['source'] for row in rows if row['artifact'] == artifact}
+        seen = set()
+        for source in capture['sources']:
+            if (not isinstance(source, dict) or set(source) != {'identifier', 'identity', 'capture_command', 'captured_at', 'capturing_actor', 'probe'}
+                    or not isinstance(source.get('identifier'), str) or source['identifier'] not in expected_sources
+                    or source['identifier'] in seen
+                    or any(not isinstance(source.get(key), str) or not source[key].strip()
+                           or any(c in source[key] for c in '\r\n\0') for key in ('capture_command', 'capturing_actor'))
+                    or not re.fullmatch(r'parent:\S[^\r\n|]*', source['capturing_actor'])):
+                refuse('attestation_declaration_invalid', 'capture source/provenance fields are invalid')
+            identifier = source['identifier']
+            seen.add(identifier)
+            captured = utc_stamp(source['captured_at'])
+            if not captured < done or not captured < launched:
+                refuse('attestation_order_violation', 'capture must precede worker completion and verifier dispatch')
+            identity = source['identity']
+            if (not isinstance(identity, dict) or set(identity) not in ({'sha256'}, {'head', 'blob'})
+                    or any(not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}' if key == 'sha256' else r'[0-9a-f]{40}|[0-9a-f]{64}', value)
+                           for key, value in identity.items())):
+                refuse('attestation_declaration_invalid', 'capture must bind SHA-256 or HEAD and blob')
+            recorded = source['probe']
+            if (not isinstance(recorded, dict) or set(recorded) != {'schema_version', 'source', 'source_identity', 'tool_version', 'routes', 'admitted', 'reason'}
+                    or type(recorded.get('schema_version')) is not int or recorded['schema_version'] != 1
+                    or recorded.get('source') != identifier or type(recorded.get('admitted')) is not bool
+                    or (recorded.get('reason') is not None and not isinstance(recorded['reason'], str))
+                    or not isinstance(recorded.get('source_identity'), dict)
+                    or any(recorded['source_identity'].get(key) != value for key, value in identity.items())
+                    or not isinstance(recorded.get('routes'), list) or len(recorded['routes']) != 3):
+                refuse('attestation_declaration_invalid', 'capture probe identity is invalid')
+            route_names = ('external-evidence', 'preflight-proof', 'verifier_evidence_projection')
+            for route, name in zip(recorded['routes'], route_names):
+                if (not isinstance(route, dict) or set(route) != {'route', 'admitted', 'reason'}
+                        or route.get('route') != name or type(route.get('admitted')) is not bool
+                        or (route['reason'] is not None and not isinstance(route['reason'], str))):
+                    refuse('attestation_declaration_invalid', 'capture must retain all three probe observations')
+            if recorded['admitted'] != any(route['admitted'] for route in recorded['routes']):
+                refuse('attestation_declaration_invalid', 'capture probe contradicts its routes')
+            binding = source_bindings[identifier]
+            if (not isinstance(binding, Mapping) or not {'root', 'path'} <= set(binding)
+                    or not set(binding) <= {'root', 'path', 'preflight_proof_sha256'}
+                    or not isinstance(binding['root'], (str, Path)) or not Path(binding['root']).is_absolute()
+                    or not isinstance(binding['path'], str)
+                    or (binding.get('preflight_proof_sha256') is not None and
+                        (not isinstance(binding['preflight_proof_sha256'], str)
+                         or not re.fullmatch(r'[0-9a-f]{64}', binding['preflight_proof_sha256'])))):
+                refuse('attestation_declaration_invalid', 'invalid private parent source binding')
+            _validate_attested_source_anchor(identifier, Path(binding['root']), binding['path'], capture_root)
+            source_file = _contained_retained_path(Path(binding['root']), binding['path'])
+            if source_file is not None and source_file[1].is_file():
+                try:
+                    source_body = source_file[1].read_bytes()
+                except OSError:
+                    pass  # the fresh probe below must record unavailable drift
+                else:
+                    if attested_artifact_is_test_evidence(source_body):
+                        refuse('attested_test_evidence', 'a capture hash cannot hide native test-result source bytes')
+            current = probe_projection(source_repository, source_id=identifier,
+                source_root=Path(binding['root']), source_path=binding['path'],
+                baseline_ref=baseline_ref, head_ref=head_ref, spec_path=spec_path, spec_id=spec_id,
+                report_paths=report_paths, preflight_proof_sha256=binding.get('preflight_proof_sha256'),
+                anchor_root=capture_root)
+            if recorded['admitted'] or current['admitted']:
+                refuse('projectable_source', 'a projection route admits the source')
+            if recorded['tool_version'] != current['tool_version']:
+                refuse('attestation_drift', 'probe tool changed; recapture and reapproval required')
+            reasons = {row['reason'] for row in rows if row['source'] == identifier}
+            if len(reasons) != 1 or recorded['reason'] not in reasons:
+                refuse('attestation_declaration_invalid', 'capture probe reason does not match the declaration')
+            unreachable = 'sha256' not in current['source_identity']
+            if unreachable:
+                if identifier not in approval['unreachable_sources']:
+                    refuse('attestation_drift', 'drift_unverifiable requires explicit owner acknowledgement')
+            elif (current['reason'] != recorded['reason']
+                    or any(current['source_identity'].get(key) != value for key, value in identity.items())):
+                refuse('attestation_drift', 'source bytes or probe reason changed; recapture and reapproval required')
+            result['sources'].append({'identifier': identifier, 'drift_unverifiable': unreachable})
+        if seen != expected_sources:
+            refuse('attestation_declaration_invalid', 'capture omits declared sources')
+        result['capture_sha256'][artifact] = digest
+    return result
+
+
+def attested_clause_map(entries: Iterable[Mapping[str, Any]]) -> dict[str, list[str]]:
+    """Public clause text only; multiple source proofs do not duplicate a clause."""
+    if entries is None or isinstance(entries, (str, bytes, Mapping)):
+        raise ValueError('attestation_approval_mismatch: clause entries must be a sequence')
+    clauses = {}
+    for row in entries:
+        if (not isinstance(row, Mapping) or not isinstance(row.get('ac'), str)
+                or not isinstance(row.get('clause'), str) or not row['clause'].strip()):
+            raise ValueError('attestation_approval_mismatch: malformed clause declaration')
+        values = clauses.setdefault(row['ac'], [])
+        if row['clause'] not in values:
+            values.append(row['clause'])
+    return clauses
+
+
+def validate_attested_verdict_rows(spec_text: str, verdict: Mapping[str, Any],
+                                   expected: Mapping[str, list[str]] | None) -> None:
+    """Check disclosure and a structural per-AC floor, never invent a verifier pass.
+
+    The verifier's status/evidence must judge the independent remainder. Lexical
+    substance excludes identity/relation/status labels; this is not a semantic
+    proof that an arbitrary claim can be judged independently.
+    """
+    from spec_frontmatter import attested_ac_texts
+    rows = verdict.get('acs')
+    if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
+        raise ValueError('attestation_approval_mismatch: per-AC records required')
+    if not expected:
+        if any(row.get('attested_clauses') not in (None, []) for row in rows):
+            raise ValueError('attestation_approval_mismatch: undeclared attested clauses')
+        return
+    acs = attested_ac_texts(spec_text)
+    if (not isinstance(expected, Mapping) or not set(expected) <= set(acs)
+            or any(not isinstance(value, list) or not value or any(not isinstance(text, str) or not text for text in value)
+                   or len(value) != len(set(value)) for value in expected.values())):
+        raise ValueError('attestation_approval_mismatch: invalid approved clause partition')
+    seen = set()
+    labels = {'ac', 'and', 'or', 'the', 'an', 'is', 'are', 'was', 'were', 'be', 'been',
+              'of', 'to', 'in', 'on', 'for', 'with', 'by', 'as', 'it', 'its', 'this', 'that',
+              'true', 'false', 'pass', 'passed', 'fail', 'failed', 'ok', 'done', 'verified',
+              'independent', 'independently', 'clause', 'evidence'}
+    for row in rows:
+        ac = row.get('id')
+        if not isinstance(ac, str) or ac not in acs or ac in seen:
+            raise ValueError('attestation_approval_mismatch: duplicate or unknown AC')
+        seen.add(ac)
+        stated = row.get('attested_clauses')
+        approved = expected.get(ac, [])
+        if (not isinstance(stated, list) or any(not isinstance(text, str) for text in stated)
+                or len(stated) != len(set(stated)) or sorted(stated) != sorted(approved)):
+            raise ValueError('attestation_approval_mismatch: per-AC clauses must match the exact approved text')
+        original = acs[ac]
+        covered = set()
+        for clause in approved:
+            if clause not in original:
+                raise ValueError('attestation_approval_mismatch: clause is absent from the assigned AC')
+            offset = original.find(clause)
+            while offset >= 0:
+                covered.update(range(offset, offset + len(clause)))
+                offset = original.find(clause, offset + 1)
+        remainder = ''.join(' ' if offset in covered else character for offset, character in enumerate(original))
+        remainder = re.sub(r'^\s*[-*]\s+\[[ xX]\]\s*(?:\*\*)?AC[1-9][0-9]*', '', remainder)
+        remainder = re.sub(r'\b(?:AC|R)[1-9][0-9]*\b', '', remainder)
+        substantive = [word for word in re.findall(r'[^\W\d_]{2,}', remainder, re.UNICODE)
+                       if word.lower() not in labels]
+        if verdict.get('verdict') == 'pass' and (not substantive or row.get('status') != 'pass'
+                or not isinstance(row.get('evidence'), str) or not row['evidence'].strip()):
+            raise ValueError('no_independent_clause: every AC needs a substantive independent remainder that passed')
+    if seen != set(acs):
+        raise ValueError('attestation_approval_mismatch: every AC must be covered')
+
+
+def validate_parent_attested_verdict(evidence: Mapping[str, Any], verdict: Mapping[str, Any], *,
+    candidate_revision: str, spec_id: str, run_id: str) -> dict[str, Any] | None:
+    """Fresh parent checks; public declaration text never substitutes for capture authority."""
+    capture = evidence.get('attested_capture')
+    declaration = evidence.get('attested_evidence_declaration')
+    if capture is None and declaration is None:
+        validate_attested_verdict_rows('', verdict, None)
+        return None
+    try:
+        parent = Path(capture['context']['parent_root'])
+        if capture['source_head'] != candidate_revision:
+            raise ValueError('attestation_approval_mismatch: capture candidate changed')
+        expected = attested_clause_map(declaration['entries'])
+        spec_text = _blob_text_at_ref(parent, candidate_revision, declaration['spec_path']) or ''
+        validate_attested_verdict_rows(spec_text, verdict, expected)
+        if verdict.get('verdict') != 'pass':
+            return None
+        fresh = _prepare_attested_capture_context(parent, baseline_ref=capture['source_baseline'],
+            head_ref=candidate_revision, spec_path=declaration['spec_path'], spec_id=spec_id, run_id=run_id,
+            report_paths=evidence['explicit_report_paths'], context=capture['context'],
+            main_branch=capture['main_branch'], dispatch_at=capture['dispatch_at'])
+        actual = resolve_declared_attested_evidence(parent, baseline_ref=capture['source_baseline'],
+            head_ref=candidate_revision, spec_path=declaration['spec_path'])
+        if (actual != declaration or fresh is None or fresh['context'] != capture['context']
+                or fresh['heartbeat_sha256'] != capture['heartbeat_sha256']
+                or fresh.get('capture_history') != capture.get('capture_history')
+                or fresh['validation']['capture_sha256'] != capture['validation']['capture_sha256']):
+            raise ValueError('attestation_approval_mismatch: dispatch capture binding changed')
+        record_attested_verdict_validation(parent, declaration['spec_path'], {
+            'schema_version': 1, 'spec_id': spec_id, 'run_id': run_id,
+            'implementation_head_digest': evidence['implementation_head_digest'],
+            'containment_evidence_sha256': hashlib.sha256((json.dumps(dict(evidence), indent=2, sort_keys=True) + '\n').encode()).hexdigest(),
+            'checks_only': 'capture_integrity_and_declared_independent_partition',
+            'capture_validation': fresh['validation']})
+        return fresh['validation']
+    except ValueError as error:
+        reason = getattr(error, 'reason', str(error).split(':', 1)[0])
+        if reason not in ATTESTATION_REFUSALS:
+            reason = 'attestation_approval_mismatch'
+        raise ValueError(reason + ': parent attestation check refused') from error
+    except (KeyError, TypeError, OSError, RuntimeError) as error:
+        raise ValueError('attestation_approval_mismatch: parent capture evidence unavailable') from error
+
+
+def record_attested_verdict_validation(parent: Path, spec_path: str, receipt: Mapping[str, Any]) -> None:
+    """Retain current drift_unverifiable observations in the existing evidence index.
+
+    The receipt is not verdict acceptance. Repeated equal observations replay;
+    every caller performs the actual checks before consulting this record.
+    """
+    from spec_artifacts import (reports_root_for_spec_path, _read_index_strict,
+        read_indexed_artifact, write_artifact, ArtifactReadError, ArtifactError)
+    reports = reports_root_for_spec_path(parent / spec_path)
+    spec_id = receipt['spec_id']
+    digest = hashlib.sha256(canonical_json(dict(receipt))).hexdigest()
+    summary = 'attested verdict validation ' + digest
+    state, entries, _ = _read_index_strict(reports, spec_id)
+    if state != 'ok':
+        raise ValueError('attestation_approval_mismatch: parent evidence index unavailable')
+    for entry in reversed(entries):
+        if entry.get('type') != 'validation-evidence' or entry.get('summary') != summary:
+            continue
+        try:
+            payload = json.loads(read_indexed_artifact(reports, spec_id, entry.get('path'))['content'],
+                                 object_pairs_hook=_unique_json_object)
+        except (ArtifactReadError, ValueError):
+            continue
+        if (isinstance(payload, dict) and payload.get('kind') == 'spec_artifact'
+                and type(payload.get('schema_version')) is int and payload['schema_version'] == 1
+                and payload.get('spec_id') == spec_id and payload.get('type') == 'validation-evidence'
+                and payload.get('actor') == entry.get('actor') == 'parent:attestation-validator'
+                and canonical_json(payload.get('attested_verdict_validation')) == canonical_json(dict(receipt))):
+            return
+    try:
+        write_artifact(reports, spec_id, type='validation-evidence', actor='parent:attestation-validator',
+            summary=summary, content={'attested_verdict_validation': dict(receipt)},
+            filename='attested-verdict-validation-' + digest)
+    except ArtifactError as error:
+        raise ValueError('attestation_approval_mismatch: parent validation evidence could not be retained') from error
+
+
 def _project_evidence_projection(destination: Path, body: bytes) -> list[str]:
     """Write the evidence document into one materialized arm snapshot."""
     relative = f"{EVIDENCE_PROJECTION_NAMESPACE}/{EVIDENCE_PROJECTION_FILE}"
@@ -2043,6 +3040,395 @@ def _tracked_metrics_objects(source_repository: Path, ref: str) -> dict[str, str
     )
 
 
+DOCUMENT_CLASSES = frozenset({"product_source", "required_deliverable", "optional_conclusion", "unclassified"})
+DOCUMENT_INTAKE_KEY = "document_intake"
+DOCUMENT_INTAKE_PATH = ".nightshift-verifier-intake.json"
+
+
+def _document_objects(source: Path, ref: str) -> dict[str, str]:
+    """Regular tracked artifacts only; symlinks retain the existing containment rules."""
+    objects = {}
+    for raw in _git_bytes(source, "ls-tree", "-rz", ref).split(b"\0"):
+        if not raw:
+            continue
+        metadata, raw_path = raw.split(b"\t", 1)
+        mode, kind, object_id = metadata.decode("ascii").split()
+        if kind == "blob" and mode in {"100644", "100755"}:
+            objects[_normalise_repo_path(raw_path.decode("utf-8", "surrogateescape"))] = object_id
+    return objects
+
+
+def document_intake_inventory(source: Path, *, baseline_ref: str, head_ref: str, spec_id: str,
+                              spec_path: str | None, excluded_paths: Iterable[str] = ()) -> dict[str, Any]:
+    """Neutral content-review skeleton; unclassified output is never permission.
+
+    All changed artifacts require explicit roles, including code/assets. Context
+    paths and same-spec narrative content nominate additional review, not access.
+    The existing spec projection and report/metrics withholding own their inputs.
+    """
+    spec_id = normalise_spec_identity(spec_id)
+    revisions = {arm: _run_git(source, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+                 for arm, ref in (("baseline", baseline_ref), ("head", head_ref))}
+    objects = {arm: _document_objects(source, revision) for arm, revision in revisions.items()}
+    excluded = set(excluded_paths)
+    if spec_path:
+        excluded.add(_normalise_repo_path(spec_path))
+    paths = set(objects["baseline"]) | set(objects["head"])
+    eligible = {p for p in paths - excluded if objects["baseline"].get(p) != objects["head"].get(p)
+                and not is_verifier_report_path(p)}
+    changed_paths = sorted({_normalise_repo_path(path.decode("utf-8", "surrogateescape"))
+        for path in _git_bytes(source, "diff", "--name-only", "-z",
+                               revisions["baseline"], revisions["head"], "--").split(b"\0") if path})
+    eligible |= {p for p in changed_paths if p in paths - excluded and not is_verifier_report_path(p)}
+    narratives = {p for p in paths - excluded if not is_verifier_report_path(p)
+                  and (PurePosixPath(p).suffix.lower() in {".md", ".markdown", ".rst", ".txt", ".adoc"}
+                       or ".agent-context" in PurePosixPath(p).parts
+                       or PurePosixPath(p).name in {"AGENTS.md", "CLAUDE.md"})}
+    context = {p for p in narratives if ".agent-context" in PurePosixPath(p).parts
+               or PurePosixPath(p).name in {"AGENTS.md", "CLAUDE.md"}}
+    bodies = _git_batch_blobs(source, {oid for p in narratives | eligible for arm in ARM_LABELS
+                                      if (oid := objects[arm].get(p)) is not None})
+    token = spec_id.lower().encode()
+    eligible |= context | {p for p in narratives if any(token in bodies[objects[arm][p]].lower()
+                                                       for arm in ARM_LABELS if p in objects[arm])}
+    documents = []
+    for path in sorted(eligible):
+        documents.append({"path": path, "subjects": [], "arms": {
+            arm: ({"sha256": hashlib.sha256(bodies[objects[arm][path]]).hexdigest(), "classification": "unclassified"}
+                  if path in objects[arm] else None) for arm in ARM_LABELS}})
+    return {"schema_version": 1, "spec_id": spec_id,
+            "baseline_revision_digest": candidate_revision_digest(revisions["baseline"]),
+            "candidate_revision_digest": candidate_revision_digest(revisions["head"]),
+            "source_changed_paths": changed_paths,
+            "documents": documents}
+
+
+def prepare_document_intake_inventory(source: Path, *, baseline_ref: str, head_ref: str,
+                                      spec_id: str, spec_path: str | None,
+                                      report_paths: Iterable[str], main_branch: str = 'main') -> dict[str, Any]:
+    """Neutral parent review input using normal preparation's protected inputs."""
+    refs = {arm: _run_git(source, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+            for arm, ref in (("baseline", baseline_ref), ("head", head_ref))}
+    reports = tuple(sorted({_normalise_repo_path(path) for path in report_paths}))
+    report_objects = {arm: _tracked_report_objects(source, ref, report_paths=reports)
+                      for arm, ref in refs.items()}
+    metrics_objects = {arm: _tracked_metrics_objects(source, ref) for arm, ref in refs.items()}
+    same_reports = same_spec_report_exclusions(source, spec_id=spec_id, report_objects=report_objects)
+    same_metrics = same_spec_report_exclusions(source, spec_id=spec_id, report_objects=metrics_objects)
+    excluded = _withheld_report_paths(reports, report_objects["baseline"], report_objects["head"],
+                                      same_reports, same_metrics)
+    declaration = resolve_declared_attested_evidence(source, baseline_ref=refs['baseline'],
+        head_ref=refs['head'], spec_path=spec_path)
+    if declaration is not None:
+        excluded |= {row['artifact'] for row in declaration['entries']}
+    history = _retained_capture_history_context(source, spec_id=spec_id,
+        spec_path=spec_path, main_branch=main_branch)
+    if history is not None:
+        excluded |= {row['artifact'] for row in history['history']['entries']}
+    return document_intake_inventory(source, baseline_ref=refs["baseline"], head_ref=refs["head"],
+                                     spec_id=spec_id, spec_path=spec_path, excluded_paths=excluded)
+
+
+def resolve_document_intake(source: Path, *, baseline_ref: str, head_ref: str, spec_id: str,
+                            spec_path: str | None, excluded_paths: Iterable[str] = (),
+                            classification: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Validate exact content classifications, never a claim of independence.
+
+    Optional conclusions are absent from each arm; required/product content is
+    retained. Object aliases that could re-expose a withheld body refuse, rather
+    than silently removing required source from the other arm.
+    """
+    revisions = {arm: _run_git(source, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+                 for arm, ref in (("baseline", baseline_ref), ("head", head_ref))}
+    excluded_paths = tuple(excluded_paths)
+    expected = document_intake_inventory(source, baseline_ref=revisions["baseline"], head_ref=revisions["head"],
+        spec_id=spec_id, spec_path=spec_path, excluded_paths=excluded_paths)
+    def refuse(reason, detail):
+        raise DeclaredInputRefusal(DOCUMENT_INTAKE_KEY, reason, detail)
+    if classification is None:
+        if expected["documents"]:
+            refuse("document_intake_unclassified", "review the exact inventory content before dispatch")
+        classification = expected
+    if not isinstance(classification, Mapping) or set(classification) != set(expected):
+        refuse("document_intake_shape", "use the closed content classification shape; no independence assertions")
+    if type(classification.get("schema_version")) is not int or classification["schema_version"] != 1:
+        refuse("document_intake_shape", "schema_version must be integer1")
+    for key in ("spec_id", "baseline_revision_digest", "candidate_revision_digest", "source_changed_paths"):
+        if classification.get(key) != expected[key]:
+            refuse("document_intake_identity", "classification belongs to different assigned inputs")
+    rows = classification.get("documents")
+    if not isinstance(rows, list) or len(rows) != len(expected["documents"]):
+        refuse("document_intake_inventory", "classify every nominated artifact exactly once")
+    by_path = {}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"path", "subjects", "arms"} or not isinstance(row["path"], str):
+            refuse("document_intake_shape", "malformed artifact row")
+        if row["path"] in by_path:
+            refuse("document_intake_inventory", "duplicate artifact classification")
+        subjects = row["subjects"]
+        if (not isinstance(subjects, list) or any(not isinstance(item, str) or not re.fullmatch(r"AC[1-9][0-9]*", item) for item in subjects)
+                or len(set(subjects)) != len(subjects)):
+            refuse("document_intake_subject", "subjects must be unique contractual AC identifiers")
+        by_path[row["path"]] = row
+    if set(by_path) != {r["path"] for r in expected["documents"]}:
+        refuse("document_intake_inventory", "classification paths differ from actual source inventory")
+    withheld = {arm: [] for arm in ARM_LABELS}
+    for original in expected["documents"]:
+        row = by_path[original["path"]]
+        arms = row["arms"]
+        if not isinstance(arms, dict) or set(arms) != set(ARM_LABELS):
+            refuse("document_intake_shape", "classify both assigned arms")
+        for arm in ARM_LABELS:
+            recorded, actual = arms[arm], original["arms"][arm]
+            if actual is None:
+                if recorded is not None:
+                    refuse("document_intake_content", "classification invents an absent artifact")
+                continue
+            if not isinstance(recorded, dict) or set(recorded) != {"sha256", "classification"}:
+                refuse("document_intake_shape", "invalid source classification")
+            if recorded["sha256"] != actual["sha256"]:
+                refuse("document_intake_content", "source content changed after classification")
+            kind = recorded["classification"]
+            if not isinstance(kind, str) or kind not in DOCUMENT_CLASSES:
+                refuse("document_intake_shape", "unknown content role")
+            if kind == "unclassified":
+                refuse("document_intake_unclassified", "ambiguous content cannot grant access")
+            if kind == "required_deliverable" and not row["subjects"]:
+                refuse("document_intake_subject", "required deliverables need relevant AC subjects")
+            if kind == "optional_conclusion":
+                withheld[arm].append(row["path"])
+    objects = {arm: _document_objects(source, revision) for arm, revision in revisions.items()}
+    hidden_ids = {objects[arm][path] for arm in ARM_LABELS for path in withheld[arm]}
+    excluded = set(excluded_paths)
+    for arm in ARM_LABELS:
+        if any(oid in hidden_ids and path not in withheld[arm] and path not in excluded for path, oid in objects[arm].items()):
+            refuse("document_intake_alias", "a retained source alias would expose optional conclusions")
+    manifest = {**expected, "documents": [copy.deepcopy(by_path[row["path"]]) for row in expected["documents"]]}
+    return {"manifest": manifest, "withheld": withheld,
+            "manifest_sha256": hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
+
+
+def _document_intake_bytes(record: Mapping[str, Any]) -> bytes:
+    return (json.dumps(record["manifest"], sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def _document_contract_binding(evidence: Mapping[str, Any]) -> dict[str, str] | None:
+    normalisation = evidence.get("spec_normalisation")
+    if evidence.get(DOCUMENT_INTAKE_KEY) is not None and isinstance(normalisation, dict):
+        head = normalisation.get("arms", {}).get("head", {})
+        if head.get("present"):
+            return {"path": normalisation["spec_path"], "sha256": head["projected_sha256"]}
+    return None
+
+
+def _unique_json_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate input key")
+        value[key] = item
+    return value
+
+
+def load_document_intake(path: Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("classification input must be a regular file")
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+        if not isinstance(value, dict):
+            raise ValueError("classification input must be an object")
+        return value
+    except (OSError, ValueError) as error:
+        raise DeclaredInputRefusal(DOCUMENT_INTAKE_KEY, "document_intake_input", "classification input is unreadable or malformed") from error
+
+
+def _document_filesystem_exposures(destination: Path, optional_hashes: set[str]) -> set[str]:
+    exposed_hashes = set()
+    if optional_hashes:
+        def unreadable(error):
+            raise ValueError("cannot inspect optional document filesystem reachability") from error
+        for directory, children, files in os.walk(destination, onerror=unreadable):
+            children[:] = [name for name in children if name != ".git"]
+            for name in children:
+                child = Path(directory) / name
+                if child.is_symlink() and not child.resolve(strict=True).is_relative_to(destination):
+                    raise ValueError("document intake directory alias leaves assigned surface")
+            for name in files:
+                target = Path(directory) / name
+                if name == ".git":
+                    continue
+                if not target.resolve(strict=True).is_relative_to(destination) or not target.is_file():
+                    raise ValueError("document intake file alias leaves assigned surface or is not regular")
+                digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                if digest in optional_hashes:
+                    exposed_hashes.add(digest)
+    return exposed_hashes
+
+
+def _document_object_probes(source: Path, destination: Path, record: Mapping[str, Any],
+                            refs: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Check optional bytes absent even as dangling/other-format Git objects.
+
+    hash-object without -w computes the destination format's blob ID and writes
+    nothing. Generated projections containing the same bytes also fail this test.
+    """
+    probes = []
+    optional_hashes = {entry["sha256"] for row in record["manifest"]["documents"]
+                       for entry in row["arms"].values()
+                       if entry is not None and entry["classification"] == "optional_conclusion"}
+    exposed_hashes = _document_filesystem_exposures(destination, optional_hashes)
+    for row in record["manifest"]["documents"]:
+        for arm in ARM_LABELS:
+            entry = row["arms"][arm]
+            if entry is None or entry["classification"] != "optional_conclusion":
+                continue
+            body = _git_bytes(source, "show", f"{refs[arm]}:{row['path']}")
+            if hashlib.sha256(body).hexdigest() != entry["sha256"]:
+                raise ValueError("document intake source content changed")
+            hashed = subprocess.run(["git", "-C", str(destination), "hash-object", "--stdin"],
+                                    input=body, capture_output=True, env=_git_environment())
+            oid = hashed.stdout.decode("ascii").strip()
+            if hashed.returncode or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
+                raise ValueError("cannot compute withheld document object identity")
+            probe = subprocess.run(["git", "-C", str(destination), "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                                   input=(oid + "\n").encode(), capture_output=True, env=_git_environment())
+            output = probe.stdout.decode("ascii", "replace").strip()
+            if probe.returncode or not (output == oid + " missing" or output.startswith(oid + " blob")):
+                raise ValueError("cannot establish withheld document object reachability")
+            target = destination / f"verifier-{arm}" / row["path"]
+            path_absent = not target.exists() and not target.is_symlink()
+            if arm == "head":
+                root_target = destination / row["path"]
+                path_absent = path_absent and not root_target.exists() and not root_target.is_symlink()
+            probes.append({"arm": arm, "path": row["path"], "sha256": entry["sha256"],
+                           "object_id": oid, "object_unreachable": output == oid + " missing",
+                           "filesystem_unreachable": entry["sha256"] not in exposed_hashes,
+                           "path_unreachable": bool(path_absent)})
+    return probes
+
+
+def _document_retained_probes(destination: Path, arms: Mapping[str, str], record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    probes = []
+    for row in record["manifest"]["documents"]:
+        for arm in ARM_LABELS:
+            entry = row["arms"][arm]
+            if entry is None or entry["classification"] == "optional_conclusion":
+                continue
+            target = Path(arms[arm]) / row["path"]
+            matched = False
+            try:
+                committed = _git_bytes(destination, "show", f"verifier-{arm}:{row['path']}")
+                matched = (target.is_file() and not target.is_symlink()
+                           and target.resolve().is_relative_to(Path(arms[arm]).resolve())
+                           and hashlib.sha256(target.read_bytes()).hexdigest() == entry["sha256"]
+                           and hashlib.sha256(committed).hexdigest() == entry["sha256"])
+            except (OSError, ValueError, RuntimeError):
+                pass
+            probes.append({"arm": arm, "path": row["path"], "sha256": entry["sha256"], "retained_exact": bool(matched)})
+    return probes
+
+
+def check_document_intake(plan: Mapping[str, Any], *, path: str, phase: str,
+                          derived_subjects: Iterable[str] = (), arm: str | None = None) -> dict[str, Any]:
+    """Check access against a trusted parent dispatch plan, without returning bodies.
+
+    Subject/phase declarations enforce the instruction contract only. They do
+    not prove independent thought, authorize a verdict or clear prior exposure.
+    No source repository, original optional body or evidence store is consulted.
+    """
+    def refused(reason):
+        return {"result": "unverifiable", "reasons": [reason]}
+    try:
+        if phase not in {"before_derivation", "after_derivation"}:
+            return refused("document_intake_order")
+        if arm is not None and arm not in ARM_LABELS:
+            return refused("document_intake_identity")
+        selected_arms = (arm,) if arm is not None else ARM_LABELS
+        path = _normalise_repo_path(path)
+        record = plan[DOCUMENT_INTAKE_KEY]
+        manifest = record["manifest"]
+        if (manifest["spec_id"] != plan["spec_id"]
+                or hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != record["manifest_sha256"]
+                or record["projected_path"] != DOCUMENT_INTAKE_PATH
+                or hashlib.sha256(_document_intake_bytes(record)).hexdigest() != record["projected_sha256"]):
+            return refused("document_intake_identity")
+        rows = [row for row in manifest["documents"] if row["path"] == path]
+        if len(rows) != 1:
+            return refused("document_intake_inventory")
+        row = rows[0]
+        entries = [row["arms"][label] for label in selected_arms if row["arms"][label] is not None]
+        if not entries or any(entry["classification"] not in DOCUMENT_CLASSES - {"unclassified"} for entry in entries):
+            return refused("document_intake_unclassified")
+        if any(entry["classification"] == "optional_conclusion" for entry in entries):
+            return refused("document_intake_optional")
+        subjects = list(derived_subjects)
+        required = any(entry["classification"] == "required_deliverable" for entry in entries)
+        if (any(not isinstance(subject, str) or not re.fullmatch(r"AC[1-9][0-9]*", subject) for subject in subjects)
+                or len(set(subjects)) != len(subjects)):
+            return refused("document_intake_subject")
+        if required and (not row["subjects"] or phase != "after_derivation"
+                         or not set(row["subjects"]) <= set(subjects)):
+            return refused("document_intake_order")
+        repository = Path(plan["repository"]).resolve()
+        roots = {arm: Path(plan["arm_working_directories"][arm]).resolve() for arm in ARM_LABELS}
+        before = {}
+        for arm, root in roots.items():
+            if root != repository / f"verifier-{arm}":
+                return refused("document_intake_identity")
+            expected_commit = plan[f"{arm}_commit"]
+            if (_run_git(root, "rev-parse", "HEAD").strip() != expected_commit
+                    or _run_git(repository, "rev-parse", f"verifier-{arm}^{{commit}}").strip() != expected_commit):
+                return refused("document_intake_identity")
+            before[arm] = capture_verifier_footprint(root)
+            if {"tree": before[arm].tree, "porcelain": before[arm].porcelain} != plan["footprint_before"][arm]:
+                return refused("document_intake_footprint")
+            if (not _projection_is_contained(root, DOCUMENT_INTAKE_PATH, record["projected_sha256"])
+                    or _git_bytes(root, "show", f"HEAD:{DOCUMENT_INTAKE_PATH}") != _document_intake_bytes(record)):
+                return refused("document_intake_surface_changed")
+        if required or subjects:
+            contract = plan["document_intake_contract"]
+            contract_path = _normalise_repo_path(contract["path"])
+            body = _git_bytes(roots["head"], "show", f"HEAD:{contract_path}")
+            if (hashlib.sha256(body).hexdigest() != contract["sha256"]
+                    or not _projection_is_contained(roots["head"], contract_path, contract["sha256"])):
+                return refused("document_intake_surface_changed")
+            actual_subjects = acceptance_criterion_ids(body.decode("utf-8"))
+            if not set(subjects) <= actual_subjects or not set(row["subjects"]) <= actual_subjects:
+                return refused("document_intake_subject")
+        if not all(probe["retained_exact"] for probe in _document_retained_probes(
+                repository, {arm: str(root) for arm, root in roots.items()},
+                {"manifest": {"documents": [row]}})):
+            return refused("document_intake_surface_changed")
+        for arm, entry in row["arms"].items():
+            target = roots[arm] / path
+            if entry is None and (target.exists() or target.is_symlink()):
+                return refused("document_intake_surface_changed")
+        # Recheck withheld objects and arbitrary filesystem aliases at intake;
+        # dispatch-time probes alone cannot justify access after tampering.
+        for probe in record["object_probes"]:
+            if not all(probe.get(key) is True for key in ("object_unreachable", "path_unreachable", "filesystem_unreachable")):
+                return refused("document_intake_identity")
+            oid = probe["object_id"]
+            observed = subprocess.run(["git", "-C", str(repository), "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                                      input=(oid+"\n").encode(), capture_output=True, env=_git_environment())
+            if observed.returncode or observed.stdout.strip() != (oid+" missing").encode():
+                return refused("document_intake_object_reachable")
+            target = roots[probe["arm"]] / probe["path"]
+            if target.exists() or target.is_symlink():
+                return refused("document_intake_object_reachable")
+        if _document_filesystem_exposures(repository, {probe["sha256"] for probe in record["object_probes"]}):
+            return refused("document_intake_object_reachable")
+        if any(capture_verifier_footprint(root) != before[arm] for arm, root in roots.items()):
+            return refused("document_intake_footprint")
+        return {"result": "verified", "reasons": [], "path": path, "phase": phase,
+                "subjects": sorted(subjects), "arms": {arm: entry["sha256"] if entry else None
+                                                        for arm, entry in row["arms"].items() if arm in selected_arms}}
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+        return refused("document_intake_binding_unavailable")
+
+
 _LINK_TOKEN_RE = re.compile(r"[^\s()<>\"'`\[\]{},;|]+")
 
 
@@ -2127,6 +3513,7 @@ def _materialize_ref(
     same_spec_metrics_paths: Iterable[str] = (),
     placeholder_paths: Iterable[str] = (),
     placeholders_written: list[str] | None = None,
+    optional_conclusion_paths: Iterable[str] = (),
 ) -> tuple[list[str], list[dict[str, str]], list[str]]:
     """Materialize one tracked snapshot without sharing the source object DB.
 
@@ -2156,6 +3543,7 @@ def _materialize_ref(
     )
     retained = set(retained_report_paths)
     same_spec_metrics = set(same_spec_metrics_paths)
+    optional_conclusions = set(optional_conclusion_paths)
     entries = _git_bytes(source_repository, "ls-tree", "-rz", ref).split(b"\0")
     for raw in entries:
         if not raw:
@@ -2163,6 +3551,9 @@ def _materialize_ref(
         metadata, raw_path = raw.split(b"\t", 1)
         mode, kind, object_id = metadata.decode("ascii").split()
         path = _normalise_repo_path(raw_path.decode("utf-8", "surrogateescape"))
+        if path in optional_conclusions:
+            excluded.append(path)
+            continue
         if path in same_spec_metrics:
             excluded.append(path)
             continue
@@ -2225,6 +3616,114 @@ class SpecProjectionError(ValueError):
     """The verifier's spec copy could not be proven to keep the contract text."""
 
 
+class ProjectedSectionsError(SpecProjectionError):
+    def __init__(self, reason: str, detail: str):
+        self.reason = reason
+        super().__init__(f"{reason}: {detail}")
+
+
+# BUG308: declarations cannot turn retained author/lifecycle outcomes into contract.
+SPEC_WITHHELD_SECTION_CATEGORIES = (
+    "state rationale", "block reason", "blocker", "unblock", "live execution",
+    "outcome", "outcomes", "result", "results", "finding", "findings", "conclusion", "conclusions",
+    "verification", "retrospective",
+    "implementation notes", "test evidence", "test results", "context", "progress", "session notes",
+)
+
+
+def _section_prefix_matches(prefix: str, heading: str) -> bool:
+    return heading == prefix or heading.startswith(prefix + " ")
+
+
+def _withheld_section_collision(heading: str) -> bool:
+    text = " ".join(re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKC", heading).casefold()))
+    return any(text == term or text.startswith(term + " ") or term.startswith(text + " ")
+               or (" " + term + " ") in (" " + text + " ")
+               for term in SPEC_WITHHELD_SECTION_CATEGORIES)
+
+
+def projected_section_declarations(config: Mapping[str, Any]) -> tuple[str, ...]:
+    """Closed optional config list; shared with install admission, never spec YAML."""
+    if "verification" not in config:
+        return ()
+    verification = config["verification"]
+    if not isinstance(verification, dict):
+        raise ProjectedSectionsError("projected_sections_invalid", "verification must be a mapping")
+    if "projected_sections" not in verification:
+        return ()
+    items = verification["projected_sections"]
+    if (not isinstance(items, list) or len(items) > 16
+            or any(not isinstance(item, str) or not item or item != item.strip()
+                   or len(item) > 128 or any(unicodedata.category(c) in {"Cc", "Cf"} for c in item)
+                   or any(c in item for c in "#`[]<>\\") for item in items)
+            or len(set(items)) != len(items)):
+        raise ProjectedSectionsError("projected_sections_invalid", "use at most16 unique nonempty heading strings")
+    for item in items:
+        if _withheld_section_collision(item):
+            raise ProjectedSectionsError("projected_sections_withheld", "declaration collides with a withheld category")
+    return tuple(items)
+
+
+def _extra_contract_headings(spec_text: str, declarations: Iterable[str]) -> tuple[str, ...]:
+    raw_headings = re.findall(r"(?m)^## ([^\r\n]+?)\s*$", spec_text)
+    headings = tuple(dict.fromkeys(raw_headings))
+    selected = tuple(heading for heading in headings if heading not in SPEC_PROJECTED_SECTIONS
+                     and any(_section_prefix_matches(prefix, heading) for prefix in declarations))
+    if any(_withheld_section_collision(heading)
+           or any(unicodedata.category(c) in {"Cc", "Cf"} for c in heading) for heading in selected):
+        raise ProjectedSectionsError("projected_sections_withheld", "matched source heading is a withheld category")
+    if any(raw_headings.count(heading) > 1 for heading in selected):
+        raise SpecProjectionError("projected_section_duplicate: matching headings must be unique")
+    return selected
+
+
+def _referenced_contract_headings(spec_text: str) -> set[str]:
+    """Bounded explicit syntax, not inference of arbitrary natural-language intent."""
+    contract = "\n".join(_spec_section(spec_text, name) or "" for name in SPEC_PROOF_SECTIONS)
+    referenced = set()
+    for heading in re.findall(r"(?m)^## ([^\r\n]+?)\s*$", spec_text):
+        if heading in SPEC_PROJECTED_SECTIONS:
+            continue
+        name = heading.split(" (", 1)[0]
+        slug = re.sub(r"[^a-z0-9 -]", "", heading.casefold()).replace(" ", "-")
+        if (re.search(r"(?i)(?<!\w)" + re.escape(name) + r"\s+(?:table|section)\b", contract)
+                or any(re.search(r"[`\"']" + re.escape(label) + r"[`\"']", contract)
+                       for label in (heading, name))
+                or re.search(r"\]\(#" + re.escape(slug) + r"\)", contract)):
+            referenced.add(heading)
+    return referenced
+
+
+def _projected_sections_from_main(source: Path, spec_path: str, main_branch: str) -> tuple[tuple[str, ...], dict]:
+    """Resolve only the committed main kit config, including for per-arm contracts."""
+    import config_migrations
+
+    relative = (PurePosixPath(_normalise_repo_path(spec_path)).parent.parent / "config.yaml").as_posix()
+    commit = subprocess.run(["git", "rev-parse", "--verify", f"{main_branch}^{{commit}}"],
+                            cwd=source, capture_output=True, text=True)
+    if commit.returncode:
+        # Legacy config-free library fixtures need no new main-ref dependency.
+        if not _run_git(source, "ls-tree", "HEAD", "--", relative).strip():
+            return (), {}
+        raise SpecProjectionError("projected_sections_main_unavailable")
+    revision = commit.stdout.strip()
+    entry = _run_git(source, "ls-tree", revision, "--", relative).strip()
+    if not entry:
+        return (), {}
+    mode = entry.split(maxsplit=1)[0]
+    if mode not in {"100644", "100755"}:
+        raise SpecProjectionError("projected_sections_config_not_regular")
+    raw = _git_bytes(source, "cat-file", "blob", f"{revision}:{relative}")
+    try:
+        config = config_migrations.merge_config_documents(config_migrations.load_config_documents(raw.decode("utf-8")))
+    except (ValueError, UnicodeError) as error:
+        raise SpecProjectionError("projected_sections_config_invalid") from error
+    declarations = projected_section_declarations(config)
+    record = {"path": relative, "main_revision_digest": candidate_revision_digest(revision),
+              "sha256": hashlib.sha256(raw).hexdigest(), "declarations": list(declarations)} if declarations else {}
+    return declarations, record
+
+
 def _neutralise_checkboxes(text: str) -> str:
     return "\n".join(
         f"{m.group(1)}[ ]{m.group(3)}" if (m := _CHECKBOX_LINE_RE.match(line)) else line
@@ -2281,10 +3780,14 @@ def _spec_release_handoff(spec_text: str) -> str | None:
         raise SpecProjectionError("release_handoff cannot be parsed") from exc
 
 
-def _prove_contract_unchanged(original: str, projected: str) -> None:
+def _prove_contract_unchanged(original: str, projected: str, *, projected_sections: Iterable[str] = ()) -> None:
     if _spec_release_handoff(original) != _spec_release_handoff(projected):
         raise SpecProjectionError("projection alters the release_handoff declaration")
-    for heading in SPEC_PROOF_SECTIONS:
+    extra = _extra_contract_headings(original, projected_sections)
+    missing = _referenced_contract_headings(original) - set(SPEC_PROJECTED_SECTIONS) - set(extra)
+    if missing:
+        raise SpecProjectionError("projected_section_required: explicit contract reference would be omitted")
+    for heading in (*SPEC_PROOF_SECTIONS, *extra):
         before, after = _spec_section(original, heading), _spec_section(projected, heading)
         if before is None:
             if after is not None:
@@ -2386,7 +3889,7 @@ def _scope_summary(block: list[str]) -> str:
 
 
 def project_spec_for_verifier(
-    spec_text: str, *, withheld_names: Iterable[str] = (),
+    spec_text: str, *, withheld_names: Iterable[str] = (), projected_sections: Iterable[str] = (),
 ) -> tuple[str, dict[str, Any]]:
     """The verifier's spec copy: contractual sections only, checkboxes neutralised.
 
@@ -2394,15 +3897,27 @@ def project_spec_for_verifier(
     resolve to the permissive default), the exact Requirements / Acceptance Criteria /
     Out of Scope sections and the ``## Scope Amendments`` table (so a hand-written
     verdict's ``amended`` classification still recomputes without ``--main-root``), and
-    nothing else: no status, State rationale, unblock history or report links.  Names of withheld earlier-attempt
+    Additional sections come only from the caller's trusted-main config declaration;
+    they are proved unchanged and hash-recorded. No status, State rationale or
+    unblock history is included. Names of withheld earlier-attempt
     artifacts become neutral placeholders in the scope block and in Out of Scope (the
     gate then refuses to classify from this copy without ``--main-root``, so a placeholder
     can never loosen a ``deny:``); Requirements and Acceptance Criteria are never rewritten.
     A spec without an Acceptance Criteria section is not projected.  The projection
     is proven against the original (:func:`_prove_contract_unchanged`) or this raises.
     """
+    if isinstance(projected_sections, (str, bytes)) or projected_sections is None:
+        raise ProjectedSectionsError("projected_sections_invalid", "use an iterable of heading strings")
+    try:
+        items = list(projected_sections)
+    except TypeError as error:
+        raise ProjectedSectionsError("projected_sections_invalid", "use an iterable of heading strings") from error
+    declarations = projected_section_declarations({"verification": {"projected_sections": items}})
+    extra = _extra_contract_headings(spec_text, declarations)
     original_sha = hashlib.sha256(spec_text.encode("utf-8", "surrogateescape")).hexdigest()
     if _spec_section(spec_text, "Acceptance Criteria") is None:
+        if declarations:
+            raise SpecProjectionError("projected_sections_need_acceptance_criteria")
         return spec_text, {
             "projection": "skipped_no_acceptance_criteria",
             "original_sha256": original_sha, "projected_sha256": original_sha,
@@ -2417,11 +3932,12 @@ def project_spec_for_verifier(
     kept_block = [names.replace(line) for line in block]
     mentions: list[str] = []
     sections: list[str] = []
-    for heading in SPEC_PROJECTED_SECTIONS:
+    headings = (*SPEC_PROJECTED_SECTIONS[:2], *extra, *SPEC_PROJECTED_SECTIONS[2:])
+    for heading in headings:
         section = _spec_section(spec_text, heading)
         if section is None:
             continue
-        if heading in SPEC_PROOF_SECTIONS:
+        if heading in (*SPEC_PROOF_SECTIONS, *extra):
             mentions.extend(names.mentions(section))
         else:
             section = names.replace(section)
@@ -2429,7 +3945,7 @@ def project_spec_for_verifier(
     head = ["---", *([spec_id] if spec_id else []),
             *(release_contract.splitlines() if release_contract is not None else []), *kept_block, "---"]
     projected = "\n".join(head) + "\n" + SPEC_PROJECTION_MARKER + "\n\n" + "\n".join(sections)
-    _prove_contract_unchanged(spec_text, projected)
+    _prove_contract_unchanged(spec_text, projected, projected_sections=declarations)
     return projected, {
         "projection": "contractual_sections",
         "original_sha256": original_sha,
@@ -2443,6 +3959,10 @@ def project_spec_for_verifier(
         },
         "scope_summary": _scope_summary(kept_block),
         "ac_amendment_rows": _ac_amendment_row_count(spec_text),
+        **({"projected_sections": {"declarations": list(declarations), "sections": [
+            {"heading": heading, "sha256": hashlib.sha256(
+                _neutralise_checkboxes(_spec_section(spec_text, heading)).encode("utf-8", "surrogateescape")
+            ).hexdigest()} for heading in extra]}} if declarations else {}),
     }
 
 
@@ -2491,7 +4011,10 @@ def _contract_projection(
     withheld_names: Iterable[str],
 ) -> tuple[bytes, dict[str, Any], dict[str, str]]:
     commit, text = resolve_contract_ref(source_repository, contract_ref, spec_path, main_branch)
-    projected, record = project_spec_for_verifier(text, withheld_names=withheld_names)
+    declarations, config_record = _projected_sections_from_main(source_repository, spec_path, main_branch)
+    projected, record = project_spec_for_verifier(text, withheld_names=withheld_names, projected_sections=declarations)
+    if config_record:
+        record["projection_config"] = config_record
     contract = {
         "ref": contract_ref, "commit": commit,
         "original_sha256": record["original_sha256"], "projected_sha256": record["projected_sha256"],
@@ -2501,12 +4024,16 @@ def _contract_projection(
 
 def _spec_projection_for_ref(
     source_repository: Path, ref: str, spec_path: str, withheld_names: Iterable[str],
+    *, main_branch: str = "main",
 ) -> tuple[bytes | None, dict[str, Any]]:
     """Recomputable per-arm projection of the spec at *ref* (``None`` body when absent)."""
     original = _blob_text_at_ref(source_repository, ref, spec_path)
     if original is None:
         return None, {"present": False}
-    projected, record = project_spec_for_verifier(original, withheld_names=withheld_names)
+    declarations, config_record = _projected_sections_from_main(source_repository, spec_path, main_branch)
+    projected, record = project_spec_for_verifier(original, withheld_names=withheld_names, projected_sections=declarations)
+    if config_record:
+        record["projection_config"] = config_record
     return projected.encode("utf-8", "surrogateescape"), {"present": True, **record}
 
 
@@ -2571,6 +4098,8 @@ def prepare_verifier_surface(
     project_spec: bool = False,
     contract_ref: str | None = None,
     main_branch: str = "main",
+    document_intake: Mapping[str, Any] | None = None,
+    attested_capture_paths: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Build a standalone Git repo with candidate conclusions removed.
 
@@ -2632,11 +4161,34 @@ def prepare_verifier_surface(
     """
     source_repository = source_repository.resolve()
     destination = destination.resolve()
+    source_ref_labels = {"baseline": baseline_ref, "head": head_ref}
+    baseline_ref, head_ref = (_run_git(source_repository, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+                              for ref in (baseline_ref, head_ref))
+    # BUG-NS-KIT-328: an obsolete comparison baseline (the head merged main history the
+    # baseline lacks) is refused here, before any evidence, surface or suite work.
+    _comparison_context_authority().require_fresh_comparison_context(
+        source_repository, consumer="preparation", baseline=baseline_ref, head=head_ref, main_branch=main_branch)
     report_paths = tuple(sorted({_normalise_repo_path(path) for path in report_paths}))
     if destination.exists() and any(destination.iterdir()):
         raise ValueError("verifier surface destination must be empty")
+    if Path(evidence_path).resolve().is_relative_to(destination):
+        raise ValueError('parent containment evidence must remain outside the verifier surface')
     spec_id = normalise_spec_identity(spec_id)
     try:
+        attested_declaration = resolve_declared_attested_evidence(
+            source_repository, baseline_ref=baseline_ref, head_ref=head_ref, spec_path=spec_path)
+        if attested_declaration is not None and not project_spec:
+            raise DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid',
+                                       'attested evidence requires the sanitized spec projection')
+        attested_artifacts = {row['artifact'] for row in attested_declaration['entries']} if attested_declaration else set()
+        history_paths = {_normalise_repo_path(path) for path in attested_capture_paths}
+        automatic_history = None
+        if not history_paths:
+            automatic_history = _retained_capture_history_context(source_repository,
+                spec_id=spec_id, spec_path=spec_path, main_branch=main_branch, head_ref=head_ref)
+            if automatic_history is not None:
+                history_paths |= {row['artifact'] for row in automatic_history['history']['entries']}
+        attested_artifacts |= history_paths
         resolved_inputs, input_records = resolve_declared_external_inputs(
             source_repository,
             baseline_ref=baseline_ref,
@@ -2649,6 +4201,10 @@ def prepare_verifier_surface(
             source_repository, baseline_ref=baseline_ref, head_ref=head_ref,
             spec_path=spec_path,
         )
+        if any(declaration[len(PREFLIGHT_PROOF_PREFIX):].strip() in attested_artifacts
+               for declaration in proof_declarations):
+            raise DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid',
+                'capture artifacts cannot become projected preflight evidence')
     except DeclaredInputRefusal as refusal:
         _write_refusal_evidence(evidence_path, spec_id, spec_path, refusal)
         raise
@@ -2681,6 +4237,19 @@ def prepare_verifier_surface(
             "baseline": baseline_metrics_objects, "head": head_metrics_objects,
         },
     )
+    withheld_reports = _withheld_report_paths(report_paths, baseline_report_objects, head_report_objects,
+                                               same_spec_reports, same_spec_metrics)
+    try:
+        intake = resolve_document_intake(source_repository, baseline_ref=baseline_ref, head_ref=head_ref,
+            spec_id=spec_id, spec_path=spec_path, excluded_paths=withheld_reports | attested_artifacts, classification=document_intake)
+        for ref in (baseline_ref, head_ref):
+            if _run_git(source_repository, "ls-tree", ref, "--", DOCUMENT_INTAKE_PATH).strip():
+                raise DeclaredInputRefusal(DOCUMENT_INTAKE_KEY, "document_intake_namespace", "reserved parent metadata path exists in source")
+        if not intake["manifest"]["documents"] and not attested_artifacts.intersection(intake['manifest']['source_changed_paths']):
+            intake = None
+    except DeclaredInputRefusal as refusal:
+        _write_refusal_evidence(evidence_path, spec_id, spec_path, refusal)
+        raise
     # SPEC-391: resolved before any surface exists; a refusal leaves nothing behind.
     try:
         evidence_resolved = resolve_evidence_projection(
@@ -2689,7 +4258,7 @@ def prepare_verifier_surface(
             withheld_paths=lambda: _withheld_report_paths(
                 report_paths, baseline_report_objects, head_report_objects,
                 same_spec_reports, same_spec_metrics,
-            ),
+            ) | attested_artifacts,
         )
     except DeclaredInputRefusal as refusal:
         _write_refusal_evidence(evidence_path, spec_id, spec_path, refusal)
@@ -2700,7 +4269,7 @@ def prepare_verifier_surface(
     if contract_ref is not None and not (spec_path and project_spec):
         raise ContractRefRefusal("contract_ref_needs_projection", "--contract-ref needs --spec-path and spec projection")
     if spec_path and project_spec:
-        withheld_spec_names = sorted({*report_paths, *same_spec_reports, *same_spec_metrics})
+        withheld_spec_names = sorted({*report_paths, *same_spec_reports, *same_spec_metrics, *attested_artifacts})
         if contract_ref is not None:
             # BUG-NS-KIT-140 R5: one contract, projected from main, for both arms.
             body, arm_record, spec_contract = _contract_projection(
@@ -2711,6 +4280,7 @@ def prepare_verifier_surface(
         spec_projections = {
             label: _spec_projection_for_ref(
                 source_repository, ref, _normalise_repo_path(spec_path), withheld_spec_names,
+                main_branch=main_branch,
             )
             for label, ref in (("baseline", baseline_ref), ("head", head_ref))
         }
@@ -2771,6 +4341,8 @@ def prepare_verifier_surface(
             same_spec_metrics_paths=same_spec_metrics,
             placeholder_paths=same_spec_exclusions,
             placeholders_written=placeholders_by_ref[label],
+            optional_conclusion_paths=(set(intake['withheld'][label] if intake else ()) | attested_artifacts)
+                if attested_artifacts else (intake['withheld'][label] if intake else ()),
         )
         if spec_path and project_spec:
             spec_arms[label] = _write_spec_projection(
@@ -2779,6 +4351,12 @@ def prepare_verifier_surface(
         projected_paths = _project_external_inputs(
             destination, resolved_inputs, input_records
         )
+        if intake:
+            target = destination / DOCUMENT_INTAKE_PATH
+            if target.exists() or target.is_symlink():
+                raise ValueError("document intake metadata collides with a projected input")
+            target.write_bytes(_document_intake_bytes(intake))
+            target.chmod(0o444)
         proof_paths = (
             _project_preflight_proof(destination, proof_body) if proof_record else []
         )
@@ -2796,7 +4374,7 @@ def prepare_verifier_surface(
             _project_evidence_projection(destination, evidence_resolved[2])
             if evidence_resolved else []
         )
-        _force_add_tracked_paths(destination, materialized_paths)
+        _force_add_tracked_paths(destination, [*materialized_paths, *([DOCUMENT_INTAKE_PATH] if intake else [])])
         _run_git(destination, "add", "-A")
         result = subprocess.run(
             ["git", "-C", str(destination), "commit", "--allow-empty", "-qm", f"verifier {label} snapshot"],
@@ -2823,7 +4401,10 @@ def prepare_verifier_surface(
         surface_repositories[label] = str(arm_dir)
     _seal_projected_inputs(
         [destination, *(Path(path) for path in surface_repositories.values())],
-        [*projected_paths, *proof_paths, *evidence_paths],
+        [*projected_paths, *proof_paths, *evidence_paths, *([DOCUMENT_INTAKE_PATH] if intake else []),
+         # Intake rechecks the exact projected contract as a read-only input.
+         # Seal it after all snapshot rebuilds, in the root and both arm trees.
+         *([_normalise_repo_path(spec_path)] if intake and spec_path and project_spec else [])],
     )
 
     placeholder_records = [
@@ -2833,9 +4414,8 @@ def prepare_verifier_surface(
     ]
     placeholder_keys = {(record["arm"], record["path"]) for record in placeholder_records}
     probes = []
-    excluded_paths = sorted(
-        set(excluded_by_ref["baseline"]) | set(excluded_by_ref["head"])
-    )
+    optional_union = {path for paths in intake["withheld"].values() for path in paths} if intake else set()
+    excluded_paths = sorted((set(excluded_by_ref["baseline"]) | set(excluded_by_ref["head"])) - optional_union)
     for path in excluded_paths:
         for label in ("baseline", "head"):
             probe = subprocess.run(
@@ -2851,12 +4431,31 @@ def prepare_verifier_surface(
                 })
                 continue
             probes.append({"ref": label, "path": path, "unreachable": probe.returncode != 0})
+    if intake:
+        for label in ARM_LABELS:
+            for path in intake["withheld"][label]:
+                probe = subprocess.run(["git", "-C", str(destination), "cat-file", "-e", f"verifier-{label}:{path}"],
+                                       capture_output=True, env=_git_environment())
+                probes.append({"ref": label, "path": path, "unreachable": probe.returncode != 0})
+        intake = {**intake, "projected_path": DOCUMENT_INTAKE_PATH,
+                  "projected_sha256": hashlib.sha256(_document_intake_bytes(intake)).hexdigest(),
+                  "retained_probes": _document_retained_probes(destination, surface_repositories, intake),
+                  "object_probes": _document_object_probes(source_repository, destination, intake,
+                                                           {"baseline": baseline_ref, "head": head_ref})}
+        if not all(row["object_unreachable"] and row["path_unreachable"] and row["filesystem_unreachable"] for row in intake["object_probes"]):
+            refusal = DeclaredInputRefusal(DOCUMENT_INTAKE_KEY, "document_intake_object_reachable", "optional conclusion bytes remain in verifier object database")
+            _write_refusal_evidence(evidence_path, spec_id, spec_path, refusal)
+            raise refusal
+        if not all(row["retained_exact"] for row in intake["retained_probes"]):
+            refusal = DeclaredInputRefusal(DOCUMENT_INTAKE_KEY, "document_intake_surface_changed", "required/product source bytes changed in verifier surface")
+            _write_refusal_evidence(evidence_path, spec_id, spec_path, refusal)
+            raise refusal
     if not probes or not all(probe["unreachable"] or probe.get("placeholder") for probe in probes):
         raise RuntimeError("worker report remains reachable from verifier surface")
     evidence = {
         "schema_version": CONTAINMENT_EVIDENCE_SCHEMA_VERSION,
         "surface_kind": "standalone-sanitized-git",
-        "source_refs": {"baseline": baseline_ref, "head": head_ref},
+        "source_refs": source_ref_labels,
         "surface_commits": commits,
         "surface_repositories": surface_repositories,
         "excluded_paths": excluded_by_ref,
@@ -2875,6 +4474,22 @@ def prepare_verifier_surface(
         "shared_object_database": False,
         "head_tree": _run_git(destination, "rev-parse", "HEAD^{tree}").strip(),
     }
+    if intake:
+        evidence[DOCUMENT_INTAKE_KEY] = intake
+    if attested_declaration is not None:
+        evidence['attested_evidence_declaration'] = attested_declaration
+    if attested_artifacts:
+        evidence['attested_capture_artifact_paths'] = sorted(attested_artifacts)
+    if automatic_history is not None:
+        if not _parent_capture_surface_contained(destination, evidence,
+                root=Path(automatic_history['parent_root']), capture_sha256={},
+                history=automatic_history['history']):
+            refusal = DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid',
+                'retained parent capture remains reachable in manual surface')
+            _write_refusal_evidence(evidence_path, spec_id, spec_path, refusal)
+            raise refusal
+        if attested_declaration is None:
+            evidence['retained_capture_history'] = automatic_history
     if input_records:
         # SPEC-288 R4. Absent, not empty, when nothing was declared: a dispatch
         # that imports no external evidence stays byte-identical to a pre-SPEC-288
@@ -2953,32 +4568,19 @@ def _projection_is_contained(root: Path, relative: str, digest: str) -> bool:
 
 
 def verification_environment_setup(command: list[str], *, root: Path, output_root: Path,
-                                   timeout_s: float | None = None, previous: dict | None = None, environment: dict | None = None) -> dict:
+                                   timeout_s: float | None = None, previous: dict | None = None, environment: dict | None = None,
+                                   materialize: bool = False, resolve_kit=None) -> dict:
     """The parent/dispatch/sample setup contract; setup is never suite evidence."""
-    import preflight
-    config = {}
-    config_bytes = b''
-    try:
-        kit = resolve_kit_root(root)
-        config_bytes = (kit / 'config.yaml').read_bytes()
-        config = load_commands(kit / 'config.yaml')
-    except (OSError, ValueError, KitRootError):
-        pass
-    limit = timeout_s if timeout_s is not None else config.get('test_timeout_s', 300)
-    try:
-        revision = _git_bytes(root, 'rev-parse', 'HEAD').decode().strip()
-    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
-        revision = 'unavailable'
-    return preflight.suite_environment_preflight(command, arm_root=root, arm_revision=revision,
-        config_identity=hashlib.sha256(config_bytes).hexdigest(), output_root=output_root,
-        timeout_s=limit, previous=previous, environment=environment)
+
+    from nightshift_verification.native_context import verification_environment_setup as implementation
+    return implementation(command, root=root, output_root=output_root, timeout_s=timeout_s, previous=previous, environment=environment, materialize=materialize, resolve_kit=resolve_kit)
 
 
 def _dispatch_environment_setup(evidence: Mapping[str, Any], suites: Iterable[str], evidence_path: Path,
-                                spec_id: str, run_id: str) -> dict | None:
+                                spec_id: str, run_id: str, *, materialize: bool = False) -> dict | None:
     if not suites:
         return None
-    import preflight
+    import execution_context as preflight
     import shlex
     root = evidence_path.parent / '_wip' / 'suite-environment' / (spec_id + '-' + uuid.uuid4().hex)
     root.mkdir(parents=True, mode=0o700)
@@ -2987,13 +4589,608 @@ def _dispatch_environment_setup(evidence: Mapping[str, Any], suites: Iterable[st
     for arm, path in evidence['surface_repositories'].items():
         results = []
         for index, command in enumerate(suites):
-            record = verification_environment_setup(shlex.split(command), root=Path(path), output_root=root)
+            record = verification_environment_setup(shlex.split(command), root=Path(path), output_root=root, materialize=materialize)
             persist_private(root, f'{arm}-{index}.json', json.dumps(record, sort_keys=True))
             results.append(preflight.suite_environment_public(record))
             allowed &= record['launch_allowed']
         arms[arm] = results
     return {'schema_version': 1, 'launch_allowed': bool(allowed), 'is_suite_sample': False,
             'arms': arms, 'spec_id': spec_id, 'run_id': run_id}
+
+
+def load_attestation_context(path: Path | None, spec_path: str | None) -> dict[str, Any] | None:
+    """Read the parent's bounded private transport; it carries no approval authority."""
+    if path is None:
+        return None
+    import stat
+    from spec_artifacts import reports_root_for_spec_path
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError('private transport is not a regular file')
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                data = stream.read(EVIDENCE_MAX_SOURCE_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(data) > EVIDENCE_MAX_SOURCE_BYTES:
+            raise ValueError('private transport is oversized')
+        context = json.loads(data, object_pairs_hook=_unique_json_object)
+        if not isinstance(context, dict) or not isinstance(context.get('parent_root'), str) or spec_path is None:
+            raise ValueError('parent coordinates required')
+        parent = Path(context['parent_root'])
+        expected = reports_root_for_spec_path(parent / _normalise_repo_path(spec_path)) / '_wip'
+        if not parent.is_absolute() or path.parent.resolve() != expected.resolve():
+            raise ValueError('transport must stay in the parent private reports directory')
+        return context
+    except (OSError, ValueError, TypeError, RecursionError) as error:
+        raise DeclaredInputRefusal('attested_evidence', 'attestation_approval_mismatch', 'private parent capture context unavailable') from error
+
+
+def _registered_main_capture_root(source_repository: Path, main_branch: str) -> Path | None:
+    """Resolve the unique real main checkout using the existing Git boundary."""
+    try:
+        checkouts = []
+        current = None
+        for field in _run_git(source_repository, 'worktree', 'list', '--porcelain', '-z').split('\0'):
+            if field.startswith('worktree '):
+                current = Path(field[len('worktree '):]).resolve()
+            elif field == 'branch refs/heads/' + main_branch:
+                checkouts.append(current)
+        if len(checkouts) != 1 or checkouts[0] is None:
+            return None
+        parent = checkouts[0]
+        def common(repository):
+            return (repository / _run_git(repository, 'rev-parse', '--git-common-dir').strip()).resolve()
+        if (common(parent) != common(source_repository.resolve())
+                or _run_git(parent, 'symbolic-ref', '--quiet', '--short', 'HEAD').strip() != main_branch):
+            return None
+        return parent
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _retained_capture_history_context(source_repository: Path, *, spec_id: str,
+    spec_path: str | None, main_branch: str, head_ref: str | None = None) -> dict[str, Any] | None:
+    """Derive negative history inputs from main even after declaration removal.
+
+    Without registered main, visible history in the source/primary checkout
+    refuses preparation; an ordinary history-free library call stays compatible.
+    Supported dispatch CLI separately requires trusted main before preparation.
+    History never creates an attested clause, approval or verdict authority.
+    """
+    from spec_artifacts import read_attested_capture_history, reports_root_for_spec_path, ArtifactError
+    parent = _registered_main_capture_root(source_repository, main_branch)
+    candidates = {parent} if parent is not None else {source_repository.resolve()}
+    if parent is None:
+        try:
+            first = next(field[len('worktree '):] for field in _run_git(source_repository,
+                'worktree', 'list', '--porcelain', '-z').split('\0') if field.startswith('worktree '))
+            candidates.add(Path(first).resolve())
+        except (OSError, ValueError, RuntimeError, StopIteration):
+            pass
+    found = []
+    try:
+        for base in sorted(candidates):
+            roots = {base / 'reports', base / '.nightshift/reports', base / 'canonical/reports'}
+            if spec_path is not None:
+                coordinate = _contained_retained_path(base, spec_path)
+                if coordinate is not None:
+                    roots.add(reports_root_for_spec_path(coordinate[1]))
+            for reports in sorted(roots):
+                relative = reports.relative_to(base).as_posix()
+                if _contained_retained_path(base, relative) is None:
+                    raise ArtifactError('unsafe parent history root')
+                records = read_attested_capture_history(reports, spec_id)
+                if records:
+                    found.append({'spec_id': spec_id, 'reports_root': relative,
+                        'entries': [{key: value for key, value in row.items() if key not in {'body', 'envelope'}}
+                                    for row in records]})
+        if parent is None and found:
+            raise ArtifactError('registered main required for retained history')
+        if len(found) > 1:
+            raise ArtifactError('ambiguous parent history owner')
+    except (ArtifactError, ValueError, OSError) as error:
+        raise DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid',
+            'retained parent capture history cannot be established') from error
+    if not found:
+        return None
+    result = {'parent_root': str(parent), 'main_branch': main_branch, 'spec_path': spec_path,
+              'history': found[0]}
+    if head_ref is not None:
+        result['source_head'] = _run_git(source_repository, 'rev-parse', '--verify', f'{head_ref}^{{commit}}').strip()
+    return result
+
+
+def _validate_retained_capture_history_binding(evidence: Mapping[str, Any], binding: Mapping[str, Any], *,
+    spec_id: str, candidate_revision: str) -> None:
+    """Recheck a retired-only negative boundary before accepting pass."""
+    try:
+        parent = Path(binding['parent_root'])
+        if binding['source_head'] != candidate_revision or binding['history']['spec_id'] != spec_id:
+            raise ValueError('retained history identity changed')
+        if binding['spec_path'] is not None and resolve_declared_attested_evidence(parent,
+                baseline_ref=binding['main_branch'], head_ref=binding['main_branch'],
+                spec_path=binding['spec_path']) is not None:
+            raise ValueError('main declaration changed since retired-only dispatch')
+        fresh = _retained_capture_history_context(parent, spec_id=spec_id, spec_path=binding['spec_path'],
+            main_branch=binding['main_branch'], head_ref=candidate_revision)
+        if fresh != binding or evidence.get('attested_capture_artifact_paths') != sorted(
+                {row['artifact'] for row in binding['history']['entries']}):
+            raise ValueError('retained history changed since dispatch')
+        arms = evidence['surface_repositories']
+        if len(arms) != 2 or not _parent_capture_surface_contained(Path(next(iter(arms.values()))),
+                evidence, root=parent, capture_sha256={}, history=binding['history']):
+            raise ValueError('retained capture remains reachable')
+    except (KeyError, TypeError, OSError, RuntimeError, ValueError) as error:
+        raise ValueError('attestation_approval_mismatch: retained parent capture history refused') from error
+
+
+def _prepare_attested_capture_context(source_repository: Path, *, baseline_ref: str, head_ref: str,
+    spec_path: str | None, spec_id: str, run_id: str, report_paths: Iterable[str],
+    context: Mapping[str, Any] | None, main_branch: str, dispatch_at: str | None) -> dict[str, Any] | None:
+    """Parent transport only: derive authority roots and read the real terminal heartbeat."""
+    spec_id = normalise_spec_identity(spec_id)
+    declaration = resolve_declared_attested_evidence(source_repository,
+        baseline_ref=baseline_ref, head_ref=head_ref, spec_path=spec_path)
+    if declaration is None:
+        return None
+    if dispatch_at is None:
+        dispatch_at = _iso(utc_now())
+    from spec_artifacts import _read_heartbeat_bytes, _HeartbeatProblem, reports_root_for_spec_path
+
+    def refuse(reason, detail):
+        raise DeclaredInputRefusal('attested_evidence', reason, detail)
+
+    if (not isinstance(context, Mapping) or set(context) != {'parent_root', 'source_bindings'}
+            or not isinstance(context['parent_root'], (str, Path)) or not Path(context['parent_root']).is_absolute()):
+        refuse('attestation_approval_mismatch', 'trusted parent capture context required')
+    parent = Path(context['parent_root']).resolve()
+    if _registered_main_capture_root(source_repository, main_branch) != parent:
+        refuse('attestation_approval_mismatch', 'capture context must use this repository main checkout')
+    if resolve_declared_attested_evidence(parent, baseline_ref=main_branch, head_ref=main_branch,
+                                          spec_path=spec_path) != declaration:
+        refuse('attestation_approval_mismatch', 'current main declaration differs from the captured worker contract')
+    if _contained_retained_path(parent, declaration['spec_path']) is None:
+        refuse('attestation_approval_mismatch', 'parent spec coordinates cannot traverse symlinks')
+    reports = reports_root_for_spec_path(parent / declaration['spec_path'])
+    if _contained_retained_path(parent, reports.relative_to(parent).as_posix()) is None:
+        refuse('attestation_approval_mismatch', 'parent approval root cannot traverse symlinks')
+    try:
+        heartbeat = _read_heartbeat_bytes(reports, f'orchestrator-progress-{spec_id}.md')
+        lines = heartbeat.decode('utf-8').splitlines()
+    except (_HeartbeatProblem, UnicodeError) as error:
+        raise DeclaredInputRefusal('attested_evidence', 'attestation_order_violation', 'worker completion heartbeat unavailable') from error
+    fields = {}
+    for line in lines:
+        key, separator, value = line.partition(':')
+        if separator:
+            key, value = key.strip(), value.strip().strip('\"\'')
+            if key in fields:
+                refuse('attestation_order_violation', 'ambiguous completion heartbeat fields')
+            fields[key] = value
+    stamps = [fields[key] for key in ('time', 'timestamp', 'timestamp_utc') if key in fields]
+    exact_head = _run_git(source_repository, 'rev-parse', '--verify', f'{head_ref}^{{commit}}').strip()
+    if (not lines or lines[0].strip() != 'heartbeat_state: worker-done'
+            or fields.get('run_id') != run_id or heartbeat_declared_head('\n'.join(lines)) != exact_head
+            or len(stamps) != 1):
+        refuse('attestation_order_violation', 'completion heartbeat must bind the terminal run, head and timestamp')
+    # Paths stay in parent evidence; only approved clause text reaches the plan.
+    def path_only(value):
+        if isinstance(value, Path):
+            return str(value)
+        raise TypeError('non-JSON parent context')
+    try:
+        normalized = json.loads(json.dumps(dict(context), default=path_only))
+    except (ValueError, TypeError) as error:
+        raise DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid', 'invalid private parent transport') from error
+    from spec_artifacts import read_attested_capture_history, ArtifactError
+    try:
+        generations = read_attested_capture_history(reports, spec_id)
+    except ArtifactError as error:
+        raise DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid',
+            'parent capture history cannot be established') from error
+    history = {'spec_id': spec_id, 'reports_root': reports.relative_to(parent).as_posix(),
+               'entries': [{key: value for key, value in record.items() if key not in {'body', 'envelope'}} for record in generations]}
+    captures = validate_attested_captures(source_repository, baseline_ref=baseline_ref, head_ref=head_ref,
+        spec_path=spec_path, spec_id=spec_id, capture_root=parent, approval_root=reports,
+        source_bindings=normalized['source_bindings'], worker_done_at=stamps[0], dispatch_at=dispatch_at,
+        report_paths=report_paths)
+    return {'context': normalized, 'validation': captures, 'capture_history': history, 'worker_done_at': stamps[0],
+            'dispatch_at': dispatch_at, 'heartbeat_sha256': hashlib.sha256(heartbeat).hexdigest(),
+            'main_branch': main_branch, 'source_head': exact_head,
+            'source_baseline': _run_git(source_repository, 'rev-parse', '--verify', f'{baseline_ref}^{{commit}}').strip()}
+
+
+def _attested_capture_surface_contained(destination: Path, evidence: Mapping[str, Any], capture: Mapping[str, Any]) -> bool:
+    """Reject direct capture aliases in Git objects or the assigned filesystems."""
+    return _parent_capture_surface_contained(destination, evidence,
+        root=Path(capture['context']['parent_root']),
+        capture_sha256=capture['validation']['capture_sha256'], history=capture.get('capture_history'))
+
+
+def _parent_capture_surface_contained(destination: Path, evidence: Mapping[str, Any], *,
+    root: Path, capture_sha256: Mapping[str, str], history: Mapping[str, Any] | None) -> bool:
+    """One negative body/path check shared by active and retired-only dispatches."""
+    expected = {}
+    bodies = []
+    paths = set(capture_sha256)
+    if history is not None:
+        from spec_artifacts import read_attested_capture_history, ArtifactError
+        try:
+            contained = _contained_retained_path(root, history['reports_root'])
+            if contained is None:
+                return False
+            reports = contained[1]
+            generations = read_attested_capture_history(reports, history['spec_id'])
+            metadata = [{key: value for key, value in record.items() if key not in {'body', 'envelope'}} for record in generations]
+            if metadata != history['entries']:
+                return False
+        except (ArtifactError, OSError, ValueError, KeyError, TypeError):
+            return False
+        paths.update(record['artifact'] for record in generations)
+        bodies.extend((record['body'], record['sha256']) for record in generations)
+        bodies.extend((record['envelope'], record['envelope_sha256']) for record in generations)
+    for relative, digest in capture_sha256.items():
+        contained = _contained_retained_path(root, relative)
+        if contained is None or not contained[1].is_file():
+            return False
+        body = contained[1].read_bytes()
+        if hashlib.sha256(body).hexdigest() != digest:
+            return False
+        bodies.append((body, digest))
+    for body, digest in bodies:
+        oid = subprocess.run(['git', '-C', str(destination), 'hash-object', '--stdin'],
+            input=body, capture_output=True, check=True, env=_git_environment()).stdout.decode().strip()
+        if subprocess.run(['git', '-C', str(destination), 'cat-file', '-e', oid],
+                          capture_output=True, env=_git_environment()).returncode == 0:
+            return False
+        expected.setdefault(len(body), set()).add(digest)
+    for relative in paths:
+        for arm in evidence['surface_repositories'].values():
+            target = Path(arm) / relative
+            if target.exists() or target.is_symlink():
+                return False
+    roots = {destination, *(Path(arm) for arm in evidence['surface_repositories'].values())}
+    for scan_root in roots:
+        for directory, dirs, files in os.walk(scan_root, followlinks=False):
+            dirs[:] = [name for name in dirs if name != '.git' and not (Path(directory) / name).is_symlink()]
+            for name in files:
+                item = Path(directory) / name
+                if item.is_symlink() or not item.is_file():
+                    continue
+                candidates = expected.get(item.stat().st_size)
+                if candidates and hashlib.sha256(item.read_bytes()).hexdigest() in candidates:
+                    return False
+    return True
+
+
+class PrehandoffRefused(VerifierSurfacePreparationError):
+    """A declared static guard could not establish a clean candidate result."""
+
+    def __init__(self, reason: str, record: Mapping[str, Any]) -> None:
+        self.reason, self.record = reason, dict(record)
+        super().__init__(reason)
+
+
+def prehandoff_decision(enabled: bool, current: bool, cached: bool, observed: bool,
+                       captured: bool, zero: bool) -> str:
+    """Normalized decision used by the actual guard and deferred native oracle."""
+    if any(type(value) is not bool for value in (enabled, current, cached, observed, captured, zero)):
+        raise ValueError('prehandoff decision needs literal booleans')
+    return ('disabled' if not enabled else 'refuse' if not current else 'reuse' if cached
+            else 'execute' if not observed else 'pass' if captured and zero else 'refuse')
+
+
+def _prehandoff_configuration(repository: Path, revision: str, spec_path=None):
+    from config_migrations import validate_config_structure, ConfigParseError
+    import lifecycle
+    if spec_path is not None:
+        if not isinstance(spec_path, str) or not lifecycle.is_safe_relative_posix_path(spec_path):
+            raise ValueError('prehandoff_config_invalid')
+        layouts = ((PurePosixPath(spec_path).parent.parent / 'config.yaml').as_posix(),)
+    else:
+        layouts = ('.nightshift/config.yaml', 'canonical/config.yaml', 'config.yaml')
+    configs = [relative for relative in layouts if subprocess.run(
+        ['git', '-C', str(repository), 'cat-file', '-e', f'{revision}:{relative}'], capture_output=True).returncode == 0]
+    if not configs:
+        return None
+    if len(configs) != 1:
+        raise ValueError('prehandoff_config_ambiguous')
+    raw = _git_bytes(repository, 'show', f'{revision}:{configs[0]}')
+    try:
+        commands = validate_config_structure(raw.decode('utf-8')).get('commands', {})
+    except (ConfigParseError, UnicodeError) as error:
+        raise ValueError('prehandoff_config_invalid') from error
+    if 'prehandoff' not in commands:
+        return None
+    command, timeout = commands['prehandoff'], commands.get('prehandoff_timeout_s', 60)
+    if not isinstance(command, str) or not command.strip() or '\x00' in command or type(timeout) is not int or not 1 <= timeout <= 300:
+        raise ValueError('prehandoff_config_invalid')
+    command = command.strip()
+    if re.search(r'(?i)(?:^|[\s/;&|])(?:xcodebuild|simctl|osascript|release_coordinator\.py)(?:$|[\s;&|])', command):
+        raise ValueError('prehandoff_static_policy')
+    return configs[0], raw, command, timeout
+
+
+def _prehandoff_binding(repository: Path, revision: str, configuration, environment):
+    config, raw, command, timeout = configuration
+    common = Path(_run_git(repository, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()).resolve()
+    tree = _run_git(repository, 'rev-parse', f'{revision}^{{tree}}').strip()
+    def digest(value): return hashlib.sha256(value).hexdigest()
+    return {'candidate_revision': revision, 'config_path': config, 'config_sha256': digest(raw),
+        'command_sha256': digest(command.encode()), 'timeout_s': timeout, 'inputs_digest': tree,
+        'repository_identity': digest(str(common).encode()), 'working_directory_sha256': digest(str(repository.resolve()).encode()),
+        'environment_sha256': digest(json.dumps(dict(environment), sort_keys=True, separators=(',', ':')).encode()),
+        'shell_sha256': digest(Path('/bin/sh').read_bytes()), 'tool_sha256': digest(Path(__file__).read_bytes())}
+
+
+def _prehandoff_file(path: Path) -> dict:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('prehandoff_result_unavailable')
+    digest, count = hashlib.sha256(), 0
+    with path.open('rb') as stream:
+        while chunk := stream.read(65536):
+            digest.update(chunk);count += len(chunk)
+    return {'path': str(path.resolve()), 'bytes': count, 'sha256': digest.hexdigest()}
+
+
+def _prehandoff_native_valid(record, repository):
+    try:
+        if (not isinstance(record, Mapping) or type(record.get('schema_version')) is not int or record['schema_version'] != 2
+                or record.get('status') != 'passed' or record.get('reason') not in {'prehandoff_passed', 'prehandoff_reused'}
+                or record.get('marks_done') is not False):
+            return False
+        observation = record['observation'];native = observation['native']
+        if native.get('state') != 'captured' or type(native.get('exit_code')) is not int or native['exit_code'] != 0:
+            return False
+        root = Path(record['artifact_root']).resolve()
+        if root.is_relative_to(Path(repository).resolve()):
+            return False
+        descriptors = [record['raw_output'], observation['native_exit_file'], observation['diagnostic']]
+        for item in descriptors:
+            path = Path(item['path'])
+            if (not path.resolve().is_relative_to(root) or type(item['bytes']) is not int
+                    or _prehandoff_file(path) != {key: item[key] for key in ('path', 'bytes', 'sha256')}):
+                return False
+        exit_path = Path(observation['native_exit_file']['path'])
+        if exit_path.stat().st_size > 1048576:
+            return False
+        return json.loads(exit_path.read_text(), object_pairs_hook=_unique_json_object) == native
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+
+
+def _prehandoff_cached(path, binding, repository):
+    try:
+        path = Path(path)
+        if path.is_symlink() or path.resolve().is_relative_to(repository) or path.stat().st_size > 2097152:
+            return None
+        record = json.loads(path.read_text(), object_pairs_hook=_unique_json_object)
+        if isinstance(record, Mapping) and 'prehandoff' in record:
+            record = record['prehandoff']
+        if (not isinstance(record, Mapping) or any(type(record.get(key)) is not type(value) or record.get(key) != value
+                for key, value in binding.items()) or not _prehandoff_native_valid(record, repository)):
+            return None
+        return dict(record), _prehandoff_file(path)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return None
+
+
+def validate_prehandoff_evidence(evidence, candidate_revision, *, repository=None, require_clean=False, require_head=False):
+    """Parent-only original receipt check; never executes a command or changes state."""
+    context = evidence.get('prehandoff_context')
+    if context is None and repository is None:
+        return  # Legacy caller without original source coordinates; coordinator supplies them.
+    source = Path(context['repository'] if context else repository).resolve()
+    try:
+        revision = _run_git(source, 'rev-parse', '--verify', f'{candidate_revision}^{{commit}}').strip()
+    except RuntimeError as exc:
+        raise ValueError('prehandoff_candidate_unavailable') from exc
+    if repository is not None:
+        common = lambda root: _run_git(Path(root), 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()
+        if common(source) != common(repository):
+            raise ValueError('prehandoff_repository_changed')
+    configuration = _prehandoff_configuration(source, revision, context.get('spec_path') if context else None)
+    record = evidence.get('prehandoff')
+    if configuration is None:
+        if record is not None:
+            raise ValueError('prehandoff_config_changed')
+        return
+    if not isinstance(record, Mapping):
+        raise ValueError('prehandoff_receipt_missing')
+    if ((require_head or require_clean) and _run_git(source, 'rev-parse', 'HEAD').strip() != revision
+            or require_clean and _run_git(source, 'status', '--porcelain', '--untracked-files=normal').strip()):
+        raise ValueError('prehandoff_candidate_changed')
+    binding = _prehandoff_binding(source, revision, configuration, os.environ)
+    # The original observed environment/cwd is retained, not rewritten using a
+    # consuming parent process's different environment. Reuse rechecks all fields.
+    comparable = set(binding) - {'environment_sha256', 'working_directory_sha256'}
+    if any(type(record.get(key)) is not type(binding[key]) or record.get(key) != binding[key] for key in comparable):
+        raise ValueError('prehandoff_identity_changed')
+    if not _prehandoff_native_valid(record, source):
+        raise ValueError('prehandoff_result_unavailable')
+
+
+def run_prehandoff_guard(repository: Path, head_ref: str, output: Path, *,
+                         spec_path: str | None = None, reuse_from: Path | None = None) -> dict[str, Any] | None:
+    """Static parent tooling, never independent verifier evidence or source review.
+
+    Reuse only a valid exact source/config/command/tree/environment/tool observation.
+    Changed/legacy/malformed cache refreshes natively; actual refusal never passes.
+    """
+    from functools import partial
+    repository = repository.resolve();output = Path(output).resolve()
+    revision = _run_git(repository, 'rev-parse', '--verify', f'{head_ref}^{{commit}}').strip()
+    record = {'schema_version': 2, 'candidate_revision': revision, 'status': 'refused', 'marks_done': False}
+    if output.is_relative_to(repository):
+        raise PrehandoffRefused('prehandoff_output_not_private', record)
+    # Preserve original raw/receipt generations on refresh, including failures.
+    prior = reuse_from or output / 'guard.json'
+    actual = output / ('refresh-' + uuid.uuid4().hex) if (output / 'guard.json').exists() else output
+    def refuse(reason):
+        record.update(reason=reason, artifact_root=str(actual))
+        receipt = persist_private(actual, 'guard.json', json.dumps(record, sort_keys=True))
+        raise PrehandoffRefused(reason, {**record, 'record_file': receipt})
+    try:
+        configuration = _prehandoff_configuration(repository, revision, spec_path)
+    except ValueError as error:
+        refuse(str(error))
+    if configuration is None:
+        return None
+    environment = dict(os.environ)
+    binding = _prehandoff_binding(repository, revision, configuration, environment)
+    record.update(binding)
+    def candidate_clean():
+        return (_run_git(repository, 'rev-parse', 'HEAD').strip() == revision
+                and not _run_git(repository, 'status', '--porcelain', '--untracked-files=normal').strip())
+    clean = candidate_clean()
+    cached = _prehandoff_cached(prior, binding, repository) if clean else None
+    action = prehandoff_decision(True, clean, cached is not None, False, False, False)
+    if action == 'refuse':
+        refuse('prehandoff_candidate_not_clean')
+    if action == 'reuse':
+        if not candidate_clean():
+            refuse('prehandoff_candidate_changed')
+        original, descriptor = cached
+        record.update(status='passed', reason='prehandoff_reused', reused=True,
+            observation=original['observation'], raw_output=original['raw_output'],
+            artifact_root=original['artifact_root'], reused_from=descriptor)
+        persist_private(actual, 'guard-reuse-' + uuid.uuid4().hex + '.json', json.dumps(record, sort_keys=True))
+        return record
+    try:
+        preflight_verification_destinations(metrics_dir=actual / 'metrics', output_dir=actual,
+            read_only_arms=[repository], environment=environment)
+        native = run_native_observed(['/bin/sh', '-c', configuration[2]], out_dir=actual,
+            inventory_fn=lambda _: {'kind': 'static_guard'}, native_timeout_s=configuration[3],
+            popen=partial(subprocess.Popen, cwd=repository, stdin=subprocess.DEVNULL, env=environment,
+                          start_new_session=True), owned_process_group=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        refuse('prehandoff_setup_failed')
+    record.update(observation=native, artifact_root=str(actual), reused=False)
+    if not candidate_clean():
+        refuse('prehandoff_candidate_changed')
+    captured = native.get('native', {}).get('state') == 'captured'
+    code = native.get('native', {}).get('exit_code')
+    if prehandoff_decision(True, True, False, True, captured, type(code) is int and code == 0) != 'pass':
+        refuse('prehandoff_timeout' if native.get('native', {}).get('reason') == 'native_timeout'
+               else 'prehandoff_result_unavailable' if not captured else 'prehandoff_failed')
+    try:
+        record['raw_output'] = _prehandoff_file(actual / 'native-output.log')
+    except (OSError, ValueError):
+        refuse('prehandoff_result_unavailable')
+    record.update(status='passed', reason='prehandoff_passed')
+    persist_private(actual, 'guard.json', json.dumps(record, sort_keys=True))
+    return record
+
+
+def capture_project_verifier(repository: Path, revision: str, *, spec_path: str | None = None) -> dict | None:
+    """Capture optional authority from committed config, never the dirty worktree."""
+    from config_migrations import validate_config_structure
+    from verify_cli import parse_verifier, VerifyRefusal
+    layouts = (('canonical/config.yaml',) if spec_path and spec_path.startswith('canonical/')
+               else ('.nightshift/config.yaml',) if spec_path and spec_path.startswith('.nightshift/')
+               else ('.nightshift/config.yaml', 'canonical/config.yaml'))
+    found = []
+    for relative in layouts:
+        exists = subprocess.run(['git', '-C', str(repository), 'cat-file', '-e',
+                                 f'{revision}:{relative}'], capture_output=True)
+        if exists.returncode == 0:
+            raw = _git_bytes(repository, 'show', f'{revision}:{relative}')
+            contract = parse_verifier(validate_config_structure(raw.decode('utf-8')))
+            if contract is not None:
+                public_bytes = json.dumps(contract, sort_keys=True, ensure_ascii=False)
+                if str(repository.resolve()) in public_bytes or revision in public_bytes:
+                    raise VerifyRefusal('verify_private_context_refused')
+                found.append({'contract': contract, 'config_path': relative,
+                              'config_sha256': hashlib.sha256(raw).hexdigest()})
+    if len(found) > 1:
+        raise VerifyRefusal('verify_config_ambiguous')
+    return found[0] if found else None
+
+
+def run_project_verifier(prepared: PreparedVerifierDispatch, command: str, *, evidence_root: Path,
+                         source_review: Mapping[str, Any] | None = None) -> dict:
+    """Normal parent dispatch seam; expose only the assigned synthetic head.
+
+    Binding uses parent-held containment evidence and current sanitized Git arm.
+    A verifier-surface receipt cannot discharge a project-candidate LE receipt.
+    """
+    from verify_cli import run_command, resolve_command, VerifyRefusal
+    evidence_bytes = prepared.evidence_path.read_bytes()
+    durable = json.loads(evidence_bytes)
+    if hashlib.sha256(evidence_bytes).hexdigest() != prepared.evidence_sha256 or durable != prepared.evidence:
+        raise VerifyRefusal('verify_dispatch_binding_changed')
+    # public_plan's identity includes the private contract hash via prebinding.
+    plan = prepared.public_plan()
+    expected = derive_verifier_identity(durable, spec_id=prepared.spec_id, run_id=prepared.run_id,
+        candidate_revision=durable['risk_assessment']['context']['head_ref'])
+    if expected['containment_binding_digest'] != durable.get('containment_binding_digest'):
+        raise VerifyRefusal('verify_dispatch_binding_changed')
+    repository = Path(plan['arm_working_directories']['head'])
+    observed = _run_git(repository, 'rev-parse', 'HEAD').strip()
+    if observed != plan['head_commit']:
+        raise VerifyRefusal('verify_stale_head')
+    if _run_git(repository, 'status', '--porcelain', '--untracked-files=all').strip():
+        raise VerifyRefusal('verify_surface_dirty')
+    # Permission resolution has no native effects. Refuse forbidden/disabled
+    # commands before requesting execution authority for an allowed command.
+    resolve_command(plan.get('project_verifier'), command)
+    from source_compliance import launch
+    phase = launch(plan, source_review, arm='head', command=command, root=repository, project_verifier=True)
+    result = run_command(plan.get('project_verifier'), command, repository=repository,
+        evidence_root=evidence_root, head_sha=observed, coordinate='verifier-surface',
+        dispatch_plan=plan, source_review=source_review)
+    return {**result, 'source_review_launch': phase}
+
+
+@dataclass(frozen=True)
+class _DispatchInputCapture:
+    """Parent-only provenance and input identity; never an approval or receipt."""
+    source_repository: str
+    spec_path: str | None
+    main_branch: str
+    spec_id: str
+    run_id: str
+    labels: tuple[tuple[str, str], ...]
+    commits: tuple[tuple[str, str], ...]
+
+    def provenance(self, source_repository: Path, *, baseline_ref: str, head_ref: str,
+                   contract_ref: str | None, spec_path: str | None, main_branch: str,
+                   spec_id: str, run_id: str) -> dict[str, str]:
+        # Closed tuples make the shared record immutable even across nominal roles.
+        for rows in (self.labels, self.commits):
+            if (type(rows) is not tuple or any(type(row) is not tuple or len(row) != 2
+                    or any(type(value) is not str or not value for value in row) for row in rows)):
+                raise ValueError('dispatch_input_capture_invalid')
+        keys = tuple(key for key, _ in self.labels)
+        if (keys not in {('baseline', 'head'), ('baseline', 'head', 'contract')}
+                or tuple(key for key, _ in self.commits) != keys
+                or any(not GIT_OBJECT_ID_RE.fullmatch(value) for _, value in self.commits)):
+            raise ValueError('dispatch_input_capture_invalid')
+        supplied = {'baseline': baseline_ref, 'head': head_ref}
+        if contract_ref is not None:
+            supplied['contract'] = contract_ref
+        if (dict(self.commits) != supplied
+                or self.source_repository != str(Path(source_repository).resolve())
+                or (self.spec_path, self.main_branch, self.spec_id, self.run_id)
+                   != (spec_path, main_branch, spec_id, run_id)):
+            raise ValueError('dispatch_input_capture_mismatch')
+        return dict(self.labels)
+
+
+def _comparison_context_authority():
+    """BUG-NS-KIT-328: the one comparison-context classifier, its reasons and exit class
+    (scope_guard.py beside this module); no consumer keeps its own copy."""
+    import scope_guard
+    return scope_guard
+
+
+def _print_comparison_context_refusal(refusal: Any) -> int:
+    """The shared invalid-intake contract: evidence_gap on stderr, nothing written, one exit class."""
+    print(json.dumps({"status": "evidence_gap", "controller_reason": refusal.reason,
+                      "comparison_context": refusal.context.as_dict()}, sort_keys=True), file=sys.stderr)
+    return _comparison_context_authority().COMPARISON_CONTEXT_EXIT
 
 
 def prepare_verifier_dispatch(
@@ -3006,7 +5203,7 @@ def prepare_verifier_dispatch(
     evidence_path: Path,
     spec_id: str,
     run_id: str,
-    suite_commands: Iterable[str] = (),
+    suite_commands: Iterable[str] | None = None,
     spec_path: str | None = None,
     preflight_proof_sha256: str | None = None,
     ledger_path: Path | None = None,
@@ -3019,6 +5216,16 @@ def prepare_verifier_dispatch(
     main_branch: str = "main",
     expected_baseline_fix: Mapping[str, Any] | None = None,
     sampling_provider: Any = None,
+    materialize_suite_environment: bool = False,
+    economics_context: Mapping[str, Any] | None = None,
+    economics_binding: Path | None = None,
+    document_intake: Mapping[str, Any] | None = None,
+    attestation_context: Mapping[str, Any] | None = None,
+    risk_review_assignment: Mapping[str, Any] | None = None,
+    review_mode: str = 'full',
+    coverage_authorities: Mapping[str, Any] | None = None,
+    prehandoff_receipt: Path | None = None,
+    _captured_inputs: _DispatchInputCapture | None = None,
 ) -> PreparedVerifierDispatch:
     """Prepare the sole verifier surface and emit a sanitized launch plan.
 
@@ -3026,8 +5233,70 @@ def prepare_verifier_dispatch(
     evidence is reloaded and independently checked before a plan exists, so a
     preparation or reachability failure cannot degrade to the source worktree.
     """
+    # SPEC285: every observer/guard/surface and risk capture uses one pinned
+    # source pair, even when the caller supplied moving branch names.
+    if type(review_mode) is not str or review_mode != 'full':
+        raise ValueError('persona_verifier_diff_only_refused')
+    if _captured_inputs is None:
+        original_source_refs = {'baseline': baseline_ref, 'head': head_ref}
+    else:
+        if type(_captured_inputs) is not _DispatchInputCapture:
+            raise ValueError('dispatch_input_capture_invalid')
+        original_source_refs = _captured_inputs.provenance(source_repository,
+            baseline_ref=baseline_ref, head_ref=head_ref, contract_ref=contract_ref,
+            spec_path=spec_path, main_branch=main_branch, spec_id=spec_id, run_id=run_id)
+    if risk_review_assignment is not None:
+        from risk_tier import risk_review_assignment_projection
+        risk_review_assignment = copy.deepcopy(dict(risk_review_assignment))
+        risk_review_assignment_projection(risk_review_assignment)
+    try:
+        baseline_ref, head_ref = (_run_git(source_repository, 'rev-parse', '--verify',
+            '--end-of-options', f'{ref}^{{commit}}').strip() for ref in (baseline_ref, head_ref))
+    except (OSError, ValueError, RuntimeError) as error:
+        raise VerifierSurfacePreparationError('source revision unavailable') from error
+    # BUG-NS-KIT-328: before suite selection, economics or any surface exists. On the
+    # risk-paired route prepare_risk_verifier_dispatches runs its read-only input capture
+    # and shared risk observation first; each role's dispatch then stops here.
+    _comparison_context_authority().require_fresh_comparison_context(
+        source_repository, consumer="preparation", baseline=baseline_ref, head=head_ref, main_branch=main_branch)
+    if contract_ref is not None:
+        if not (spec_path and project_spec):
+            raise ContractRefRefusal("contract_ref_needs_projection", "--contract-ref needs --spec-path and spec projection")
+        if _captured_inputs is None:
+            original_source_refs['contract'] = contract_ref
+        # Input identity is immutable; later calls still check current-main authority.
+        contract_ref, _ = resolve_contract_ref(source_repository.resolve(), contract_ref, spec_path, main_branch)
+    from suite_lanes import capture_selection
+    suite_capture = capture_selection(source_repository, baseline_ref=baseline_ref, head_ref=head_ref,
+        spec_path=spec_path, main_branch=main_branch, override_commands=suite_commands)
+    if not suite_capture['record']['executable']:
+        raise VerifierSurfacePreparationError('suite_full_command_unavailable')
+    suite_commands = tuple(suite_capture['record']['commands'])
+    from handoff_coverage import capture as capture_handoff_coverage
+    report_paths = tuple(report_paths)
+    coverage_parent = _registered_main_capture_root(source_repository, main_branch)
+    coverage_current_ref = contract_ref or main_branch
+    coverage_record = capture_handoff_coverage(source_repository, candidate=head_ref,
+        spec_id=spec_id, spec_path=spec_path, report_paths=report_paths,
+        current_ref=coverage_current_ref, authority_root=coverage_parent, authorities=coverage_authorities)
+    prehandoff = run_prehandoff_guard(source_repository, head_ref,
+        evidence_path.with_name(evidence_path.stem + '-prehandoff-' + uuid.uuid4().hex), spec_path=spec_path,
+        reuse_from=prehandoff_receipt or evidence_path)
+    suite_commands = tuple(suite_commands)
+    admission = _verification_launch_admission(source_repository, spec_id=spec_id, run_id=run_id,
+        command=' && '.join(suite_commands) or 'contractual no-suite verification', arm='head',
+        action='prepare_dispatch', action_id='prepare-dispatch', phase='prepare',
+        spec_path=spec_path, source_ref=head_ref, context=economics_context, binding=economics_binding)
+    if admission is not None and not admission['launch_allowed']:
+        raise VerifierSurfacePreparationError('verification economics hold: ' + ','.join(admission['reason_codes']))
+    if admission is not None and economics_binding is None:
+        # Direct API/CLI context reaches every subsequent sample too.
+        economics_binding = evidence_path.with_name(evidence_path.stem + '-economics-binding.json')
+        economics_binding.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        economics_binding.write_text(json.dumps(admission['_parent_transport'], sort_keys=True))
     # SPEC-NS-KIT-002-004 R3: refuse a plan whose arms share a device or differ in runtime
     # before any surface exists (ArmIsolationError, never degraded to a preparation error).
+    suite_commands = tuple(suite_commands)
     arm_isolation = build_arm_isolation(
         (arm_isolation or {}).get("devices"), (arm_isolation or {}).get("runtime"),
     )
@@ -3056,6 +5325,18 @@ def prepare_verifier_dispatch(
             for command in suites
         ):
             raise ValueError("suite command discloses the source repository or report path")
+        attested_capture = _prepare_attested_capture_context(source_repository,
+            baseline_ref=baseline_ref, head_ref=head_ref, spec_path=spec_path, spec_id=spec_id,
+            run_id=run_id, report_paths=normalized_reports, context=attestation_context,
+            main_branch=main_branch, dispatch_at=None)
+        retained_capture_history = (_retained_capture_history_context(source_repository,
+            spec_id=spec_id, spec_path=spec_path, main_branch=main_branch, head_ref=head_ref)
+            if attested_capture is None else None)
+        history_paths = ([row['artifact'] for row in attested_capture['capture_history']['entries']]
+            if attested_capture is not None else
+            [row['artifact'] for row in retained_capture_history['history']['entries']]
+            if retained_capture_history is not None else [])
+        dispatch_at = attested_capture['dispatch_at'] if attested_capture is not None else None
         evidence = prepare_verifier_surface(
             source_repository,
             destination,
@@ -3069,12 +5350,52 @@ def prepare_verifier_dispatch(
             project_spec=project_spec,
             contract_ref=contract_ref,
             main_branch=main_branch,
+            document_intake=document_intake,
+            **({'attested_capture_paths': history_paths} if history_paths else {}),
         )
+        if contract_ref is not None:
+            # Keep the caller label as provenance; the commit remains captured.
+            evidence['spec_contract']['ref'] = original_source_refs['contract']
+        if coverage_record is not None:
+            evidence['handoff_coverage'] = coverage_record
+            evidence['handoff_coverage_context'] = {'repository': str(coverage_parent or source_repository.resolve()),
+                'current_ref': coverage_current_ref, 'authority_root': str(coverage_parent) if coverage_parent else None}
+        evidence['prehandoff_context'] = {'repository': str(source_repository.resolve()), 'spec_path': spec_path}
+        if prehandoff is not None:
+            evidence['prehandoff'] = prehandoff
+        if attested_capture is not None:
+            if not _attested_capture_surface_contained(destination, evidence, attested_capture):
+                raise DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid', 'parent capture remains reachable in verifier surface')
+            evidence['attested_capture'] = attested_capture
+        if retained_capture_history is not None:
+            if not _parent_capture_surface_contained(destination, evidence,
+                    root=Path(retained_capture_history['parent_root']), capture_sha256={},
+                    history=retained_capture_history['history']):
+                raise DeclaredInputRefusal('attested_evidence', 'attestation_declaration_invalid',
+                    'retained parent capture remains reachable in verifier surface')
+            evidence['retained_capture_history'] = retained_capture_history
         exact_candidate_revision = _run_git(
             source_repository, "rev-parse", "--verify", f"{head_ref}^{{commit}}"
         ).strip()
+        from risk_tier import capture_committed_risk
+        evidence['suite_capture'] = suite_capture
+        project_verifier = capture_project_verifier(source_repository, head_ref, spec_path=spec_path)
+        if project_verifier is not None:
+            evidence['project_verifier'] = project_verifier
+        evidence['source_refs'] = original_source_refs
+        evidence['risk_assessment'] = capture_committed_risk(source_repository,
+            _registered_main_capture_root(source_repository, main_branch),
+            baseline_ref=baseline_ref, head_ref=exact_candidate_revision,
+            spec_path=spec_path, spec_id=spec_id, main_branch=main_branch)
+        if risk_review_assignment is not None:
+            evidence['risk_review_assignment'] = risk_review_assignment
         if ledger_path is not None:
             evidence["ledger_head"] = _ledger_head_binding(source_repository, head_ref, suites, Path(ledger_path), ledger_identity)
+        from handoff_coverage import validate_projection
+        validate_projection(coverage_record, Path(evidence['surface_repositories']['head']), evidence['surface_commits']['head'])
+        from source_compliance import capture_contract
+        evidence['source_review_contract'] = capture_contract(evidence, spec_id=spec_id, run_id=run_id,
+            spec_path=(evidence.get('spec_normalisation') or {}).get('spec_path'), commands=suite_commands)
         identity = derive_verifier_identity(
             evidence,
             spec_id=spec_id,
@@ -3199,6 +5520,33 @@ def prepare_verifier_dispatch(
         # instead of trusting the record this same call just wrote, then require the
         # projection to be present, byte-exact, regular, read-only, and contained in
         # *both* arms. A projection that cannot be re-derived is not evidence.
+        observed_attested = resolve_declared_attested_evidence(
+            source_repository, baseline_ref=baseline_ref, head_ref=head_ref, spec_path=spec_path)
+        observed_capture_paths = {row['artifact'] for row in observed_attested['entries']} if observed_attested else set()
+        attested_declaration_ready = durable_evidence.get('attested_evidence_declaration') == observed_attested
+        if attested_capture is not None:
+            observed_capture = _prepare_attested_capture_context(source_repository,
+                baseline_ref=baseline_ref, head_ref=head_ref, spec_path=spec_path, spec_id=spec_id,
+                run_id=run_id, report_paths=normalized_reports, context=attestation_context,
+                main_branch=main_branch, dispatch_at=dispatch_at)
+            observed_capture_paths |= {record['artifact'] for record in observed_capture['capture_history']['entries']}
+            attested_declaration_ready = (attested_declaration_ready
+                and durable_evidence.get('attested_capture') == observed_capture
+                and durable_evidence.get('attested_capture_artifact_paths') == sorted(observed_capture_paths)
+                and _attested_capture_surface_contained(destination, durable_evidence, observed_capture))
+        else:
+            attested_declaration_ready = attested_declaration_ready and 'attested_capture' not in durable_evidence
+            observed_retained_history = _retained_capture_history_context(source_repository,
+                spec_id=spec_id, spec_path=spec_path, main_branch=main_branch, head_ref=head_ref)
+            attested_declaration_ready = (attested_declaration_ready
+                and durable_evidence.get('retained_capture_history') == observed_retained_history)
+            if observed_retained_history is not None:
+                observed_capture_paths |= {row['artifact'] for row in observed_retained_history['history']['entries']}
+                attested_declaration_ready = (attested_declaration_ready
+                    and durable_evidence.get('attested_capture_artifact_paths') == sorted(observed_capture_paths)
+                    and _parent_capture_surface_contained(destination, durable_evidence,
+                        root=Path(observed_retained_history['parent_root']), capture_sha256={},
+                        history=observed_retained_history['history']))
         recorded_inputs = durable_evidence.get("declared_external_inputs")
         observed_inputs, observed_records = resolve_declared_external_inputs(
             source_repository,
@@ -3287,7 +5635,7 @@ def prepare_verifier_dispatch(
                 _tracked_report_objects(source_repository, baseline_ref, report_paths=normalized_reports),
                 _tracked_report_objects(source_repository, head_ref, report_paths=normalized_reports),
                 observed_same_spec, observed_same_spec_metrics,
-            ),
+            ) | observed_capture_paths,
         )
         if observed_evidence is None:
             evidence_ready = (
@@ -3318,6 +5666,8 @@ def prepare_verifier_dispatch(
         if spec_path and project_spec:
             spec_rel = _normalise_repo_path(spec_path)
             withheld_now = sorted({*normalized_reports, *observed_same_spec, *observed_same_spec_metrics})
+            if observed_capture_paths:
+                withheld_now = sorted(set(withheld_now) | observed_capture_paths)
             observed_arms: dict[str, dict[str, Any]] = {}
             spec_ready = True
             observed_contract: dict[str, str] | None = None
@@ -3327,6 +5677,7 @@ def prepare_verifier_dispatch(
                 contract_body, contract_arm, observed_contract = _contract_projection(
                     source_repository, contract_ref, spec_rel, main_branch, withheld_now,
                 )
+                observed_contract['ref'] = original_source_refs['contract']
             spec_ready = spec_ready and durable_evidence.get("spec_contract") == observed_contract
             for label, ref in (("baseline", baseline_ref), ("head", head_ref)):
                 if contract_ref is not None:
@@ -3337,6 +5688,7 @@ def prepare_verifier_dispatch(
                 else:
                     body, observed_arms[label] = _spec_projection_for_ref(
                         source_repository, ref, spec_rel, withheld_now,
+                        main_branch=main_branch,
                     )
                 if body is None:
                     continue
@@ -3356,11 +5708,61 @@ def prepare_verifier_dispatch(
                 )
             else:
                 spec_ready = spec_ready and recorded_spec is None
+        # BUG316: role/access metadata is recomputed from the same exact source
+        # pair, not trusted because the materializer just wrote a JSON record.
+        observed_intake = resolve_document_intake(source_repository, baseline_ref=baseline_ref, head_ref=head_ref,
+            spec_id=spec_id, spec_path=spec_path,
+            excluded_paths=_withheld_report_paths(normalized_reports,
+                _tracked_report_objects(source_repository, baseline_ref, report_paths=normalized_reports),
+                _tracked_report_objects(source_repository, head_ref, report_paths=normalized_reports),
+                observed_same_spec, observed_same_spec_metrics) |
+                observed_capture_paths,
+                classification=document_intake)
+        if observed_intake["manifest"]["documents"] or observed_capture_paths.intersection(observed_intake['manifest']['source_changed_paths']):
+            observed_intake = {**observed_intake, "projected_path": DOCUMENT_INTAKE_PATH,
+                "projected_sha256": hashlib.sha256(_document_intake_bytes(observed_intake)).hexdigest(),
+                "retained_probes": _document_retained_probes(destination, durable_evidence["surface_repositories"], observed_intake),
+                "object_probes": _document_object_probes(source_repository, destination, observed_intake,
+                    {"baseline": baseline_ref, "head": head_ref})}
+            optional_union = {p for values in observed_intake["withheld"].values() for p in values}
+            expected_probes = ({(arm, p) for arm in ARM_LABELS for p in excluded_paths - optional_union}
+                               | {(arm, p) for arm in ARM_LABELS for p in observed_intake["withheld"][arm]})
+            document_ready = (durable_evidence.get(DOCUMENT_INTAKE_KEY) == observed_intake
+                and observed_intake["manifest"]["candidate_revision_digest"] == identity["candidate_revision_digest"]
+                and all(row["object_unreachable"] and row["path_unreachable"] and row["filesystem_unreachable"] for row in observed_intake["object_probes"])
+                and all(row["retained_exact"] for row in observed_intake["retained_probes"])
+                and all(_projection_is_contained(Path(arm), DOCUMENT_INTAKE_PATH, observed_intake["projected_sha256"])
+                        for arm in durable_evidence["surface_repositories"].values())
+                and all(hashlib.sha256(_git_bytes(destination, "show", f"verifier-{arm}:{DOCUMENT_INTAKE_PATH}")).hexdigest()
+                        == observed_intake["projected_sha256"] for arm in ARM_LABELS))
+        else:
+            document_ready = (DOCUMENT_INTAKE_KEY not in durable_evidence
+                and all(not (Path(arm) / DOCUMENT_INTAKE_PATH).exists() and not (Path(arm) / DOCUMENT_INTAKE_PATH).is_symlink()
+                        for arm in durable_evidence["surface_repositories"].values()))
+        if durable_evidence.get('source_review_contract') != capture_contract(durable_evidence,
+                spec_id=spec_id, run_id=run_id, spec_path=(durable_evidence.get('spec_normalisation') or {}).get('spec_path'),
+                commands=suite_commands):
+            raise ValueError('source_review_contract_changed')
+        from suite_lanes import validate_capture
+        validate_capture(durable_evidence['suite_capture'], candidate_revision=exact_candidate_revision,
+            parent_root=_registered_main_capture_root(source_repository, main_branch))
+        from risk_tier import validate_committed_risk
+        if durable_evidence.get('project_verifier') != capture_project_verifier(source_repository, head_ref, spec_path=spec_path):
+            raise ValueError('verify_dispatch_binding_changed')
+        if durable_evidence.get('handoff_coverage') != capture_handoff_coverage(source_repository,
+                candidate=head_ref, spec_id=spec_id, spec_path=spec_path, report_paths=normalized_reports,
+                current_ref=coverage_current_ref, authority_root=coverage_parent, authorities=coverage_authorities):
+            raise ValueError('coverage_binding_changed')
+        validate_committed_risk(durable_evidence['risk_assessment'],
+            parent_root=_registered_main_capture_root(source_repository, main_branch),
+            candidate_revision=exact_candidate_revision)
         ready = (
             projection_ready
+            and attested_declaration_ready
             and proof_ready
             and evidence_ready
             and spec_ready
+            and document_ready
             and placeholders_ready
             and durable_evidence == evidence
             and bool(normalized_reports)
@@ -3422,6 +5824,9 @@ def prepare_verifier_dispatch(
                 for label in ("baseline", "head")
             )
         )
+    except DeclaredInputRefusal as exc:
+        _write_refusal_evidence(evidence_path, spec_id, spec_path, exc)
+        raise VerifierSurfacePreparationError('verifier surface preparation failed') from exc
     except Exception as exc:
         raise VerifierSurfacePreparationError("verifier surface preparation failed") from exc
 
@@ -3430,12 +5835,10 @@ def prepare_verifier_dispatch(
     ledger_baseline = None
     if ledger_path is not None:
         baseline_identity = ledger_identity or {}
-        if suites and isinstance(baseline_identity, Mapping) and baseline_identity.get('command'):
-            # Bind reuse to the command actually assigned, not a stale identity-file command.
-            baseline_identity = {**baseline_identity, 'command': suites[0] if len(suites) == 1 else json.dumps(suites)}
         ledger_baseline = _project_ledger_baseline(
             source_repository, destination, durable_evidence, baseline_ref,
             Path(ledger_path), baseline_identity, evidence_path, ledger_now,
+            suites=suites,
         )
     flaky = False
     if ledger_path is not None:
@@ -3460,12 +5863,27 @@ def prepare_verifier_dispatch(
             spec_id=spec_id, run_id=run_id, baseline_ref=baseline_ref,
             head_ref=head_ref, suite_commands=suites, evidence=durable_evidence,
         )
-    setup = _dispatch_environment_setup(durable_evidence, suites, evidence_path, spec_id, run_id)
+    setup = _dispatch_environment_setup(durable_evidence, suites, evidence_path, spec_id, run_id, materialize=materialize_suite_environment)
     if setup is not None:
         durable_evidence['suite_environment'] = setup
         evidence_bytes = (json.dumps(durable_evidence, indent=2, sort_keys=True) + '\n').encode()
         evidence_path.write_bytes(evidence_bytes)
+    if economics_binding is not None:
+        transport = json.loads(economics_binding.read_text())
+        transport['arms'] = {label: {'root': str(path), 'commit': durable_evidence['surface_commits'][label],
+            'footprint': {'tree': fp.tree, 'porcelain': fp.porcelain}}
+            for label, path in durable_evidence['surface_repositories'].items()
+            for fp in [capture_verifier_footprint(Path(path))]}
+        economics_binding.write_text(json.dumps(transport, sort_keys=True))
+    # Observational only: a storage failure cannot authorize or cancel verification.
+    try:
+        from loop_events import open_run_log, record_suite_selection
+        event_install = source_repository / Path(suite_capture['config_path']).parent
+        record_suite_selection(open_run_log(event_install, run_id), spec_id, suite_capture['record'])
+    except Exception:
+        pass
     return PreparedVerifierDispatch(
+        economics_binding=str(economics_binding.resolve()) if economics_binding else None,
         suite_environment=setup,
         repository=destination,
         evidence_path=evidence_path.resolve(),
@@ -3499,6 +5917,7 @@ def _project_ledger_baseline(
     identity_extras: dict[str, Any],
     evidence_path: Path,
     now: Any,
+    *, suites: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """SPEC-NS-KIT-002-002 R5: project a matching main ledger read-only into both arms.
 
@@ -3507,11 +5926,10 @@ def _project_ledger_baseline(
     re-derived) yields `not_matched` and the verifier runs a real baseline. The head arm
     is never affected; it always gets its own full run.
     """
-    outcome: dict[str, Any] = {"status": "not_matched", "reason": "ledger_error"}
+    outcome: dict[str, Any] = {"status": "not_matched", "reason": "projection_failed"}
     try:
-        if not isinstance(identity_extras, Mapping) or not identity_extras.get("command"):
-            raise LedgerError("ledger identity command is missing")
-        record = load_ledger(ledger_path)
+        identity_extras = ledger_identity_extras(identity_extras, suites=suites)
+        record = read_ledger_for_reuse(ledger_path)
         try:
             relative = ledger_path.resolve().relative_to(source_repository).as_posix()
         except ValueError:
@@ -3553,8 +5971,8 @@ def _project_ledger_baseline(
                 **({"inputs": decision["inputs"], "inputs_digest": decision["inputs_digest"]}
                    if "inputs" in decision else {}),
             }
-    except Exception:  # noqa: BLE001 - fail closed to a real baseline run
-        outcome = {"status": "not_matched", "reason": "ledger_error"}
+    except Exception as error:  # noqa: BLE001 - fail closed to a real baseline run
+        outcome = {"status": "not_matched", "reason": error.reason if isinstance(error, LedgerRefusal) else "projection_failed"}
         for raw in evidence.get("surface_repositories", {}).values():
             stale = Path(raw) / ".nightshift-ledger" / "baseline.json"
             if stale.exists():
@@ -3589,6 +6007,7 @@ def contamination_exposures(value: Any) -> list[dict[str, Any]] | None:
             or item.get("timing") not in CONTAMINATION_TIMINGS
             or not set(item) <= CONTAMINATION_KEYS
             or not isinstance(item.get("detail", ""), str)
+            or ('kit_mandated_command' in item and type(item['kit_mandated_command']) is not bool)
         ):
             return None
     return list(items)
@@ -3630,7 +6049,7 @@ def verifier_surface_self_test() -> dict[str, Any]:
         surface = root / "surface"
         no_suite_surface = root / "surface-no-suite"
         source.mkdir()
-        subprocess.run(["git", "init", "-q", str(source)], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(source)], check=True)
         _run_git(source, "config", "user.name", "Nightshift smoke")
         _run_git(source, "config", "user.email", "smoke@example.invalid")
         (source / "code.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -3670,7 +6089,7 @@ def verifier_surface_self_test() -> dict[str, Any]:
         # the candidate could add mid-run would not be identical across the arms.
         evidence_source = root / "evidence-source"
         evidence_source.mkdir()
-        subprocess.run(["git", "init", "-q", str(evidence_source)], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(evidence_source)], check=True)
         _run_git(evidence_source, "config", "user.name", "Nightshift smoke evidence")
         _run_git(evidence_source, "config", "user.email", "evidence@example.invalid")
         (evidence_source / "results").mkdir()
@@ -3694,11 +6113,46 @@ def verifier_surface_self_test() -> dict[str, Any]:
             f"{EXTERNAL_INPUT_SEPARATOR}canonical/reports/OTHER-SPEC/fixture.md\n---\n",
             encoding="utf-8",
         )
+        # Exercise the current public contracts with real, committed toy inputs.
+        from handoff_coverage import obligations, digest as coverage_digest
+        home = source / ".nightshift"
+        home.mkdir()
+        (source / "canonical/config.yaml").write_text("commands:\n  test: python -m pytest -q\n")
+        (home / "scope_guard.py").write_bytes(Path(__file__).with_name("scope_guard.py").read_bytes())
+        checks = source / "tests"
+        checks.mkdir()
+        (checks / "test_smoke.py").write_text("from pathlib import Path\n\ndef test_code():\n    assert Path('code.py').read_text() in {'VALUE = 1\\n', 'VALUE = 2\\n'}\n")
+        (checks / "test_document.py").write_bytes((checks / "test_smoke.py").read_bytes())
+        contract = "\n## Requirements\n\n- [ ] R1: Preserve readable assigned fixture inputs.\n\n## Acceptance Criteria\n\n- [ ] AC1: Read the supplied code value as one or two.\n"
+        smoke_spec.write_text(smoke_spec.read_text() + contract)
+        denied_spec.write_text(denied_spec.read_text() + contract)
+        docs_spec = source / "canonical/specs/DOCS-ONLY.md"
+        docs_spec.write_text("---\nid: DOCS-ONLY\nscope:\n  write: [docs/readme.md]\n---\n" + contract)
+        def smoke_map(spec, identity):
+            rows = obligations(spec.read_text())
+            check_path = "tests/test_smoke.py" if identity == "SMOKE" else "tests/test_document.py"
+            return "\n```nightshift-handoff-map\n" + json.dumps({"schema_version": 1,
+                "spec_id": identity, "contract_sha256": coverage_digest(rows),
+                "rows": [{"id": key, "checks": [{"kind": "python", "path": check_path,
+                    "selector": "test_code", "intended_behavior": "Read the actual assigned code file and require its baseline or head value"}]} for key in rows]}) + "\n```\n"
+        docs_report = source / "canonical/reports/docs-only.md"
+        docs_report.write_text("docs structural mapping\n" + smoke_map(docs_spec, "DOCS-ONLY"))
+        def smoke_review(baseline_ref, head_ref, selected, identity, report_path):
+            review = document_intake_inventory(source, baseline_ref=baseline_ref, head_ref=head_ref,
+                spec_id=identity, spec_path=selected, excluded_paths=(report_path, "canonical/reports/docs-only.md"))
+            roles = {name: "product_source" for name in ("code.py", "tests/test_smoke.py", "canonical/config.yaml", ".nightshift/scope_guard.py", "AGENTS.md", "docs/AGENTS.md",
+                "canonical/specs/SMOKE.md", "canonical/specs/SMOKE-DENIED.md", "canonical/specs/DOCS-ONLY.md")}
+            for row in review["documents"]:
+                role = roles[row["path"]]
+                for entry in row["arms"].values():
+                    if entry is not None:
+                        entry["classification"] = role
+            return review
         _run_git(source, "add", "-A")
         _run_git(source, "commit", "-qm", "baseline")
         baseline = _run_git(source, "rev-parse", "HEAD").strip()
         report = source / "canonical/reports/nightshift-report.md"
-        report.write_text("worker conclusion\n", encoding="utf-8")
+        report.write_text("worker conclusion\n" + smoke_map(smoke_spec, "SMOKE"), encoding="utf-8")
         (source / "code.py").write_text("VALUE = 2\n", encoding="utf-8")
         _run_git(source, "add", "-A")
         _run_git(source, "commit", "-qm", "head")
@@ -3709,17 +6163,29 @@ def verifier_surface_self_test() -> dict[str, Any]:
             evidence_path=root / "containment.json",
             spec_id="SMOKE", run_id="smoke-run",
             suite_commands=["python -m pytest -q"],
+            spec_path="canonical/specs/SMOKE.md", project_spec=True,
+            document_intake=smoke_review(baseline, head, "canonical/specs/SMOKE.md", "SMOKE", "canonical/reports/nightshift-report.md"),
         )
         no_suite = prepare_verifier_dispatch(
-            source, no_suite_surface, baseline_ref=baseline, head_ref=head,
-            report_paths=["canonical/reports/nightshift-report.md"],
+            source, no_suite_surface, baseline_ref=baseline, head_ref=baseline,
+            report_paths=["canonical/reports/docs-only.md"],
             evidence_path=root / "containment-no-suite.json",
-            spec_id="SMOKE", run_id="smoke-run-no-suite",
+            spec_id="DOCS-ONLY", run_id="smoke-run-no-suite",
+            spec_path="canonical/specs/DOCS-ONLY.md", project_spec=True,
+            document_intake=smoke_review(baseline, baseline, "canonical/specs/DOCS-ONLY.md", "DOCS-ONLY", "canonical/reports/docs-only.md"),
         )
         plan = prepared.public_plan()
         no_suite_plan = no_suite.public_plan()
         forbidden_values = {str(source.resolve()), "canonical/reports/nightshift-report.md"}
-        serialized_plans = json.dumps([plan, no_suite_plan], sort_keys=True)
+        import copy
+        privacy_plans = copy.deepcopy([plan, no_suite_plan])
+        for public, baseline_ref, head_ref in zip(privacy_plans, (baseline, baseline), (head, baseline)):
+            expected_names = sorted(filter(None, _run_git(source, "diff", "--no-renames", "--name-only", baseline_ref, head_ref, "--").splitlines()))
+            intake = public.get("document_intake")
+            inventory = intake["manifest"].pop("source_changed_paths") if intake is not None else []
+            if inventory != expected_names:
+                raise RuntimeError("complete original-source inventory contract failed")
+        serialized_plans = json.dumps(privacy_plans, sort_keys=True)
         if any(value in serialized_plans for value in forbidden_values):
             raise RuntimeError("dispatch plan disclosed source repository or report path")
         if (
@@ -3758,7 +6224,7 @@ def verifier_surface_self_test() -> dict[str, Any]:
         if evidence["same_spec_excluded_paths"] != {
             "canonical/reports/SMOKE/earlier-round.md": "path"
         } or set(evidence["retained_historical_report_sha256"]) != {
-            "canonical/reports/OTHER-SPEC/fixture.md"
+            "canonical/reports/OTHER-SPEC/fixture.md", "canonical/reports/docs-only.md"
         }:
             raise RuntimeError("same-spec containment smoke contract failed")
         if (surface / "canonical/reports/SMOKE/earlier-round.md").exists() or not (
@@ -3813,7 +6279,8 @@ def verifier_surface_self_test() -> dict[str, Any]:
             report_paths=["canonical/reports/nightshift-report.md"],
             evidence_path=root / "containment-external.json",
             spec_id="SMOKE", run_id="smoke-run-external",
-            spec_path="canonical/specs/SMOKE.md",
+            spec_path="canonical/specs/SMOKE.md", project_spec=True,
+            document_intake=smoke_review(baseline, head, "canonical/specs/SMOKE.md", "SMOKE", "canonical/reports/nightshift-report.md"),
         )
         admitted = external.evidence.get("declared_external_inputs")
         projected_relative = (
@@ -3856,7 +6323,8 @@ def verifier_surface_self_test() -> dict[str, Any]:
                 report_paths=["canonical/reports/nightshift-report.md"],
                 evidence_path=refused_evidence_path,
                 spec_id="SMOKE", run_id="smoke-run-refused",
-                spec_path="canonical/specs/SMOKE-DENIED.md",
+                spec_path="canonical/specs/SMOKE-DENIED.md", project_spec=True,
+                document_intake=smoke_review(baseline, head, "canonical/specs/SMOKE-DENIED.md", "SMOKE", "canonical/reports/nightshift-report.md"),
             )
         except VerifierSurfacePreparationError:
             refusal = json.loads(refused_evidence_path.read_text(encoding="utf-8"))
@@ -3899,10 +6367,9 @@ def verifier_surface_self_test() -> dict[str, Any]:
 
 def capture_verifier_footprint(worktree: Path) -> GitFootprint:
     """Capture the verifier footprint from its assigned worktree only."""
-    return GitFootprint(
-        tree=_run_git(worktree, "rev-parse", "HEAD^{tree}").strip(),
-        porcelain=_run_git(worktree, "status", "--porcelain=v1", "--untracked-files=all"),
-    )
+
+    from nightshift_verification.native_context import capture_verifier_footprint as implementation
+    return implementation(worktree)
 
 
 def porcelain_entries(porcelain: str) -> set[str]:
@@ -4006,6 +6473,8 @@ class VerificationIssue:
     line: int | None = None
     rationale: str | None = None
     follow_up: str | None = None
+    finding_id: str | None = None
+    finding_class: str | None = None
 
     def validate(self) -> list[str]:
         errors = []
@@ -4018,6 +6487,11 @@ class VerificationIssue:
                 errors.append(f"missing issue field: {field_name}")
         if self.severity == "WARNING" and not (self.rationale or self.follow_up):
             errors.append("WARNING issue requires rationale or follow_up")
+        if self.finding_id is not None and (not isinstance(self.finding_id, str) or not self.finding_id.strip()):
+            errors.append("finding_id must be a nonempty string when supplied")
+        if self.finding_class is not None and (not self.finding_id or not isinstance(self.finding_class, str)
+                                               or not self.finding_class.strip()):
+            errors.append("finding_class requires a stable finding_id and a nonempty class")
         return errors
 
 
@@ -4031,6 +6505,7 @@ class VerificationReport:
     tool: str = "nightshift"
     model: str | None = None
     skipped_checks: list[dict[str, str]] = field(default_factory=list)
+    advisory_judge: dict[str, Any] | None = None
 
     @property
     def final_assessment(self) -> str:
@@ -4043,6 +6518,12 @@ class VerificationReport:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["issues"] = [asdict(issue) for issue in self.issues]
+        for issue in data["issues"]:
+            for optional in ("finding_id", "finding_class"):
+                if issue[optional] is None:
+                    del issue[optional]  # preserve the legacy serialization shape
+        if data["advisory_judge"] is None:
+            del data["advisory_judge"]  # disabled role preserves the legacy byte shape
         data["final_assessment"] = self.final_assessment
         return data
 
@@ -4051,7 +6532,7 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def make_report(spec_id: str, *, issues: Iterable[VerificationIssue] = (), commands_run: list[dict[str, Any]] | None = None, dimensions: dict[str, dict[str, Any]] | None = None, skipped_checks: list[dict[str, str]] | None = None) -> VerificationReport:
+def make_report(spec_id: str, *, issues: Iterable[VerificationIssue] = (), commands_run: list[dict[str, Any]] | None = None, dimensions: dict[str, dict[str, Any]] | None = None, skipped_checks: list[dict[str, str]] | None = None, advisory_judge: dict[str, Any] | None = None) -> VerificationReport:
     base_dimensions = {
         "completeness": {"status": "pass", "summary": "No completeness issues found."},
         "correctness": {"status": "pass", "summary": "No correctness issues found."},
@@ -4072,6 +6553,7 @@ def make_report(spec_id: str, *, issues: Iterable[VerificationIssue] = (), comma
         issues=issue_list,
         commands_run=commands_run or [],
         skipped_checks=skipped_checks or [],
+        advisory_judge=copy.deepcopy(advisory_judge),
     )
 
 
@@ -4133,6 +6615,9 @@ def render_markdown(data: dict[str, Any]) -> str:
         lines += ["", "## Skipped Checks"]
         for skipped in data["skipped_checks"]:
             lines.append(f"- {skipped.get('name')}: {skipped.get('reason')}")
+    if data.get("advisory_judge") is not None:
+        lines += ["", "## Advisory judge", "Advisory only; acceptance remains deterministic.",
+                  "```json", json.dumps(data["advisory_judge"], sort_keys=True, indent=2), "```"]
     return "\n".join(lines) + "\n"
 
 
@@ -4170,6 +6655,13 @@ def completion_gate(report_json: Path, *, override_reason_file: Path | None = No
         return False, ["WARNING issue lacks rationale/follow_up: " + warnings[0].get("summary", "warning")]
     if data.get("final_assessment") == "pass_with_warnings" and override_reason_file and not override_reason_file.exists():
         return False, [f"warning acceptance requires override reason file: {override_reason_file}"]
+    if report_json.parent.parent.name == "reports":
+        import findings_ledger
+        try:
+            findings_ledger.require_terminal_clear(
+                report_json.parent.parent.parent / "metrics" / findings_ledger.FILENAME, data["spec_id"])
+        except (OSError, findings_ledger.FindingsError) as exc:
+            return False, [str(exc)]
     return True, []
 
 
@@ -4235,351 +6727,110 @@ def recorded_preflight_digest(
 # SPEC-NS-KIT-002-001: suite-sample wrapper and per-project throughput report.
 # ---------------------------------------------------------------------------
 
-_PYTEST_COUNT_RE = re.compile(r"(\d+) (passed|failed|skipped|errors?)\b")
-_UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in ", re.M)
-_UNITTEST_SKIP_RE = re.compile(r"skipped=(\d+)")
-_XCODE_EXECUTED_RE = re.compile(
-    r"Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?\d+ failures? "
-    r"\(\d+ unexpected\) in [0-9.]+ \(([0-9.]+)\) seconds"
-)
-_NS_PHASE_RE = re.compile(r"^NS-PHASE (\w+)=([0-9]+(?:\.[0-9]+)?)\s*$", re.M)
-_IOS_PHASE_KEYS = ("simulator_create_s", "simulator_boot_s", "build_for_testing_s", "test_execution_s")
+_PYTEST_COUNT_RE = _native_evidence._PYTEST_COUNT_RE if _native_evidence is not None else (re.compile('(\\d+) (passed|failed|skipped|errors?)\\b'))
+_UNITTEST_RAN_RE = _native_evidence._UNITTEST_RAN_RE if _native_evidence is not None else (re.compile('^Ran (\\d+) tests? in ', re.M))
+_UNITTEST_SKIP_RE = _native_evidence._UNITTEST_SKIP_RE if _native_evidence is not None else (re.compile('skipped=(\\d+)'))
+_XCODE_EXECUTED_RE = _native_evidence._XCODE_EXECUTED_RE if _native_evidence is not None else (re.compile('Executed (\\d+) tests?, with (?:(\\d+) tests? skipped and )?\\d+ failures? \\(\\d+ unexpected\\) in [0-9.]+ \\(([0-9.]+)\\) seconds'))
+_NS_PHASE_RE = _native_evidence._NS_PHASE_RE if _native_evidence is not None else (re.compile('^NS-PHASE (\\w+)=([0-9]+(?:\\.[0-9]+)?)\\s*$', re.M))
+_IOS_PHASE_KEYS = _native_evidence._IOS_PHASE_KEYS if _native_evidence is not None else (('simulator_create_s', 'simulator_boot_s', 'build_for_testing_s', 'test_execution_s'))
 
 
 def parse_suite_output(output: str, *, xcode: bool = False) -> dict[str, Any]:
     """Best-effort executed/skipped counts and iOS phases; unknown stays `unavailable`."""
-    result: dict[str, Any] = {"executed_tests": "unavailable", "skipped_tests": "unavailable"}
-    phases: dict[str, Any] = {}
-    executed = _XCODE_EXECUTED_RE.findall(output)
-    if executed:
-        count, skipped, wall = executed[-1]
-        result["executed_tests"], result["skipped_tests"] = int(count), int(skipped or 0)
-        phases["test_execution_s"] = float(wall)
-    else:
-        summary = [ln for ln in output.splitlines() if _PYTEST_COUNT_RE.search(ln) and " in " in ln]
-        ran = _UNITTEST_RAN_RE.findall(output)
-        if summary:
-            counts: dict[str, int] = {}
-            for number, word in _PYTEST_COUNT_RE.findall(summary[-1]):
-                counts["error" if word.startswith("error") else word] = int(number)
-            result["executed_tests"] = (
-                counts.get("passed", 0) + counts.get("failed", 0) + counts.get("error", 0)
-            )
-            result["skipped_tests"] = counts.get("skipped", 0)
-        elif ran:
-            result["executed_tests"] = int(ran[-1])
-            skipped = _UNITTEST_SKIP_RE.findall(output)
-            result["skipped_tests"] = int(skipped[-1]) if skipped else 0
-    for name, value in _NS_PHASE_RE.findall(output):
-        phases[name] = float(value)
-    if xcode:
-        result["ios_phases"] = {k: v for k, v in phases.items() if k in _IOS_PHASE_KEYS}
-    return result
+
+    return _evidence_codec().parse_suite_output(output, xcode=xcode)
 
 
-def run_suite_sample(
-    command: list[str], *, spec_id: str, arm: str, suite: str, sample: int,
-    metrics_dir: Path, xcode: bool = False, output_dir: Path | None = None,
-    heavy: bool = False, lease_store: Any = None, heavy_config: Mapping[str, Any] | None = None,
-) -> int:
-    """Run a suite command transparently and record one sample; return its exit code.
+def preflight_verification_destinations(*, metrics_dir: Path, output_dir: Path | None,
+                                       read_only_arms: Iterable[Path] = (),
+                                       temporary_dir: Path | None = None,
+                                       environment: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Resolve every actual sink before mkdir, setup, spool or native execution."""
 
-    SPEC-NS-KIT-002-007: a heavy command (config `heavy_suite.command_patterns`) first takes the
-    per-host advisory lease and records its gate wait as the `coordination_gate_wait` stage; the
-    sample's wall time starts after acquisition. With `output_dir` the full output is persisted
-    privately before a bounded summary (path, sha256, head/tail, exit marker) is printed."""
-    import preflight
-    try:
-        _suite_sample_stem(spec_id, arm, suite, sample)
-    except ValueError as error:
-        print(f"suite-sample: {error}", file=sys.stderr)
-        return 64
-    setup_root = metrics_dir / '_wip' / 'suite-environment'
-    try:
-        setup_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        actual_output = output_dir if output_dir is not None else metrics_dir / 'suite-sample'
-        actual_output.mkdir(parents=True, exist_ok=True, mode=0o700)
-        record = verification_environment_setup(command, root=Path.cwd(), output_root=actual_output)
-        persist_private(setup_root, f'{spec_id}-{arm}-{sample}-{uuid.uuid4().hex}.json', json.dumps(record, sort_keys=True))
-    except (ValueError, OSError) as error:
-        print('suite-sample: setup evidence unavailable; suite not launched', file=sys.stderr)
-        return 78
-    if not record['launch_allowed']:
-        print('suite-sample: setup gap: ' + ','.join(record['reason_codes']) + '; suite not launched', file=sys.stderr)
-        return 78
-    if heavy:
-        try:
-            config = dict(heavy_config) if heavy_config is not None else load_heavy_config(
-                resolve_kit_root(Path.cwd()) / "config.yaml")
-        except Exception:  # noqa: BLE001 - no kit root: defaults
-            config = dict(HEAVY_DEFAULTS)
-        if is_heavy_command(" ".join(command), config["command_patterns"]):
-            store = lease_store if lease_store is not None else CoordinatorLeaseStore()
-            with heavy_suite_lease(store, session=lease_session_id(), wait_limit_s=float(config["wait_limit_s"]),
-                                   poll_s=float(config["poll_s"])) as lease:
-                code = _run_suite_sample(command, spec_id=spec_id, arm=arm, suite=suite, sample=sample,
-                                         metrics_dir=metrics_dir, xcode=xcode, output_dir=output_dir)
-            try:
-                _record_gate_wait(metrics_dir, spec_id, lease["gate_wait_s"])
-            except (ValueError, OSError, TimeoutError) as exc:
-                print(f"suite-sample: gate-wait metrics: {exc}; native exit retained: {code}", file=sys.stderr)
-            return code
-    return _run_suite_sample(command, spec_id=spec_id, arm=arm, suite=suite, sample=sample,
-                             metrics_dir=metrics_dir, xcode=xcode, output_dir=output_dir)
+    from nightshift_verification.native_context import preflight_verification_destinations as implementation
+    return implementation(metrics_dir=metrics_dir, output_dir=output_dir, read_only_arms=read_only_arms, temporary_dir=temporary_dir, environment=environment)
+
+
+def _verification_launch_admission(repository: Path, *, spec_id: str, run_id: str, command: str,
+                                   arm: str, action: str, action_id: str, phase: str,
+                                   spec_path: str | None = None, source_ref: str = 'HEAD',
+                                   context: Mapping[str, Any] | None = None,
+                                   binding: Path | None = None,
+                                   environment: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    from nightshift_verification.native_context import _verification_launch_admission as implementation
+    return implementation(repository, spec_id=spec_id, run_id=run_id, command=command, arm=arm, action=action, action_id=action_id, phase=phase, spec_path=spec_path, source_ref=source_ref, context=context, binding=binding, environment=environment)
+
+
+def run_suite_sample(command: list[str], *, spec_id: str, arm: str, suite: str, sample: int, metrics_dir: Path, xcode: bool=False, output_dir: Path | None=None, heavy: bool=False, lease_store: Any=None, heavy_config: Mapping[str, Any] | None=None, economics_context: Mapping[str, Any] | None=None, economics_binding: Path | None=None, read_only_arms: Iterable[Path]=(), temporary_dir: Path | None=None, native_timeout_s: float | None=None, dispatch_plan: Mapping[str, Any] | None=None, source_review: Mapping[str, Any] | None=None) -> int:
+    from nightshift_verification.native_backend import run_suite_sample as implementation
+    from nightshift_verification.native_backend import SampleServices
+    services = SampleServices(preflight_verification_destinations=preflight_verification_destinations, _verification_launch_admission=_verification_launch_admission, _suite_sample_stem=_suite_sample_stem, verification_environment_setup=verification_environment_setup, persist_private=persist_private, _run_suite_sample=_run_suite_sample, _record_gate_wait=_record_gate_wait, load_heavy_config=load_heavy_config, is_heavy_command=is_heavy_command, CoordinatorLeaseStore=CoordinatorLeaseStore, lease_session_id=lease_session_id, heavy_suite_lease=heavy_suite_lease, resolve_kit_root=resolve_kit_root)
+    return implementation(command, spec_id=spec_id, arm=arm, suite=suite, sample=sample, metrics_dir=metrics_dir, xcode=xcode, output_dir=output_dir, heavy=heavy, lease_store=lease_store, heavy_config=heavy_config, economics_context=economics_context, economics_binding=economics_binding, read_only_arms=read_only_arms, temporary_dir=temporary_dir, native_timeout_s=native_timeout_s, dispatch_plan=dispatch_plan, source_review=source_review, services=services)
 
 
 def _record_gate_wait(metrics_dir: Path, spec_id: str, waited_s: float) -> None:
-    import record_metrics
-
-    try:
-        sidecar = record_metrics.load_timing_sidecar(record_metrics.timing_sidecar_path(metrics_dir, spec_id))
-        before = sidecar["stages"].get("coordination_gate_wait")
-        total = (before if _positive(before) else 0.0) + waited_s
-        record_metrics.append_timing_record(metrics_dir, spec_id, "stage",
-                                            {"stage": "coordination_gate_wait", "seconds": round(total, 3)})
-    except (ValueError, OSError, TimeoutError) as exc:
-        print(f"suite-sample: could not record gate wait: {exc}", file=sys.stderr)
+    from nightshift_verification.native_backend import _record_gate_wait as implementation
+    return implementation(metrics_dir, spec_id, waited_s)
 
 
 class _SuiteSampleSpool:
-    """Preopened raw/native records survive failure of optional final projections."""
+    """Lazy compatibility adapter for the sole durable capture implementation."""
 
     def __init__(self, root: Path, stem: str):
-        self.root, self.stem = root, stem
-        self.directory = Path(tempfile.mkdtemp(prefix=".suite-sample-", dir=root))
-        self.raw = None
-        self.journal = None
-        try:
-            self.raw = open(self.directory / "raw.log", "xb")
-            self.journal = open(self.directory / "native.jsonl", "xb")
-            # An actual write/fsync probe, not a permission-bit guess.
-            self.raw.flush()
-            os.fsync(self.raw.fileno())
-            self.journal.write(b"preflight\n")
-            self.journal.flush()
-            os.fsync(self.journal.fileno())
-            self.journal.seek(0)
-            self.journal.truncate()
-            self.journal.flush()
-            os.fsync(self.journal.fileno())
-        except BaseException:
-            self.close()
-            raise
+        from nightshift_verification.native_capture import SuiteSampleSpool
+        self._spool = SuiteSampleSpool(root, stem, persist_private=persist_private)
 
-    def write_raw(self, data: bytes) -> None:
-        assert self.raw is not None
-        self.raw.write(data)
+    def __getattr__(self, name):
+        return getattr(self._spool, name)
 
-    def sync_raw(self) -> None:
-        assert self.raw is not None
-        self.raw.flush()
-        os.fsync(self.raw.fileno())
+    def write_raw(self, data):
+        return self._spool.write_raw(data)
 
-    def append(self, record: Mapping[str, Any]) -> None:
-        assert self.journal is not None
-        self.journal.write((json.dumps(record, sort_keys=True) + "\n").encode())
-        self.journal.flush()
-        os.fsync(self.journal.fileno())
+    def sync_raw(self):
+        return self._spool.sync_raw()
 
-    def publish(self, suffix: str, text: str | None = None) -> dict[str, Any]:
-        name = f"{self.stem}.{suffix}"
-        if suffix == "log":
-            # persist_private's text conversion cannot represent arbitrary native bytes.
-            # Keep its final-projection seam while publishing the original binary spool.
-            record = persist_private(self.directory, name, "")
-            source = self.directory / name
-            with open(source, "wb") as destination, open(self.directory / "raw.log", "rb") as raw:
-                import shutil
-                shutil.copyfileobj(raw, destination)
-                destination.flush()
-                os.fsync(destination.fileno())
-            data = source.read_bytes()
-            record.update(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
-        else:
-            record = persist_private(self.directory, name, text or "")
-            source = self.directory / name
-        # Atomic replacement replaces a late symlink entry, never its external target.
-        target = self.root / name
-        os.replace(source, target)
-        return {**record, "path": str(target)}
+    def append(self, record):
+        return self._spool.append(record)
 
-    def close(self) -> None:
-        for handle in (self.raw, self.journal):
-            if handle is not None and not handle.closed:
-                try:
-                    handle.close()
-                except OSError as exc:
-                    print(f"suite-sample: evidence handle close failure: {exc}", file=sys.stderr)
+    def publish(self, suffix, text=None):
+        return self._spool.publish(suffix, text)
+
+    def close(self):
+        return self._spool.close()
 
 
-def _prepare_suite_sample_spool(root: Path, stem: str) -> _SuiteSampleSpool:
-    if root.is_symlink():
-        raise ValueError("output root must not be a symlink")
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    root = root.resolve(strict=True)
-    if not root.is_dir():
-        raise ValueError("output root is not a directory")
-    for suffix in ("log", "process.json"):
-        member = root / f"{stem}.{suffix}"
-        if member.is_symlink() or member.exists() and not member.is_file():
-            raise ValueError(f"unsafe existing output member: {member.name}")
-    return _SuiteSampleSpool(root, stem)
+def _prepare_suite_sample_spool(root: Path, stem: str):
+    from nightshift_verification.native_capture import prepare_spool
+    return prepare_spool(root, stem, spool_factory=_SuiteSampleSpool)
 
 
 def _suite_sample_stem(spec_id: str, arm: str, suite: str, sample: int) -> str:
-    for field, value in (("spec_id", spec_id), ("arm", arm), ("suite", suite)):
-        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value):
-            raise ValueError(f"invalid {field}: expected an ASCII filename identifier of 1..64 characters")
-    if not isinstance(sample, int) or isinstance(sample, bool) or sample < 1:
-        raise ValueError("invalid sample: expected a positive integer")
-    return f"{spec_id}-{arm}-{suite}-{sample}"
+    from nightshift_verification.native_capture import sample_stem
+    return sample_stem(spec_id, arm, suite, sample)
 
 
 def _run_suite_sample(
     command: list[str], *, spec_id: str, arm: str, suite: str, sample: int,
     metrics_dir: Path, xcode: bool, output_dir: Path | None,
+    economics_context: Mapping[str, Any] | None = None, economics_binding: Path | None = None,
+    read_only_arms: Iterable[Path] = (), temporary_dir: Path | None = None,
+    native_timeout_s: float | None = None,
+    dispatch_plan: Mapping[str, Any] | None = None, source_review: Mapping[str, Any] | None = None,
 ) -> int:
-    import codecs
-    import time
-
-    import record_metrics
-
-    try:
-        stem = _suite_sample_stem(spec_id, arm, suite, sample)
-    except ValueError as exc:
-        print(f"suite-sample: {exc}", file=sys.stderr)
-        return 64
-    try:
-        spool = _prepare_suite_sample_spool(
-            output_dir if output_dir is not None else metrics_dir / "suite-sample", stem)
-    except (ValueError, OSError) as exc:
-        print(f"suite-sample: preflight storage failure: {exc}; child not launched", file=sys.stderr)
-        return 74
-
-    def load() -> Any:
-        try:
-            return round(os.getloadavg()[0], 2)
-        except (OSError, AttributeError):  # pragma: no cover - platform without getloadavg
-            return "unavailable"
-
-    load_start, started = load(), time.monotonic()
-    identity = {"command": command, "cwd": str(Path.cwd()), "spec_id": spec_id,
-                "arm": arm, "suite": suite, "sample": sample,
-                "run_id": os.environ.get("NIGHTSHIFT_RUN_ID") or None}
-    invocation_identity = hashlib.sha256(json.dumps({**identity, "started": started}, sort_keys=True).encode()).hexdigest()
-    errors: list[dict[str, str]] = []
-    captured: list[bytes] = []
-    digest = hashlib.sha256()
-    raw_complete, native_retained, denied = True, False, False
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-
-    def error(stage: str, exc: Exception) -> None:
-        errors.append({"stage": stage, "error": str(exc)})
-        print(f"suite-sample: {stage}: {exc}", file=sys.stderr)
-
-    def retain(chunk: bytes) -> None:
-        nonlocal raw_complete
-        captured.append(chunk)
-        digest.update(chunk)
-        if raw_complete:
-            try:
-                spool.write_raw(chunk)
-            except OSError as exc:
-                raw_complete = False
-                error("raw_storage", exc)
-        if output_dir is None:
-            try:
-                sys.stdout.write(decoder.decode(chunk))
-            except (OSError, ValueError) as exc:
-                error("live_presentation", exc)
-
-    try:
-        try:
-            head_native_created = _iso(utc_now()) if os.environ.get("NIGHTSHIFT_LEDGER_HEAD_CAPTURE") == "1" else None
-            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        except OSError as exc:
-            denied = True
-            code = None
-            retain(f"cannot launch command: {exc}".encode())
-        else:
-            assert proc.stdout is not None
-            with proc.stdout:
-                while chunk := proc.stdout.read1(65536):
-                    retain(chunk)
-            code = proc.wait()
-        wall, load_end = round(time.monotonic() - started, 3), load()
-        text = b"".join(captured).decode("utf-8", errors="replace")
-        try:
-            spool.sync_raw()
-        except OSError as exc:
-            raw_complete = False
-            error("raw_storage", exc)
-        native = {"kind": "native", **identity, "invocation_identity": invocation_identity,
-                  "native_exit_code": code, "launch_denied": denied, "raw_complete": raw_complete,
-                  "raw_path": str(spool.directory / "raw.log"), "raw_sha256": digest.hexdigest(),
-                  "raw_bytes": sum(map(len, captured)), "wall_s": wall}
-        if not denied and head_native_created is not None:
-            native["created"] = head_native_created
-        try:
-            spool.append(native)
-            native_retained = True
-        except OSError as exc:
-            error("native_storage", exc)
-        # Everything below is secondary to the fsynced exact-byte/native record.
-        process = suite_process_record(text, arm=arm, invocation_identity=invocation_identity,
-                                       exit_code=code, denied=denied)
-        process.update(raw_sha256=digest.hexdigest(), raw_encoding="binary", retained_native=native)
-        if not raw_complete or not native_retained:
-            process.update(state="unavailable", evidence_gap="native_storage_unavailable")
-        if output_dir is not None:
-            record_file = None
-            if raw_complete:
-                try:
-                    record_file = spool.publish("log")
-                except (ValueError, OSError) as exc:
-                    error("final_log_storage", exc)
-            try:
-                spool.publish("process.json", json.dumps(process, sort_keys=True))
-            except (ValueError, OSError) as exc:
-                error("final_process_storage", exc)
-            if record_file is not None:
-                try:
-                    print(bounded_summary({**record_file, "exit_code": code,
-                        "command_exit_marker": f"NS-EXIT={code}" if code is not None else "NS-EXIT=unavailable"}, text))
-                except (ValueError, OSError, TypeError) as exc:
-                    error("summary_presentation", exc)
-        elif not denied:
-            try:
-                sys.stdout.write(decoder.decode(b"", final=True))
-            except (ValueError, OSError) as exc:
-                error("live_presentation", exc)
-        try:
-            record = {"suite": suite, "arm": arm, "sample": sample, "wall_s": wall,
-                      "load_start": load_start, "load_end": load_end,
-                      **parse_suite_output(text, xcode=xcode), "process": process}
-            if denied or code == 124 or not raw_complete or not native_retained:
-                record.update(executed_tests="unavailable", skipped_tests="unavailable")
-            record_metrics.append_timing_record(metrics_dir, spec_id, "sample", record)
-        except (ValueError, OSError, TimeoutError) as exc:
-            error("metrics", exc)
-        wrapper = {"kind": "wrapper", "invocation_identity": invocation_identity,
-                   "native_exit_code": code, "wrapper_outcome": "failed" if errors else "completed",
-                   "errors": errors, "raw_complete": raw_complete, "native_retained": native_retained}
-        try:
-            spool.append(wrapper)
-        except OSError as exc:
-            error("wrapper_storage", exc)
-        if errors:
-            print(json.dumps({"suite_sample": "evidence_gap" if not raw_complete or not native_retained else "wrapper_failure",
-                              **native, "native_journal": str(spool.directory / "native.jsonl"), "errors": errors}, sort_keys=True), file=sys.stderr)
-        if denied:
-            print(f"suite-sample: {text}", file=sys.stderr)
-            return 127
-        # Metrics alone never relabels a healthy native execution; storage/presentation
-        # failures cannot masquerade as a successful wrapper when the child exited zero.
-        return code if code or not any(e["stage"] != "metrics" for e in errors) else 74
-    finally:
-        spool.close()
+    from nightshift_verification.native_capture import CaptureServices, run_sample
+    from record_metrics import append_timing_record
+    services = CaptureServices(
+        capture_verifier_footprint=capture_verifier_footprint,
+        preflight_verification_destinations=preflight_verification_destinations,
+        verification_launch_admission=_verification_launch_admission,
+        prepare_spool=_prepare_suite_sample_spool, utc_now=utc_now,
+        bounded_summary=bounded_summary, append_timing_record=append_timing_record)
+    return run_sample(command, services=services, spec_id=spec_id, arm=arm,
+        suite=suite, sample=sample, metrics_dir=metrics_dir, xcode=xcode,
+        output_dir=output_dir, economics_context=economics_context,
+        economics_binding=economics_binding, read_only_arms=read_only_arms,
+        temporary_dir=temporary_dir, native_timeout_s=native_timeout_s,
+        dispatch_plan=dispatch_plan, source_review=source_review)
 
 
 def _distribution(values: list[float]) -> dict[str, Any] | str:
@@ -5173,9 +7424,10 @@ def lane_spec_shape(text: str) -> dict[str, Any]:
 def _lane_events(runs_dir: Path | None) -> tuple[dict[str, list[dict]], dict[str, list[dict]]]:
     lanes: dict[str, list[dict]] = {}
     tokens: dict[str, list[dict]] = {}
-    if runs_dir is None or not runs_dir.is_dir():
+    if runs_dir is None:
         return lanes, tokens
-    for events_file in sorted(runs_dir.glob("*/events.jsonl")):
+    from telemetry_state import event_files
+    for events_file in event_files(runs_dir.parent):
         try:
             lines = events_file.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -5197,13 +7449,15 @@ def _lane_events(runs_dir: Path | None) -> tuple[dict[str, list[dict]], dict[str
 
 def _lane_metrics(metrics_dir: Path | None) -> dict[str, dict[str, Any]]:
     rows: dict[str, dict[str, Any]] = {}
-    if metrics_dir is None or not metrics_dir.is_dir():
+    if metrics_dir is None:
         return rows
     try:
         import yaml
     except ImportError:
         return rows
-    for path in sorted(metrics_dir.glob("*.yaml")):
+    from telemetry_state import telemetry_roots
+    paths = [path for root in telemetry_roots(metrics_dir.parent, "metrics") for path in root.glob("*.yaml")]
+    for path in sorted(set(paths)):
         try:
             row = yaml.safe_load(path.read_text(encoding="utf-8"))
         except (OSError, yaml.YAMLError):
@@ -5517,205 +7771,380 @@ def lane_spend_main(args: argparse.Namespace) -> int:
 # the kit (a separate module would need a nightshift-sync.py release-set entry).
 # ---------------------------------------------------------------------------
 
-LEDGER_SCHEMA_VERSION = 1
-LEDGER_RELATIVE_PATH = ".nightshift/test-status-ledger.json"
+LEDGER_SCHEMA_VERSION = _native_evidence.LEDGER_SCHEMA_VERSION if _native_evidence is not None else (1)
+LEDGER_RELATIVE_PATH = _native_context.LEDGER_RELATIVE_PATH if _native_context is not None else ('.nightshift/test-status-ledger.json')
 PROJECTED_RELATIVE_PATH = ".nightshift-ledger/baseline.json"
-STATUSES = ("pass", "fail", "flaky", "unavailable")
-NON_PASS = ("fail", "flaky", "unavailable")
-DEFAULT_ENTRY_EXPIRY_DAYS = 30
-DEFAULT_RECEIPT_TTL_DAYS = 7
-LABELS = ("executed", "reused")
-BUG_LINK_RE = re.compile(r"^(?:BUG|SPEC)-[A-Za-z0-9][A-Za-z0-9-]*$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+STATUSES = _native_evidence.STATUSES if _native_evidence is not None else (('pass', 'fail', 'flaky', 'unavailable'))
+NON_PASS = _native_evidence.NON_PASS if _native_evidence is not None else (('fail', 'flaky', 'unavailable'))
+DEFAULT_ENTRY_EXPIRY_DAYS = _native_evidence.DEFAULT_ENTRY_EXPIRY_DAYS if _native_evidence is not None else (30)
+DEFAULT_RECEIPT_TTL_DAYS = _native_evidence.DEFAULT_RECEIPT_TTL_DAYS if _native_evidence is not None else (7)
+LABELS = _native_evidence.LABELS if _native_evidence is not None else (('executed', 'reused'))
+BUG_LINK_RE = _native_evidence.BUG_LINK_RE if _native_evidence is not None else (re.compile('^(?:BUG|SPEC)-[A-Za-z0-9][A-Za-z0-9-]*$'))
+SHA256_RE = _native_evidence.SHA256_RE if _native_evidence is not None else (re.compile('^[0-9a-f]{64}$'))
 
 # Paths whose change never alters what a test can observe: the spec corpus and
 # run reports. Deliberately narrow; docs, config, resources and gate scripts all
 # stay inside the identity.
-_EXEMPT_RE = re.compile(r"^(?:canonical/|\.nightshift/)?(?:specs|reports)/")
+_EXEMPT_RE = _native_context._EXEMPT_RE if _native_context is not None else (re.compile('^(?:canonical/|\\.nightshift/)?(?:specs|reports)/'))
 
 # Changes that make "which tests are affected" unknowable, so a full run is
 # forced (R4). Compared case-insensitively against the full relative path.
-DEFAULT_FORCE_FULL_PATTERNS = (
-    "*.xcodeproj/*", "*.pbxproj", "*.xcworkspace/*", "*.xcconfig", "*.plist",
-    "*.entitlements", "*.xcassets/*", "package.swift", "package.resolved", "podfile*",
-    "pyproject.toml", "setup.py", "setup.cfg", "requirements*.txt", "*conftest.py",
-    "*config.yaml", "makefile", "*/resources/*", "resources/*", "*helper*",
-    "*lifecycle*", "*appdelegate*", "*persistence*", "*migration*",
-)
+DEFAULT_FORCE_FULL_PATTERNS = _native_context.DEFAULT_FORCE_FULL_PATTERNS if _native_context is not None else (('*.xcodeproj/*', '*.pbxproj', '*.xcworkspace/*', '*.xcconfig', '*.plist', '*.entitlements', '*.xcassets/*', 'package.swift', 'package.resolved', 'podfile*', 'pyproject.toml', 'setup.py', 'setup.cfg', 'requirements*.txt', '*conftest.py', '*config.yaml', 'makefile', '*/resources/*', 'resources/*', '*helper*', '*lifecycle*', '*appdelegate*', '*persistence*', '*migration*'))
 _TEST_FILE_RE = re.compile(
     r"(?:^|/)(?:test_[^/]*\.py|[^/]*_test\.py|[^/]*Tests?\.swift|[^/]*Tests?\.m)$"
 )
 
 
-class LedgerError(ValueError):
-    """The ledger or a record could not be built or trusted."""
+if _native_evidence is not None:
+    LedgerError = _native_evidence.LedgerError
+else:  # Static-only standalone inspection; native methods require the bundle.
+    class LedgerError(ValueError):
+        """The ledger or a record could not be built or trusted."""
+
+
+
+try:
+    from nightshift_verification.native_evidence import LedgerRefusal
+except ImportError:  # Static-only standalone inspection; native calls require the bundle.
+    class LedgerRefusal(LedgerError):
+        """A bounded public reason; private paths/exception contents stay private."""
+
+        def __init__(self, reason: str):
+            self.reason = reason
+            super().__init__(reason)
+
+
+
+try:
+    from nightshift_verification.native_ledger import _LedgerPromotionOwner
+except ImportError:  # Static-only standalone inspection; native calls require the bundle.
+    @dataclass(frozen=True)
+    class _LedgerPromotionOwner:
+        repository: Path
+        run_id: str
+        pid: int
+        key: bytes = field(repr=False)
+        # Process-local execution provenance, never serialized or worker-supplied.
+        domain_receipts: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+        consumed_domain_receipts: set[str] = field(default_factory=set, repr=False, compare=False)
+
+
+
+def _new_ledger_promotion_owner(repository: Path, run_id: str) -> _LedgerPromotionOwner:
+    """Controller-only capability: never serialize it or give it to a worker."""
+
+    from nightshift_verification.native_ledger import _new_ledger_promotion_owner as implementation
+    return implementation(repository, run_id)
+
+
+def _check_ledger_owner(owner, repository: Path) -> None:
+    from nightshift_verification.native_ledger import _check_ledger_owner as implementation
+    return implementation(owner, repository)
+
+
+def ledger_promotion_binding(owner, repository: Path, spec_id: str, *,
+                             decision: Mapping[str, Any], source: Mapping[str, Any],
+                             pending: Mapping[str, Any], proof_kind: str = 'reused_head') -> dict:
+    """Bind the existing decision/pending pair to its live integration owner."""
+    _check_ledger_owner(owner, repository)
+    body = {'schema_version': 1, 'spec_id': spec_id, 'run_id': owner.run_id,
+            'owner_digest': sha256_hex(owner.key), 'proof_kind': proof_kind,
+            'main_commit': _ledger_git(repository, 'rev-parse', 'HEAD').decode().strip(),
+            'source_receipt_digest': source['receipt_digest'],
+            'pending_receipt_digest': pending['receipt_digest'], 'decision': dict(decision)}
+    return {**body, 'owner_mac': hmac.new(owner.key, canonical_json(body), hashlib.sha256).hexdigest()}
+
+
+_LEDGER_TELEMETRY_ROOTS = _native_context._LEDGER_TELEMETRY_ROOTS if _native_context is not None else (('.nightshift/metrics/', '.nightshift/runs/', 'canonical/metrics/', 'canonical/runs/'))
+
+
+def _ledger_telemetry_exempt(path: str, command: str, enabled: bool) -> bool:
+    from nightshift_verification.native_context import _ledger_telemetry_exempt as implementation
+    return implementation(path, command, enabled)
+
+
+_RUNNER_UNDECLARED = object()
+
+
+def ledger_identity_extras(extras: Any = None, *, command: Any = None,
+                           suites: Iterable[str] | None = None,
+                           exclude_kit_telemetry: bool | None = None,
+                           runner_kind: Any = _RUNNER_UNDECLARED) -> dict[str, Any]:
+    """One command/config binding for handoff, head, main and ledger promotion.
+
+    SPEC-NS-KIT-347: `runner_kind` is a configured `commands.test_runner`; pass it only when
+    the key is present. An unsupported or empty value is refused, never ignored.
+    """
+    if extras is None:
+        extras = {}
+    if not isinstance(extras, Mapping):
+        raise LedgerRefusal('identity_file_unreadable')
+    if extras.get('_ledger_identity_error'):
+        raise LedgerRefusal('identity_file_unreadable')
+    result = dict(extras)
+    assigned = tuple(str(value).strip() for value in suites) if suites is not None else (() if command is None else (str(command).strip(),))
+    declared = result.get('command')
+    if declared is not None and not isinstance(declared, str):
+        raise LedgerRefusal('identity_command_mismatched')
+    declared = declared.strip() if declared else ''
+    if assigned:
+        if len(assigned) != 1 or not assigned[0]:
+            raise LedgerRefusal('identity_command_missing')
+        if declared and declared != assigned[0]:
+            raise LedgerRefusal('identity_command_mismatched')
+        declared = assigned[0]
+    if not declared:
+        raise LedgerRefusal('identity_command_missing')
+    result['command'] = declared
+    if exclude_kit_telemetry is not None:
+        result['exclude_kit_telemetry'] = exclude_kit_telemetry
+    if type(result.get('exclude_kit_telemetry', True)) is not bool:
+        raise LedgerRefusal('identity_policy_invalid')
+    if runner_kind is not _RUNNER_UNDECLARED:
+        if runner_kind is None:
+            raise LedgerRefusal('unsupported_runner_kind')
+        if result.get('runner_kind', runner_kind) != runner_kind:
+            raise LedgerRefusal('identity_runner_mismatched')
+        result['runner_kind'] = runner_kind
+    if 'runner_kind' in result and _ledger_runner_kind(result['runner_kind']) is None:
+        raise LedgerRefusal('unsupported_runner_kind')
+    if '_suite' in result:
+        _check_suite_extras(result['_suite'])
+    return result
+
+
+# --------------------------------------------------------------------------- multi-suite identity (SPEC-NS-KIT-348)
+# A list-form commands.test gives every declared suite its own ledger, its own
+# transport records and its own identity. The suite identity is the ordinary
+# single-command identity of that suite's command plus a "suite" binding: the
+# configuration file is replaced by a digest of the configuration with
+# commands.test projected to this one suite (name and command; bounds are not
+# part of what was tested) and test_build reduced to its command, and the
+# sibling suites' ledger files are not inputs. Changing one suite's command
+# (or any bound) therefore invalidates only that suite's baseline; changing the
+# shared build command, any other configuration or any other tracked input
+# invalidates every suite. A string commands.test never reaches this code.
+
+_SUITE_EXTRAS_KEYS = frozenset({'name', 'config_path', 'ledger_paths'})
+
+
+def _check_suite_extras(value: Any) -> None:
+    if (not isinstance(value, Mapping) or set(value) != _SUITE_EXTRAS_KEYS
+            or not isinstance(value['name'], str) or not isinstance(value['config_path'], str)
+            or not isinstance(value['ledger_paths'], list) or not value['ledger_paths']
+            or not all(isinstance(path, str) and path for path in value['ledger_paths'])):
+        raise LedgerRefusal('identity_suite_invalid')
+
+
+def suite_ledger_path(ledger_path: str, name: str) -> str:
+    """``.nightshift/test-status-ledger.json`` -> ``.nightshift/test-status-ledger.<name>.json``."""
+    path = str(ledger_path)
+    if not path.endswith('.json'):
+        raise LedgerRefusal('promotion_path_invalid')
+    return path[:-len('.json')] + '.' + name + '.json'
+
+
+def suite_transport_key(spec_id: str, suite: str | None) -> str:
+    """Transport file key: the spec ID, or ``<spec>.<suite>`` for one declared suite."""
+    return spec_id if suite is None else spec_id + '.' + suite
+
+
+def ledger_config_path(repository: Path) -> str:
+    """Repository-relative path of the configuration the gates read."""
+    if resolve_kit_root is None:
+        raise LedgerRefusal('identity_config_unavailable')
+    repository = Path(repository).resolve()
+    top = Path(_ledger_git(repository, 'rev-parse', '--show-toplevel').decode().strip()).resolve()
+    try:
+        return (Path(resolve_kit_root(repository)).resolve() / 'config.yaml').relative_to(top).as_posix()
+    except Exception as error:
+        raise LedgerRefusal('identity_config_unavailable') from error
+
+
+def _config_at(repository: Path, ref: str, config_path: str) -> dict[str, Any]:
+    from config_migrations import load_config_documents, merge_config_documents
+    try:
+        return merge_config_documents(load_config_documents(_ledger_git(repository, 'show', f'{ref}:{config_path}')))
+    except (LedgerError, ValueError) as error:
+        raise LedgerRefusal('identity_config_unavailable') from error
+
+
+def suite_plan_at(repository: Path, ref: str, config_path: str):
+    """The validated list-form plan declared at *ref*, or None for a string commands.test."""
+    import run_validation
+    commands = _config_at(repository, ref, config_path).get('commands')
+    try:
+        return run_validation.plan_for(commands if isinstance(commands, dict) else {})
+    except run_validation.TestSuitesError as error:
+        raise LedgerRefusal('identity_suite_invalid') from error
+
+
+def suite_identity_extras(extras: Any, plan, name: str, *, config_path: str, ledger_path: str,
+                          exclude_kit_telemetry: bool | None = None,
+                          runner_kind: Any = _RUNNER_UNDECLARED) -> dict[str, Any]:
+    """Identity extras for one declared suite of *plan* (SPEC-NS-KIT-347 runner kind passes through)."""
+    suite = next((row for row in plan.suites if row.name == name), None)
+    if suite is None:
+        raise LedgerRefusal('identity_suite_invalid')
+    result = ledger_identity_extras(extras, suites=(suite.command,), exclude_kit_telemetry=exclude_kit_telemetry,
+                                    runner_kind=runner_kind)
+    result['_suite'] = {'name': name, 'config_path': config_path,
+                        'ledger_paths': sorted(suite_ledger_path(ledger_path, row.name) for row in plan.suites)}
+    _check_suite_extras(result['_suite'])
+    return result
+
+
+def _projection_json(value: Any) -> Any:
+    import datetime as _datetime
+    if isinstance(value, Mapping):
+        if not all(isinstance(key, str) for key in value):
+            raise LedgerRefusal('identity_config_projection_unavailable')
+        return {key: _projection_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_projection_json(item) for item in value]
+    if isinstance(value, (_datetime.date, _datetime.datetime)):
+        return value.isoformat()  # YAML dates; a deterministic, lossless spelling
+    if value is None or type(value) in (str, int, bool) or (type(value) is float and math.isfinite(value)):
+        return value
+    raise LedgerRefusal('identity_config_projection_unavailable')
+
+
+def _suite_binding_at(repository: Path, ref: str, declared: Mapping[str, Any], command: str) -> dict[str, Any]:
+    _check_suite_extras(declared)
+    config = _config_at(repository, ref, declared['config_path'])
+    import run_validation
+    commands = config.get('commands') if isinstance(config.get('commands'), dict) else {}
+    try:
+        plan = run_validation.plan_for(commands)
+    except run_validation.TestSuitesError as error:
+        raise LedgerRefusal('identity_suite_invalid') from error
+    if plan is None:
+        raise LedgerRefusal('identity_suite_invalid')
+    suite = next((row for row in plan.suites if row.name == declared['name']), None)
+    if suite is None or suite.command != command:
+        raise LedgerRefusal('identity_command_mismatched')
+    root = _suite_ledger_root(declared)
+    if sorted(suite_ledger_path(root, row.name) for row in plan.suites) != sorted(declared['ledger_paths']):
+        raise LedgerRefusal('identity_suite_invalid')
+    projected_commands = dict(commands)
+    projected_commands['test'] = [{'name': suite.name, 'command': suite.command}]
+    if plan.build is not None:
+        projected_commands['test_build'] = {'command': plan.build.command}
+    projected = dict(config)
+    projected['commands'] = projected_commands
+    return {'name': suite.name, 'config_path': declared['config_path'],
+            'config_sha256': sha256_hex(canonical_json(_projection_json(projected))),
+            'ledger_paths': sorted(declared['ledger_paths'])}
+
+
+def _suite_ledger_root(declared: Mapping[str, Any]) -> str:
+    """Recover the configured ledger path from this suite's own ledger path."""
+    marker = '.' + declared['name'] + '.json'
+    own = [path for path in declared['ledger_paths'] if path.endswith(marker)]
+    if len(own) != 1:
+        raise LedgerRefusal('identity_suite_invalid')
+    return own[0][:-len(marker)] + '.json'
+
+
+def load_ledger_identity(path: Path) -> dict[str, Any]:
+    """Retain an identity-file refusal through ordinary baseline/head bindings."""
+    try:
+        value = json.loads(Path(path).read_text())
+        if not isinstance(value, dict):
+            raise ValueError('not a mapping')
+        return value
+    except (OSError, ValueError):
+        return {'_ledger_identity_error': 'identity_file_unreadable'}
+
+
+def ledger_transport_root(root: Path) -> Path:
+    """Keep existing transport paths while ignoring only their private Git output."""
+    root = Path(root).resolve()
+    repository = Path(_ledger_git(root, 'rev-parse', '--show-toplevel').decode().strip()).resolve()
+    relative = (root / 'reports/_wip').relative_to(repository).as_posix()
+    exclude = Path(_ledger_git(root, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').decode().strip())
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    entry = '/' + relative + '/ledger-*'
+    # Append-only local ignore, never a tracked project-input modification.
+    with exclude.open('a+', encoding='utf-8') as handle:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.seek(0)
+        if entry not in handle.read().splitlines():
+            handle.write('\n' + entry + '\n')
+    destination = root / 'reports/_wip'
+    destination.mkdir(parents=True, exist_ok=True)
+    return destination
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return _evidence_codec().utc_now()
 
 
 def _iso(moment: datetime) -> str:
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _evidence_codec()._iso(moment)
 
 
 def _parse_iso(value: Any) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
+    return _evidence_codec()._parse_iso(value)
 
 
 def canonical_json(value: Any) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return _evidence_codec().canonical_json(value)
 
 
 def sha256_hex(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+    return _evidence_codec().sha256_hex(data)
 
 
 # --------------------------------------------------------------------------- identity
 
 
 def _ledger_git(repo: Path, *args: str) -> bytes:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, check=False,
-        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
-    )
-    if result.returncode:
-        raise LedgerError(result.stderr.decode("utf-8", "replace").strip() or f"git {args[0]} failed")
-    return result.stdout
+    from nightshift_verification.native_context import _ledger_git as implementation
+    return implementation(repo, *args)
 
 
-def compute_inputs_digest(repo: Path, ref: str, *, exempt: Iterable[str] = ()) -> str:
+def compute_inputs_digest(repo: Path, ref: str, *, exempt: Iterable[str] = (),
+                          command: str = '', exclude_kit_telemetry: bool = True) -> str:
     """Digest every tracked path at *ref* except spec/report corpora and *exempt* paths."""
-    skipped = {path.strip("/") for path in exempt}
-    rows = []
-    for entry in _ledger_git(repo, "ls-tree", "-r", "-z", ref).split(b"\0"):
-        if not entry:
-            continue
-        meta, _, raw_path = entry.partition(b"\t")
-        path = raw_path.decode("utf-8", "surrogateescape")
-        if path in skipped or _EXEMPT_RE.match(path):
-            continue
-        rows.append(f"{path}\0{meta.split()[2].decode()}")
-    return sha256_hex("\n".join(sorted(rows)).encode("utf-8", "surrogateescape"))
+
+    from nightshift_verification.native_context import compute_inputs_digest as implementation
+    return implementation(repo, ref, exempt=exempt, command=command, exclude_kit_telemetry=exclude_kit_telemetry)
 
 
 def _ledger_input_policy(inputs: Any) -> dict[str, list[str]]:
-    if not isinstance(inputs, dict) or len(inputs) != 1 or next(iter(inputs), None) not in {"include", "exclude"}:
-        raise LedgerError("input policy needs exactly one include or exclude list")
-    kind, patterns = next(iter(inputs.items()))
-    if not isinstance(patterns, list) or not patterns:
-        raise LedgerError("input policy needs a nonempty glob list")
-    for pattern in patterns:
-        if (not isinstance(pattern, str) or not pattern or pattern.startswith("/")
-                or "\\" in pattern or any(c in pattern for c in "\x00\r\n")
-                or any(part in {"", ".", ".."} for part in pattern.split("/"))
-                or pattern.count("[") != pattern.count("]")):
-            raise LedgerError("invalid repository-relative input glob")
-    return {kind: sorted(set(patterns))}
+    from nightshift_verification.native_context import _ledger_input_policy as implementation
+    return implementation(inputs)
 
 
-def _ledger_known_runner(command: str) -> bool:
+def _ledger_runner_kind(value: Any) -> str | None:
+    from nightshift_verification.native_context import ledger_runner_kind as implementation
+    return implementation(value)
+
+
+def _ledger_known_runner(command: str, runner_kind: str | None = None) -> bool:
     # No shell evaluation, arbitrary script dependency guessing or external launch.
-    if any(char in command for char in ";&|`$<>\n\r"):
-        return False
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        return False
-    if not words:
-        return False
-    if words[:2] == ["uv", "run"]:
-        words = words[2:]
-        while words and words[0] == "--with" and len(words) >= 2:
-            words = words[2:]
-    if not words:
-        return False
-    executable = words[0]
-    if "/" in executable or "\\" in executable:
-        return False
-    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", executable):
-        return len(words) >= 3 and words[1:3] in (["-m", "pytest"], ["-m", "unittest"])
-    return (executable in {"pytest", "pytest-3"}
-            or words[:2] in (["swift", "test"], ["cargo", "test"]))
+    from nightshift_verification.native_context import _ledger_known_runner as implementation
+    return implementation(command, runner_kind)
 
 
 def _ledger_mandatory_input(path: str, mode: str, command: str) -> bool:
-    parts = path.split("/")
-    name = parts[-1]
-    # A declared non-input glob never overrides executable/source, runner/config,
-    # hook, test or resource ownership, including such files below docs/.
-    protected_dirs = {"app", "src", "source", "sources", "scripts", "hooks", "tests", "test",
-                      "resources", "fixtures", "assets", "config", "configs", ".github", ".gitlab",
-                      "testdata", "data", "res", "xcassets"}
-    source_suffixes = {".py", ".pyi", ".sh", ".bash", ".zsh", ".fish", ".js", ".jsx", ".ts", ".tsx",
-                       ".swift", ".m", ".mm", ".h", ".c", ".cpp", ".rs", ".go", ".java", ".kt",
-                       ".rb", ".pl", ".php", ".cs", ".fs", ".ex", ".exs", ".lua", ".r", ".sql",
-                       ".html", ".css", ".vue", ".svelte", ".gradle", ".cmake", ".xcscheme", ".pbxproj",
-                       ".dart", ".scala", ".vb", ".clj", ".cxx", ".xcconfig"}
-    config_suffixes = {".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".lock", ".plist"}
-    return (mode != "100644" or bool({part.lower() for part in parts[:-1]} & protected_dirs)
-            or Path(name).suffix.lower() in source_suffixes | config_suffixes
-            or any(fnmatch.fnmatchcase(path.lower(), pattern) for pattern in DEFAULT_FORCE_FULL_PATTERNS)
-            or name.lower() in {"makefile", "dockerfile", "jenkinsfile", "justfile", "gemfile", "rakefile",
-                                "package.swift", "requirements.txt", "requirements-dev.txt", "poetry.lock"}
-            or name.lower().endswith(("lock", "lockfile"))
-            or path in command)
+    from nightshift_verification.native_context import _ledger_mandatory_input as implementation
+    return implementation(path, mode, command)
 
 
 def _ledger_policy_inputs(repo: Path, ref: str, command: str, inputs: Any,
-                          exempt: Iterable[str], ledger_path: str) -> tuple[str, dict[str, Any]]:
-    declaration = _ledger_input_policy(inputs)
-    kind, patterns = next(iter(declaration.items()))
-    entries = []
-    unresolved = not _ledger_known_runner(command)
-    for entry in _ledger_git(repo, "ls-tree", "-r", "-z", ref).split(b"\0"):
-        if not entry:
-            continue
-        meta, _, raw = entry.partition(b"\t")
-        mode, object_type, oid = meta.decode("ascii").split()
-        path = raw.decode("utf-8", "surrogateescape")
-        if object_type != "blob" or mode not in {"100644", "100755"}:
-            unresolved = True
-        # Preserve the trusted ledger's self-exclusion; other explicit exempts
-        # cannot subtract protected inputs in opt-in mode.
-        if path in exempt and path == ledger_path and path.endswith(".json") and path not in command:
-            # A custom path is an output exemption only when the tracked bytes
-            # really are a ledger, never merely because a config names it so.
-            try:
-                ledger_value = json.loads(_ledger_git(repo, "cat-file", "blob", oid))
-                valid_ledger = not verify_record(ledger_value)
-            except (ValueError, TypeError, LedgerError):
-                valid_ledger = False
-            if valid_ledger:
-                continue
-            unresolved = True
-        mandatory = _ledger_mandatory_input(path, mode, command)
-        matched = any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
-        selected = matched if kind == "include" else not matched
-        if mandatory or (selected and not _EXEMPT_RE.match(path) and path not in exempt):
-            entries.append((path, oid))
-    if unresolved:
-        digest = compute_inputs_digest(repo, ref, exempt=exempt)
-    else:
-        digest = sha256_hex("\n".join(f"{path}\0{oid}" for path, oid in sorted(entries)).encode("utf-8", "surrogateescape"))
-    return digest, {"schema_version": 1, **declaration,
-                    "mode": "conservative" if unresolved else "declared",
-                    "resolved_paths": sorted(path for path, _ in entries)}
+                          exempt: Iterable[str], ledger_path: str,
+                          exclude_kit_telemetry: bool = True,
+                          runner_kind: str | None = None) -> tuple[str, dict[str, Any]]:
+    from nightshift_verification.native_context import _ledger_policy_inputs as implementation
+    return implementation(repo, ref, command, inputs, exempt, ledger_path, exclude_kit_telemetry, runner_kind)
 
 
 def default_toolchain() -> dict[str, str]:
-    return {
-        "python": platform.python_version(),
-        "runtime": sys.implementation.name,
-        "os": f"{platform.system()} {platform.release()}",
-        "arch": platform.machine(),
-        "sdk": "unavailable",
-    }
+    from nightshift_verification.native_context import default_toolchain as implementation
+    return implementation()
 
 
 def build_identity(
@@ -5732,47 +8161,30 @@ def build_identity(
     exempt: Iterable[str] = (),
     inputs: Mapping[str, Any] | None = None,
     ledger_path: str = LEDGER_RELATIVE_PATH,
+    exclude_kit_telemetry: bool = True,
+    suite: Mapping[str, Any] | None = None,
+    runner_kind: str | None = None,
 ) -> dict[str, Any]:
     """The full identity a result is bound to (parent spec, Design decisions)."""
-    if not isinstance(command, str) or not command.strip():
-        raise LedgerError("identity needs the exact test command")
-    exempt = tuple(exempt)
-    identity = {
-        "inputs_digest": compute_inputs_digest(repo, ref, exempt=exempt),
-        "command": command,
-        "selection": selection,
-        "flags": list(flags),
-        "env": dict(sorted((env or {}).items())),
-        "toolchain": dict(sorted((toolchain or default_toolchain()).items())),
-        "device_policy": dict(sorted((device_policy or {"simulator": "none", "data": "fresh-per-run"}).items())),
-        "host": host if host is not None else platform.node(),
-    }
-    if inputs is not None:
-        identity["inputs_digest"], identity["inputs"] = _ledger_policy_inputs(
-            repo, ref, command, inputs, exempt, ledger_path)
-    return identity
+
+    from nightshift_verification.native_context import build_identity as implementation
+    return implementation(repo, ref, command=command, selection=selection, flags=flags, env=env, toolchain=toolchain, device_policy=device_policy, host=host, exempt=exempt, inputs=inputs, ledger_path=ledger_path, exclude_kit_telemetry=exclude_kit_telemetry, runner_kind=runner_kind,
+                          **({'suite': suite} if suite is not None else {}))
 
 
 def identity_digest(identity: Mapping[str, Any]) -> str:
-    return sha256_hex(canonical_json(identity))
+    return _evidence_codec().identity_digest(identity)
 
 
 # --------------------------------------------------------------------------- parsing results
 
-_NORMALISERS = (
-    (re.compile(r"0x[0-9a-fA-F]+"), "<addr>"),
-    (re.compile(r"/(?:private/)?(?:var|tmp)/[^\s\"']+"), "<tmp>"),
-    (re.compile(r"\bline \d+"), "line <n>"),
-    (re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|sec|seconds)\b"), "<dur>"),
-)
+_NORMALISERS = _native_evidence._NORMALISERS if _native_evidence is not None else (((re.compile('0x[0-9a-fA-F]+'), '<addr>'), (re.compile('/(?:private/)?(?:var|tmp)/[^\\s\\"\']+'), '<tmp>'), (re.compile('\\bline \\d+'), 'line <n>'), (re.compile('\\b\\d+(?:\\.\\d+)?\\s?(?:ms|s|sec|seconds)\\b'), '<dur>')))
 
 
 def failure_signature(kind: str, message: str) -> str:
     """Stable signature of one failure: type plus normalised first message line."""
-    first = next((line.strip() for line in (message or "").splitlines() if line.strip()), "")
-    for pattern, replacement in _NORMALISERS:
-        first = pattern.sub(replacement, first)
-    return sha256_hex(f"{kind.strip()}\0{first}".encode("utf-8"))[:16]
+
+    return _evidence_codec().failure_signature(kind, message)
 
 
 def parse_junit(xml_bytes: bytes) -> tuple[list[dict[str, Any]], int]:
@@ -5782,37 +8194,15 @@ def parse_junit(xml_bytes: bytes) -> tuple[list[dict[str, Any]], int]:
     ``file::Class::name`` when the report carries ``file``, else
     ``classname::name``.
     """
-    root = ET.fromstring(xml_bytes)
-    results: list[dict[str, Any]] = []
-    for case in root.iter("testcase"):
-        classname = case.get("classname", "")
-        name = case.get("name", "")
-        path = case.get("file")
-        klass = classname.rsplit(".", 1)[-1] if classname else ""
-        test_id = "::".join(part for part in (path or classname, klass if path else "", name) if part)
-        item: dict[str, Any] = {"id": test_id, "duration_s": float(case.get("time") or 0.0)}
-        failure = next((child for child in case if child.tag in ("failure", "error")), None)
-        if failure is not None:
-            item["status"] = "fail"
-            item["signature"] = failure_signature(
-                failure.get("type") or failure.tag, failure.get("message") or (failure.text or "")
-            )
-        elif any(child.tag == "skipped" for child in case):
-            item["status"] = "unavailable"
-        else:
-            item["status"] = "pass"
-        results.append(item)
-    claimed = 0
-    for suite in ([root] if root.tag == "testsuite" else root.iter("testsuite")):
-        claimed += int(suite.get("tests") or 0)
-    return results, claimed
+
+    return _evidence_codec().parse_junit(xml_bytes)
 
 
 # --------------------------------------------------------------------------- records
 
 
 def _receipt_digest(record: Mapping[str, Any]) -> str:
-    return sha256_hex(canonical_json({k: v for k, v in record.items() if k != "receipt_digest"}))
+    return _evidence_codec()._receipt_digest(record)
 
 
 def build_record(
@@ -5833,115 +8223,14 @@ def build_record(
     receipt_ttl_days: int = DEFAULT_RECEIPT_TTL_DAYS,
 ) -> dict[str, Any]:
     """Build a sealed ledger record. Every non-pass entry must link a BUG spec (R2)."""
-    if label not in LABELS:
-        raise LedgerError(f"unknown label {label!r}")
-    links = dict(bug_links or {})
-    prior_entries = (previous or {}).get("tests") if isinstance(previous, Mapping) else None
-    tests: dict[str, dict[str, Any]] = {}
-    for item in results:
-        test_id, status = item.get("id"), item.get("status")
-        if not isinstance(test_id, str) or not test_id or status not in STATUSES:
-            raise LedgerError(f"invalid result entry: {item!r}")
-        if test_id in tests:
-            raise LedgerError(f"duplicate test id {test_id!r}")
-        entry: dict[str, Any] = {
-            "status": status,
-            "duration_s": round(float(item.get("duration_s") or 0.0), 3),
-        }
-        if "signature" in item:
-            entry["signature"] = str(item["signature"])
-        if status in NON_PASS:
-            old = prior_entries.get(test_id) if isinstance(prior_entries, Mapping) else None
-            carried = (
-                isinstance(old, Mapping) and old.get("status") == status
-                and old.get("signature") == entry.get("signature")
-            )
-            bug = links.get(test_id) or (old.get("bug") if carried else None)
-            if not isinstance(bug, str) or not BUG_LINK_RE.fullmatch(bug):
-                raise LedgerError(f"non-pass entry {test_id!r} needs a BUG spec link")
-            first_seen = old.get("first_seen") if carried else None
-            first_seen = first_seen if _parse_iso(first_seen) else _iso(now)
-            expires = old.get("expires_at") if carried and _parse_iso(old.get("expires_at")) else (
-                _iso(_parse_iso(first_seen) + timedelta(days=entry_expiry_days))  # type: ignore[operator]
-            )
-            entry.update({"bug": bug, "first_seen": first_seen, "expires_at": expires})
-        tests[test_id] = entry
-    executed = sorted(i for i, e in tests.items() if e["status"] != "unavailable")
-    counts = {status: sum(1 for e in tests.values() if e["status"] == status) for status in STATUSES}
-    counts["executed"] = len(executed)
-    # R7: totals never imply a pass. Coverage is full only when the run accounted for
-    # exactly the tests it claims and none was skipped, timed out or not executed.
-    full = (
-        bool(tests)
-        and counts["unavailable"] == 0
-        and (reported_total is None or reported_total == len(tests))
-        and identity.get("selection") == "full"
-    )
-    record: dict[str, Any] = {
-        "schema_version": LEDGER_SCHEMA_VERSION,
-        "label": label,
-        "created": _iso(now),
-        "expires_at": _iso(now + timedelta(days=receipt_ttl_days)),
-        "commit": commit,
-        "identity": copy.deepcopy(dict(identity)),
-        "identity_digest": identity_digest(identity),
-        "coverage": "full" if full else "partial",
-        "executed_ids": executed,
-        "counts": counts,
-        "native_result": dict(native_result),
-        "wrapper_output": dict(wrapper_output or {}),
-        "evidence_digest": evidence_digest,
-        "originating_run": run_id,
-        "tests": dict(sorted(tests.items())),
-    }
-    record["receipt_digest"] = _receipt_digest(record)
-    return record
+
+    return _evidence_codec().build_record(identity, results, run_id=run_id, commit=commit, native_result=native_result, evidence_digest=evidence_digest, now=now, wrapper_output=wrapper_output, bug_links=bug_links, previous=previous, reported_total=reported_total, label=label, entry_expiry_days=entry_expiry_days, receipt_ttl_days=receipt_ttl_days)
 
 
 def verify_record(record: Any) -> list[str]:
     """Structural and integrity errors; an empty list means the receipt is trusted."""
-    if not isinstance(record, dict):
-        return ["record is not an object"]
-    errors: list[str] = []
-    if record.get("schema_version") != LEDGER_SCHEMA_VERSION:
-        errors.append("unsupported schema_version")
-    if record.get("label") not in LABELS:
-        errors.append("label must be executed or reused")
-    for key in ("identity", "tests", "native_result", "counts"):
-        if not isinstance(record.get(key), dict):
-            errors.append(f"{key} must be an object")
-    if errors:
-        return errors
-    if not SHA256_RE.fullmatch(str(record.get("receipt_digest", ""))) or record["receipt_digest"] != _receipt_digest(record):
-        errors.append("receipt digest does not match record content")
-    if record.get("identity_digest") != identity_digest(record["identity"]):
-        errors.append("identity digest does not match identity")
-    if not SHA256_RE.fullmatch(str(record.get("evidence_digest", ""))):
-        errors.append("evidence_digest missing or malformed")
-    if not record.get("originating_run"):
-        errors.append("originating_run missing")
-    if _parse_iso(record.get("created")) is None or _parse_iso(record.get("expires_at")) is None:
-        errors.append("created/expires_at missing or malformed")
-    for test_id, entry in record["tests"].items():
-        if not isinstance(entry, dict) or entry.get("status") not in STATUSES:
-            errors.append(f"{test_id}: invalid status")
-            continue
-        if entry["status"] in NON_PASS:
-            if not BUG_LINK_RE.fullmatch(str(entry.get("bug", ""))):
-                errors.append(f"{test_id}: non-pass entry has no BUG link")
-            if _parse_iso(entry.get("first_seen")) is None or _parse_iso(entry.get("expires_at")) is None:
-                errors.append(f"{test_id}: non-pass entry needs age and expiry")
-    counts = record["counts"]
-    for status in STATUSES:
-        if counts.get(status) != sum(1 for e in record["tests"].values() if e.get("status") == status):
-            errors.append(f"counts.{status} disagrees with entries")
-    if record.get("executed_ids") != sorted(
-        i for i, e in record["tests"].items() if e.get("status") != "unavailable"
-    ):
-        errors.append("executed_ids disagrees with entries")
-    if record.get("coverage") == "full" and counts.get("unavailable"):
-        errors.append("full coverage cannot contain unavailable tests")
-    return errors
+
+    return _evidence_codec().verify_record(record)
 
 
 def entry_active(entry: Mapping[str, Any], now: datetime) -> bool:
@@ -5954,26 +8243,9 @@ def entry_active(entry: Mapping[str, Any], now: datetime) -> bool:
 
 def reuse_decision(record: Any, identity: Mapping[str, Any], *, now: datetime) -> dict[str, Any]:
     """May this record stand in for a real full run of *identity*? (R5/R6.)"""
-    if "inputs" in identity and identity["inputs"].get("mode") != "declared":
-        return {"reuse": False, "reason": "input_policy_unresolved"}
-    errors = verify_record(record)
-    if errors:
-        return {"reuse": False, "reason": "untrusted_receipt", "detail": errors[0]}
-    digest = record["receipt_digest"]
-    if record["identity_digest"] != identity_digest(identity):
-        return {"reuse": False, "reason": "identity_changed", "record_digest": digest}
-    if record.get("coverage") != "full" or record["counts"].get("unavailable"):
-        return {"reuse": False, "reason": "partial_coverage", "record_digest": digest}
-    expiry = _parse_iso(record["expires_at"])
-    if expiry is None or expiry <= now:
-        return {"reuse": False, "reason": "stale_receipt", "record_digest": digest}
-    return {
-        "reuse": True, "reason": "identity_match", "label": "reused",
-        "record_digest": digest, "identity_digest": record["identity_digest"],
-        "originating_run": record["originating_run"], "evidence_digest": record["evidence_digest"],
-        **({"inputs": copy.deepcopy(identity["inputs"]), "inputs_digest": identity["inputs_digest"]}
-           if "inputs" in identity else {}),
-    }
+
+    from nightshift_verification.native_context import reuse_decision as implementation
+    return implementation(record, identity, now=now)
 
 
 def _owns(test_id: str, patterns: Iterable[str]) -> bool:
@@ -6139,6 +8411,7 @@ from pathlib import Path
 import pytest
 _binding = json.loads(os.environ["NIGHTSHIFT_PYTEST_BINDING"])
 _collections, _reports, _workers, _errors = {}, [], set(), []
+_subtests = []
 _config = None
 _active = False
 _target = None
@@ -6183,17 +8456,24 @@ def pytest_collectreport(report):
     if _active and report.failed:
         _errors.append("collection error")
 def pytest_runtest_logreport(report):
-    if _active:
-        _reports.append({"nodeid": report.nodeid, "when": report.when,
-            "outcome": report.outcome, "wasxfail": hasattr(report, "wasxfail") or str(report.longrepr).startswith("[XPASS(strict)]"),
-            "rerun": hasattr(report, "rerun") or report.outcome == "rerun"})
+    if not _active:
+        return
+    # pytest 9 reports each unittest subTest as an extra call report with the
+    # parent's nodeid. Keep it out of the one-phase-per-node reports; the
+    # reader folds it into its parent (BUG-NS-KIT-338).
+    if type(report).__name__ == "SubtestReport":
+        _subtests.append({"nodeid": report.nodeid, "outcome": report.outcome})
+        return
+    _reports.append({"nodeid": report.nodeid, "when": report.when,
+        "outcome": report.outcome, "wasxfail": hasattr(report, "wasxfail") or str(report.longrepr).startswith("[XPASS(strict)]"),
+        "rerun": hasattr(report, "rerun") or report.outcome == "rerun"})
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session, exitstatus):
     if not _active:
         return
     data = {"schema_version": "1.0.0", "binding": _binding,
         "collections": _collections, "workers": sorted(_workers),
-        "reports": _reports, "errors": _errors,
+        "reports": _reports, "subtests": _subtests, "errors": _errors,
         "session_exitstatus": int(exitstatus), "completed": True}
     temporary = _target.with_suffix(".tmp")
     temporary.write_text(json.dumps(data, sort_keys=True))
@@ -6232,8 +8512,42 @@ def _pytest_observer_environment(environment: Mapping[str, str], *, module: str,
     return env
 
 
+
+def _validated_observer_economics_environment(base: Mapping[str, str], effective: Mapping[str, str], *,
+        module: str, observer_dir: Path, binding: Mapping[str, Any], observation: Path) -> dict[str, str]:
+    """Normalize only this exact trusted observational transform, never selection.
+
+    The random external observer name/path is operational telemetry. Every
+    inherited flag, plugin, path and other environment value remains in the
+    governing identity and must survive unchanged in the actual child mapping.
+    """
+    expected = dict(base)
+    old_junit = expected.pop('NIGHTSHIFT_PYTEST_OWNED_JUNIT', None)
+    if old_junit is not None:
+        expected['PYTEST_ADDOPTS'] = shlex.join([value for value in shlex.split(expected.get('PYTEST_ADDOPTS', ''))
+            if value != '--junitxml=' + old_junit])
+    expected.pop('NIGHTSHIFT_PYTEST_CONTROLLER_PID', None)
+    expected.update(NIGHTSHIFT_PYTEST_OWNER=module,
+        PYTEST_PLUGINS=','.join(filter(None, (base.get('PYTEST_PLUGINS', ''), module))),
+        PYTHONPATH=os.pathsep.join(filter(None, (base.get('PYTHONPATH', ''), str(observer_dir)))),
+        NIGHTSHIFT_PYTEST_BINDING=json.dumps(binding, sort_keys=True),
+        NIGHTSHIFT_PYTEST_OBSERVATION=str(observation))
+    if dict(effective) != expected:
+        raise ValueError('observer environment changed inherited execution or selection inputs')
+    return dict(base)
+
+
 def _expected_fix_observer_digest() -> str:
     return hashlib.sha256(_EXPECTED_FIX_PYTEST_OBSERVER.encode()).hexdigest()
+
+
+# BUG-NS-KIT-338: retained observer identities that predate the subtest fold.
+# That observer recorded subtest reports as repeated call phases, so its
+# evidence is refused by name and is never reinterpreted under the fold.
+_SUPERSEDED_EXPECTED_FIX_OBSERVERS = {
+    "25b9d09112cd49c9b02950aad8958fd7b1ce76aa1deb75e7a656678aaa90c2e0":
+        "pytest_observer_predates_subtest_fold",
+}
 
 
 def _expected_fix_observer_binding(plan: Mapping[str, Any], arm: str,
@@ -6249,7 +8563,10 @@ def _expected_fix_observer_binding(plan: Mapping[str, Any], arm: str,
 def run_expected_baseline_fix_sample(plan: Mapping[str, Any], *, arm: str,
                                     invocation_identity: str, output_dir: Path,
                                     native_timeout_s: float, command: str | None = None,
-                                    sampling_anchor: SamplingAnchor | None = None) -> dict[str, Any]:
+                                    sampling_anchor: SamplingAnchor | None = None,
+                                    environment: Mapping[str, str] | None = None,
+                                    metrics_dir: Path | None = None,
+                                    source_review: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Execute the unchanged configured command; retain trusted pytest observations.
 
     The observer adds no selection/pytest option. Inherited plugins, options and
@@ -6260,6 +8577,9 @@ def run_expected_baseline_fix_sample(plan: Mapping[str, Any], *, arm: str,
         or type(native_timeout_s) not in {int, float} or not math.isfinite(native_timeout_s) or native_timeout_s <= 0):
         raise ValueError("invalid bounded native invocation")
     declaration = plan["sampling"]["expected_baseline_fix"]
+    superseded = _SUPERSEDED_EXPECTED_FIX_OBSERVERS.get(declaration.get("pytest_observer_sha256"))
+    if superseded is not None:
+        raise ValueError("superseded pytest observer identity (" + superseded + "): re-issue the declaration")
     if declaration.get("pytest_observer_sha256") != _expected_fix_observer_digest():
         raise ValueError("untrusted pytest observer identity")
     if declaration.get("schema_version") == "2.0.0":
@@ -6276,18 +8596,31 @@ def run_expected_baseline_fix_sample(plan: Mapping[str, Any], *, arm: str,
     if any(output_dir.is_relative_to(Path(path).resolve())
            for path in plan["arm_working_directories"].values()):
         raise ValueError("native artifacts require private external scratch")
-    output_dir.mkdir(parents=True, exist_ok=False)
-    observer_dir = output_dir / "observer"
-    observer_dir.mkdir()
-    module = "_nightshift_pytest_observer_" + uuid.uuid4().hex
-    observer_path = observer_dir / (module + ".py")
-    observer_path.write_text(_EXPECTED_FIX_PYTEST_OBSERVER)
-    observation_path = output_dir / "pytest-observation.json"
+    from source_compliance import launch
+    source_review_launch = launch(plan, source_review, arm=arm, command=command, root=root)
+    base_environment = dict(os.environ if environment is None else environment)
+    preflight_verification_destinations(metrics_dir=output_dir / 'metrics', output_dir=output_dir,
+        read_only_arms=[Path(path) for path in plan['arm_working_directories'].values()], environment=base_environment)
+    observer_dir = output_dir / 'observer'
+    module = '_nightshift_pytest_observer_' + uuid.uuid4().hex
+    observation_path = output_dir / 'pytest-observation.json'
     binding = _expected_fix_observer_binding(plan, arm, invocation_identity)
-    env = _pytest_observer_environment(os.environ, module=module, observer_dir=observer_dir,
+    env = _pytest_observer_environment(base_environment, module=module, observer_dir=observer_dir,
         binding=binding, observation=observation_path)
+    governing_environment = _validated_observer_economics_environment(base_environment, env,
+        module=module, observer_dir=observer_dir, binding=binding, observation=observation_path)
+    admission = _verification_launch_admission(root, spec_id=plan.get('spec_id', declaration['spec_id']), run_id=plan.get('run_id', declaration['run_id']),
+        command=command, arm=arm, action='expected_baseline_fix', action_id=invocation_identity,
+        phase='sample', binding=Path(plan['economics_binding']) if plan.get('economics_binding') else None,
+        environment=governing_environment)
+    if admission is not None and not admission['launch_allowed']:
+        raise ValueError('verification economics hold: ' + ','.join(admission['reason_codes']))
+    output_dir.mkdir(parents=True, exist_ok=False)
+    observer_dir.mkdir()
+    observer_path = observer_dir / (module + '.py')
+    observer_path.write_text(_EXPECTED_FIX_PYTEST_OBSERVER)
     import shlex
-    import preflight
+    import execution_context as preflight
     setup = verification_environment_setup(shlex.split(command), root=root, output_root=output_dir, environment=env)
     persist_private(output_dir, 'setup-preflight.json', json.dumps(setup, sort_keys=True))
     if not setup['launch_allowed']:
@@ -6301,6 +8634,8 @@ def run_expected_baseline_fix_sample(plan: Mapping[str, Any], *, arm: str,
                  'sampling_observation': {'command': command, 'completed': False}}
         persist_private(output_dir, 'sample-entry.json', json.dumps(entry, sort_keys=True))
         return entry
+    _validated_observer_economics_environment(base_environment, env, module=module,
+        observer_dir=observer_dir, binding=binding, observation=observation_path)
     started = datetime.now(timezone.utc).isoformat()
     moment = time.monotonic()
     timed_out, denied, code = False, False, None
@@ -6308,6 +8643,7 @@ def run_expected_baseline_fix_sample(plan: Mapping[str, Any], *, arm: str,
     log = output_dir / "native-output.log"
     with log.open("w") as sink:
         try:
+            source_review_launch = launch(plan, source_review, arm=arm, command=command, root=root)
             process = subprocess.Popen(["/bin/sh", "-c", command], cwd=root,
                 env=env, stdout=sink, stderr=subprocess.STDOUT, start_new_session=True)
             process_group_id = process.pid
@@ -6320,7 +8656,7 @@ def run_expected_baseline_fix_sample(plan: Mapping[str, Any], *, arm: str,
                 except ProcessLookupError:
                     pass
                 process.wait()
-        except OSError as error:
+        except (OSError, ValueError) as error:
             denied = True
             sink.write(str(error))
     ended = datetime.now(timezone.utc).isoformat()
@@ -6336,10 +8672,15 @@ def run_expected_baseline_fix_sample(plan: Mapping[str, Any], *, arm: str,
     native = {"exit_code": code, "timed_out": timed_out, "denied": denied,
               "process_group_id": process_group_id, "process_group_closed": process_group_closed}
     terminal = {"arm": arm, "invocation_identity": invocation_identity,
+        "source_review_launch": source_review_launch, "raw_sha256": hashlib.sha256(log.read_bytes()).hexdigest(),
         "command": command, "started_at": started, "ended_at": ended,
         "duration_s": round(time.monotonic() - moment, 3),
-        "native_timeout_s": native_timeout_s, **native}
+        "native_timeout_s": native_timeout_s,
+        "effective_environment_sha256": sha256_hex(canonical_json(env)),
+        "governing_environment_sha256": sha256_hex(canonical_json(governing_environment)), **native}
     (output_dir / "native-terminal.json").write_text(json.dumps(terminal, indent=2) + "\n")
+    _record_native_timing(plan, terminal, out_dir=output_dir, arm=arm,
+        suite='expected-baseline-fix', sample=1, invocation_identity=invocation_identity, metrics_dir=metrics_dir)
     observation = {"command": command, "started_at": started, "ended_at": ended}
     try:
         if hashlib.sha256(observer_path.read_bytes()).hexdigest() != binding["observer_sha256"]:
@@ -6350,7 +8691,9 @@ def run_expected_baseline_fix_sample(plan: Mapping[str, Any], *, arm: str,
     except (OSError, ValueError) as error:
         observation["pytest_observation_error"] = str(error)
     entry = {"path": str(log), "arm": arm, "invocation_identity": invocation_identity,
-        "native": native, "sampling_observation": observation}
+        "native": native, "sampling_observation": observation,
+        "source_execution": {"path": str(output_dir / "native-terminal.json"),
+            "sha256": hashlib.sha256((output_dir / "native-terminal.json").read_bytes()).hexdigest()}}
     (output_dir / "sample-entry.json").write_text(json.dumps(entry, indent=2) + "\n")
     return entry
 
@@ -6358,48 +8701,93 @@ def run_expected_baseline_fix_sample(plan: Mapping[str, Any], *, arm: str,
 def _expected_fix_pytest_inventory(obs: Mapping[str, Any], plan: Mapping[str, Any],
                                    arm: str) -> dict[str, str] | None:
     """Read complete phase/collection proof; never infer omitted pytest events."""
+    try:
+        return _read_expected_fix_pytest_inventory(obs, plan, arm)
+    except ValueError:
+        return None
+
+
+def _read_expected_fix_pytest_inventory(obs: Mapping[str, Any], plan: Mapping[str, Any],
+                                        arm: str) -> dict[str, str]:
+    """Fold subtest reports into complete per-node phases; raise ValueError naming a refusal.
+
+    Exactly one setup, call and teardown per collected node. pytest 9 subtest
+    reports are kept apart by the observer: each must name a collected node with
+    a call phase, and a failed subtest fails its node even though pytest reports
+    the parent's own call as passed (BUG-NS-KIT-338, model SPEC-NS-KIT-337).
+    """
     data = obs.get("pytest_observation")
     if not isinstance(data, Mapping):
-        return None
-    if (set(data) != {"schema_version", "binding", "collections", "workers", "reports", "errors", "session_exitstatus", "completed"}
+        raise ValueError("missing_pytest_observation")
+    binding = data.get("binding")
+    if isinstance(binding, Mapping) and binding.get("observer_sha256") in _SUPERSEDED_EXPECTED_FIX_OBSERVERS:
+        raise ValueError(_SUPERSEDED_EXPECTED_FIX_OBSERVERS[binding["observer_sha256"]])
+    if (set(data) != {"schema_version", "binding", "collections", "workers", "reports", "subtests", "errors", "session_exitstatus", "completed"}
         or data.get("schema_version") != "1.0.0"
         or hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest() != obs.get("pytest_observation_sha256")):
-        return None
-    if data.get("binding") != _expected_fix_observer_binding(plan, arm, obs["invocation_identity"]):
-        return None
+        raise ValueError("malformed_pytest_observation")
+    if binding != _expected_fix_observer_binding(plan, arm, obs["invocation_identity"]):
+        raise ValueError("pytest_observation_binding_mismatch")
     if (data.get("completed") is not True or data.get("errors") != []
         or type(data.get("session_exitstatus")) is not int
         or data["session_exitstatus"] != obs["native"].get("exit_code")):
-        return None
+        raise ValueError("incomplete_pytest_observation")
     collections = data.get("collections")
     workers = data.get("workers")
     if not isinstance(collections, dict) or not collections or not isinstance(workers, list):
-        return None
+        raise ValueError("incomplete_pytest_collection")
     if any(not isinstance(worker, str) or not worker for worker in workers) or len(set(workers)) != len(workers) or set(collections) != (set(workers) if workers else {"serial"}):
-        return None
+        raise ValueError("incomplete_pytest_collection")
     groups = list(collections.values())
     if any(not isinstance(ids, list) or not ids or len(set(ids)) != len(ids)
            or any(not isinstance(name, str) or "::" not in name for name in ids)
            or set(ids) != set(groups[0]) for ids in groups):
-        return None
+        raise ValueError("incomplete_pytest_collection")
     reports = data.get("reports")
     if not isinstance(reports, list):
-        return None
+        raise ValueError("malformed_pytest_observation")
     phases: dict[str, dict[str, str]] = {name: {} for name in groups[0]}
     for row in reports:
         if (not isinstance(row, dict) or set(row) != {"nodeid", "when", "outcome", "wasxfail", "rerun"} or row.get("nodeid") not in phases
             or row.get("when") not in {"setup", "call", "teardown"}
             or row.get("outcome") not in {"passed", "failed"}
             or row.get("wasxfail") is not False or row.get("rerun") is not False):
-            return None
+            raise ValueError("unsupported_pytest_phase_report")
         bucket = phases[row["nodeid"]]
         if row["when"] in bucket:
-            return None
+            raise ValueError("duplicate_pytest_phase")
         bucket[row["when"]] = row["outcome"]
+    # Subtest reports are checked before phase completeness so that a subtest
+    # of a node without a call phase is refused by its own name.
+    subtests = data.get("subtests")
+    if not isinstance(subtests, list):
+        raise ValueError("malformed_pytest_observation")
+    failed_subtests = set()
+    for row in subtests:
+        if (not isinstance(row, dict) or set(row) != {"nodeid", "outcome"}
+                or row.get("outcome") not in {"passed", "failed"}):
+            raise ValueError("unsupported_pytest_subtest")
+        if row["nodeid"] not in phases:
+            raise ValueError("orphan_pytest_subtest")
+        if "call" not in phases[row["nodeid"]]:
+            raise ValueError("pytest_subtest_without_call_phase")
+        if row["outcome"] == "failed":
+            failed_subtests.add(row["nodeid"])
     if any(set(row) != {"setup", "call", "teardown"} or row["setup"] != "passed"
            or row["teardown"] != "passed" for row in phases.values()):
-        return None
-    return {name: row["call"].upper() for name, row in phases.items()}
+        raise ValueError("incomplete_pytest_phases")
+    inventory = {name: "FAILED" if name in failed_subtests else row["call"].upper()
+                 for name, row in phases.items()}
+    # There is no JUnit on this path: the folded outcome must agree with the
+    # native exit status, or a dropped failed subtest would read as a pass.
+    if ("FAILED" in inventory.values()) != (data["session_exitstatus"] != 0):
+        raise ValueError("folded_outcome_disagrees_with_native_exit")
+    return inventory
+
+
+def _expected_fix_failing_agrees(inventory: Mapping[str, str], failing: Iterable[str]) -> bool:
+    """The folded FAILED set must equal the native top-level failing membership."""
+    return {name for name, status in inventory.items() if status == "FAILED"} == set(failing)
 
 
 @dataclass(frozen=True)
@@ -6762,6 +9150,9 @@ def _legacy_expected_baseline_fix_eligibility(
             "config_path", "spec_path", "spec_sha256", "source_identity", "baseline_commit",
             "head_commit", "implementation_head_digest", "targets", "pytest_observer_sha256"} or declaration["schema_version"] != "1.0.0":
             return result("malformed_declaration")
+        superseded = _SUPERSEDED_EXPECTED_FIX_OBSERVERS.get(declaration["pytest_observer_sha256"])
+        if superseded is not None:
+            return result(superseded)
         if declaration["pytest_observer_sha256"] != _expected_fix_observer_digest():
             return result("untrusted_pytest_observer")
         if any(declaration[key] != plan.get(key) for key in (
@@ -6861,7 +9252,7 @@ def _legacy_expected_baseline_fix_eligibility(
                     return result("native_membership_or_count_gap")
                 if not expected <= inventory.keys() or any(status not in {"PASSED", "FAILED"} for status in inventory.values()):
                     return result("target_removed_skipped_xfailed_or_unknown")
-                if {name for name, status in rows if status == "FAILED"} != set(sample["failing"]):
+                if not _expected_fix_failing_agrees(inventory, sample["failing"]):
                     return result("native_membership_or_count_gap")
                 if arm in inventories and inventories[arm] != inventory:
                     return result("observed_intra_arm_disagreement")
@@ -7063,8 +9454,7 @@ def dedup_fresh_main(
         return None, {**decision, "action": "run_full_fresh_main"}
     updated = copy.deepcopy(head_record)
     updated.update({
-        "label": "reused", "created": _iso(now),
-        "expires_at": _iso(now + timedelta(days=DEFAULT_RECEIPT_TTL_DAYS)),
+        "label": "reused",
         "reused_from": {
             "receipt_digest": head_record["receipt_digest"],
             "originating_run": head_record["originating_run"],
@@ -7087,21 +9477,255 @@ def load_ledger(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def read_ledger_for_reuse(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except FileNotFoundError as error:
+        raise LedgerRefusal('ledger_missing') from error
+    except (OSError, ValueError) as error:
+        raise LedgerRefusal('ledger_unreadable') from error
+    if not isinstance(data, dict):
+        raise LedgerRefusal('ledger_untrusted')
+    return data
+
+
 def write_ledger(path: Path, record: Mapping[str, Any]) -> None:
-    errors = verify_record(dict(record))
-    if errors:
-        raise LedgerError("refusing to write an invalid ledger: " + errors[0])
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    from nightshift_verification.native_ledger import write_ledger as implementation
+    return implementation(path, record)
+
+
+def promote_main_ledger(repository: Path, transport: Path, *, spec_id: str,
+                        ledger_path: str, extras: Mapping[str, Any], owner=None,
+                        main_branch: str = 'main', status_store=None,
+                        terminal_decision: Mapping[str, Any] | None = None,
+                        now: datetime | None = None, suite: str | None = None) -> dict[str, Any]:
+    """Single-owner bookkeeping after accepted integration; every doubt refuses.
+
+    *suite* (SPEC-NS-KIT-348) promotes one declared suite: its transport names
+    carry the suite and *ledger_path*/*extras* are that suite's own.
+
+    The capability and MAC protect the controller decision, not TLC/native
+    authenticity. Original producer/admission/native checks remain mandatory.
+    Git mutations rely on the existing exclusive integration-owner discipline.
+    """
+    repository, transport = Path(repository).resolve(), Path(transport)
+    path = None
+    before = None
+    before_mode = None
+    wrote = False
+    lock = None
+    base = None
+    relative = None
+    try:
+        _check_ledger_owner(owner, repository)
+        if not re.fullmatch(r'[A-Z][A-Z0-9-]*', spec_id):
+            raise LedgerRefusal('promotion_spec_mismatch')
+        try:
+            relative = _normalise_repo_path(ledger_path)
+        except ValueError as error:
+            raise LedgerRefusal('promotion_path_invalid') from error
+        if not relative.endswith('.json') or any(character in relative for character in '*?[]\r\n\x00'):
+            raise LedgerRefusal('promotion_path_invalid')
+        literal = ':(literal)' + relative
+        path = repository / relative
+        cursor = path
+        while cursor != repository:
+            if cursor.is_symlink():
+                raise LedgerRefusal('promotion_path_invalid')
+            cursor = cursor.parent
+        if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+            raise LedgerRefusal('promotion_path_invalid')
+        common = Path(_ledger_git(repository, 'rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip())
+        lock = (common / 'nightshift-ledger-promotion.lock').open('a+b')
+        import fcntl
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise LedgerRefusal('promotion_owner_busy') from error
+        key = suite_transport_key(spec_id, suite)
+        pending_route = read_ledger_for_reuse(transport / f'ledger-pending-{key}.json')
+        producer = pending_route.get('producer')
+        native_route = isinstance(producer, Mapping) and producer.get('kind') == 'fresh-main-native-v1'
+        decision_name = f'ledger-{"native-decision" if native_route else "decision"}-{key}.json'
+        try:
+            payload = json.loads((transport / decision_name).read_text())
+        except FileNotFoundError as error:
+            raise LedgerRefusal('promotion_decision_missing') from error
+        except (OSError, ValueError) as error:
+            raise LedgerRefusal('promotion_decision_invalid') from error
+        binding = payload.get('promotion')
+        if not isinstance(binding, dict):
+            raise LedgerRefusal('promotion_owner_required')
+        body = {key: value for key, value in binding.items() if key != 'owner_mac'}
+        if binding.get('owner_digest') != sha256_hex(owner.key) or binding.get('run_id') != owner.run_id:
+            raise LedgerRefusal('promotion_owner_mismatch')
+        if not hmac.compare_digest(str(binding.get('owner_mac', '')),
+                hmac.new(owner.key, canonical_json(body), hashlib.sha256).hexdigest()):
+            raise LedgerRefusal('promotion_decision_invalid')
+        if binding.get('spec_id') != spec_id:
+            raise LedgerRefusal('promotion_spec_mismatch')
+        decision = binding['decision']
+        if any(payload.get(key) != value for key, value in decision.items()):
+            raise LedgerRefusal('promotion_decision_invalid')
+        if (not isinstance(terminal_decision, Mapping) or terminal_decision.get('spec_id') != spec_id
+                or terminal_decision.get('decision') != 'done'
+                or terminal_decision.get('source') != 'integration_queue'):
+            raise LedgerRefusal('promotion_integration_required')
+        from status_store import StatusStore
+        if not isinstance(status_store, StatusStore):
+            raise LedgerRefusal('promotion_integration_required')
+        status_store.require_repository(repository)
+        stored = status_store.get_terminal_decision(spec_id, terminal_decision['run_id'])
+        state = status_store.get_state(spec_id) or {}
+        projections = status_store.get_terminal_projection_history(spec_id, terminal_decision['run_id'])
+        if (stored != terminal_decision or state.get('status') != 'done'
+                or state.get('run_id') != terminal_decision['run_id']
+                or (state.get('payload') or {}).get('terminal_decision_id') != terminal_decision['decision_id']
+                or not any(event['payload'].get('phase') == 'completed' for event in projections)):
+            raise LedgerRefusal('promotion_integration_required')
+        fresh = (stored.get('payload') or {}).get('fresh_main') or {}
+        if fresh.get('ok') is not True or fresh.get('revision') != binding.get('main_commit'):
+            raise LedgerRefusal('promotion_integration_mismatch')
+        proof_kind = binding.get('proof_kind')
+        if proof_kind not in {'reused_head', 'executed_main'}:
+            raise LedgerRefusal('promotion_proof_kind_invalid')
+        native_main = proof_kind == 'executed_main'
+        original = read_ledger_for_reuse(transport / f'ledger-{"native" if native_main else "head"}-{key}.json')
+        proof_errors = fresh_main_run_errors(original, spec_id=spec_id) if native_main else head_run_errors(original, require_admission=True, spec_id=spec_id)
+        if proof_errors:
+            raise LedgerRefusal('promotion_source_untrusted')
+        if decision.get('action') != ('record_native_main' if native_main else 'reuse_head_run'):
+            raise LedgerRefusal('promotion_decision_invalid')
+        if native_main and original['commit'] != binding['main_commit']:
+            raise LedgerRefusal('promotion_integration_mismatch')
+        accepted = ((stored.get('payload') or {}).get('completion_evidence') or {}).get('candidate_revision')
+        if not native_main and accepted is not None and accepted != original['head_admission']['candidate']:
+            raise LedgerRefusal('promotion_candidate_mismatch')
+        pending = read_ledger_for_reuse(transport / f'ledger-pending-{key}.json')
+        if verify_record(pending) or pending.get('receipt_digest') != binding.get('pending_receipt_digest'):
+            raise LedgerRefusal('promotion_pending_invalid')
+        if (original['receipt_digest'] != binding['source_receipt_digest']
+                or decision.get('record_digest') != original['receipt_digest']):
+            raise LedgerRefusal('promotion_source_changed')
+        moment = now or utc_now()
+        base = _ledger_git(repository, 'rev-parse', 'HEAD').decode().strip()
+        if _ledger_git(repository, 'symbolic-ref', '--short', 'HEAD').decode().strip() != main_branch:
+            raise LedgerRefusal('promotion_main_required')
+        try:
+            _ledger_git(repository, 'merge-base', '--is-ancestor', original['commit'] if native_main else original['head_admission']['candidate'], base)
+            if native_main and accepted is not None:
+                _ledger_git(repository, 'merge-base', '--is-ancestor', accepted, original['commit'])
+        except LedgerError as error:
+            raise LedgerRefusal('promotion_candidate_not_integrated') from error
+        identity = identity_from_extras(repository, base, extras, exempt=[relative], ledger_path=relative)
+        checked = reuse_decision(original, identity, now=moment)
+        if not checked['reuse']:
+            raise LedgerRefusal(checked['reason'])
+        if decision.get('identity_digest') != identity_digest(identity):
+            raise LedgerRefusal('identity_changed')
+        created = _parse_iso(pending.get('created'))
+        if created is None or created > moment:
+            raise LedgerRefusal('promotion_pending_invalid')
+        expected = original if native_main else dedup_fresh_main(original, identity, now=created, run_id=owner.run_id)[0]
+        if pending != expected:
+            raise LedgerRefusal('promotion_pending_invalid')
+        if path.is_file() and load_ledger(path) == pending:
+            return {'status': 'already_promoted', 'reason': 'identity_match', 'record_digest': pending['receipt_digest']}
+        if _ledger_git(repository, 'status', '--porcelain', '--untracked-files=no').strip():
+            raise LedgerRefusal('promotion_checkout_dirty')
+        tracked = bool(_ledger_git(repository, 'ls-files', '-z', '--', literal))
+        if path.exists() and not tracked:
+            raise LedgerRefusal('promotion_unowned_ledger')
+        before = path.read_bytes() if path.exists() else None
+        before_mode = path.stat().st_mode & 0o777 if path.exists() else None
+        if _ledger_git(repository, 'rev-parse', 'HEAD').decode().strip() != base:
+            raise LedgerRefusal('promotion_main_changed')
+        write_ledger(path, pending)
+        wrote = True
+        _ledger_git(repository, 'add', '--', literal)
+        if (_ledger_git(repository, 'rev-parse', 'HEAD').decode().strip() != base
+                or identity_from_extras(repository, base, extras, exempt=[relative], ledger_path=relative) != identity):
+            raise LedgerRefusal('promotion_main_changed')
+        if (_ledger_git(repository, 'diff', '--name-only').strip()
+                or _ledger_git(repository, 'diff', '--cached', '--name-only').decode().splitlines() != [relative]
+                or load_ledger(path) != pending):
+            raise LedgerRefusal('promotion_checkout_dirty')
+        replay_binding = '\n'.join([
+            f'Nightshift-Ledger-Decision: {terminal_decision["decision_id"]}',
+            f'Nightshift-Ledger-Path: {relative}',
+            f'Nightshift-Ledger-Receipt: {pending["receipt_digest"]}',
+        ])
+        _ledger_git(repository, 'commit', '--only', '-m', f'chore: promote {spec_id} test ledger',
+                    '-m', replay_binding, '--', literal)
+        commit = _ledger_git(repository, 'rev-parse', 'HEAD').decode().strip()
+        if (_ledger_git(repository, 'rev-parse', 'HEAD^1').decode().strip() != base
+                or _ledger_git(repository, 'diff-tree', '--no-commit-id', '--name-only', '-r', commit).decode().splitlines() != [relative]
+                or load_ledger(path) != pending):
+            raise LedgerRefusal('promotion_postcondition_failed')
+        return {'status': 'promoted', 'reason': 'identity_match', 'record_digest': pending['receipt_digest'], 'commit': commit}
+    except Exception as error:  # optional optimization: never convert a doubt into delivery
+        if wrote and path is not None and _ledger_git(repository, 'rev-parse', 'HEAD').decode().strip() == base:
+            if before is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(before)
+                if before_mode is not None:
+                    path.chmod(before_mode)
+            _ledger_git(repository, 'reset', '--quiet', 'HEAD', '--', ':(literal)' + relative)
+        return {'status': 'refused', 'reason': error.reason if isinstance(error, LedgerRefusal) else 'promotion_refused'}
+    finally:
+        if lock is not None:
+            lock.close()
+
+def _multi_suite_plan_or_none(source: Path, ref: str):
+    """(plan, config_path) for a list-form commands.test at *ref*; (None, None) otherwise.
+
+    An unresolvable configuration keeps the single-command path exactly as
+    before; an invalid list form refuses (LedgerRefusal).
+    """
+    try:
+        config_path = ledger_config_path(source)
+        config = _config_at(source, ref, config_path)
+    except LedgerRefusal:
+        return None, None
+    commands = config.get('commands') if isinstance(config.get('commands'), dict) else {}
+    if not isinstance(commands.get('test'), list) and commands.get('test_build') is None:
+        return None, None
+    return suite_plan_at(source, ref, config_path), config_path
+
+
+def suite_head_plan(plan: Mapping[str, Any], name: str) -> dict[str, Any]:
+    """The one-suite view of a multi-suite dispatch plan (deterministic; the merge gate rebuilds it)."""
+    rows = [row for row in (plan.get('ledger_head') or {}).get('suites') or [] if row.get('name') == name]
+    if len(rows) != 1 or rows[0].get('status') != 'ready':
+        raise LedgerError('dispatch has no eligible full head identity for this suite')
+    return {**plan, 'ledger_head': {'status': 'ready', 'identity': rows[0]['identity']}}
+
 
 def _ledger_head_binding(source: Path, ref: str, suites: tuple[str, ...], ledger_path: Path, extras: Any) -> dict[str, Any]:
     """Bind original head inputs privately; expose no source checkout coordinates."""
     try:
-        if not isinstance(extras, Mapping) or len(suites) != 1 or extras.get('command') != suites[0]:
-            raise LedgerError('one exact full suite command is required')
+        plan, config_path = _multi_suite_plan_or_none(source, ref)
+        if plan is not None:
+            # SPEC-NS-KIT-348: one identity per declared suite, in declared order.
+            if tuple(suites) != tuple(plan.commands):
+                raise LedgerRefusal('identity_command_mismatched')
+            try:
+                relative = ledger_path.resolve().relative_to(source).as_posix()
+            except ValueError:
+                relative = LEDGER_RELATIVE_PATH
+            rows = []
+            for suite in plan.suites:
+                suite_extras = suite_identity_extras(extras, plan, suite.name, config_path=config_path, ledger_path=relative)
+                own = suite_ledger_path(relative, suite.name)
+                identity = identity_from_extras(source, ref, suite_extras, exempt=[own], ledger_path=own)
+                if identity['selection'] != 'full':
+                    raise LedgerError('head selection is not full')
+                rows.append({'name': suite.name, 'status': 'ready', 'identity': identity})
+            return {'status': 'ready', 'suites': rows}
+        if len(suites) != 1:
+            raise LedgerRefusal('identity_command_missing')
+        extras = ledger_identity_extras(extras, suites=suites)
         try:
             relative = ledger_path.resolve().relative_to(source).as_posix()
         except ValueError:
@@ -7110,219 +9734,206 @@ def _ledger_head_binding(source: Path, ref: str, suites: tuple[str, ...], ledger
         if original['selection'] != 'full':
             raise LedgerError('head selection is not full')
         return {'status': 'ready', 'identity': original}
-    except (LedgerError, ValueError, KeyError, TypeError, RuntimeError):
-        return {'status': 'unavailable', 'reason': 'ledger_head_identity_unavailable'}
+    except (LedgerError, ValueError, KeyError, TypeError, RuntimeError) as error:
+        return {'status': 'unavailable', 'reason': error.reason if isinstance(error, LedgerRefusal) else 'ledger_head_identity_unavailable'}
+
+
+def _native_ledger_services():
+    from nightshift_verification.native_ledger import LedgerServices
+    return LedgerServices(entrypoint=Path(__file__).resolve(),
+        _run_git=_run_git,
+        capture_verifier_footprint=capture_verifier_footprint,
+        preflight_verification_destinations=preflight_verification_destinations,
+        _verification_launch_admission=_verification_launch_admission,
+        verification_environment_setup=verification_environment_setup,
+        persist_private=persist_private,
+        _record_native_timing=_record_native_timing,
+        _suite_sample_stem=_suite_sample_stem,
+        write_ledger=write_ledger,
+        _head_pytest_capture=_head_pytest_capture,
+)
 
 
 def _head_plan_digest(plan: Mapping[str, Any]) -> str:
-    return sha256_hex(canonical_json({key: plan.get(key) for key in (
-        'spec_id', 'run_id', 'head_commit', 'implementation_head_digest',
-        'containment_evidence_sha256', 'ledger_head', 'suite_commands', 'arm_working_directories')}))
+    from nightshift_verification.native_ledger import plan_digest
+    return plan_digest(plan, services=_native_ledger_services())
 
 
 def _head_native_results(native: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int | None, str]:
-    if native.get('format') == 'junit':
-        xml = native['junit_xml'].encode('utf-8')
-        digest = sha256_hex(xml)
-        if digest != native['junit_sha256']:
-            raise LedgerError('head JUnit digest mismatch')
-        results, claimed = parse_junit(xml)
-        return results, claimed, digest
-    if native.get('format') == 'xcode-terminal':
-        text = native['output_log']
-        digest = sha256_hex(text.encode('utf-8'))
-        if digest != native['output_sha256']:
-            raise LedgerError('head native output digest mismatch')
-        try:
-            summary = _parse_xcodebuild_text(text)
-        except VerdictAssemblyError as error:
-            raise LedgerError(str(error)) from error
-        rows = _XCODE_CASE_RE.findall(text)
-        total = summary['passed'] + summary['failed'] + summary['skipped']
-        ids = [f'{klass}.{method}' for klass, method, state in rows]
-        if not rows or len(rows) != len(set(ids)) or len(rows) != total:
-            raise LedgerError('native head output does not account for every test')
-        return [{'id': name, 'status': {'passed': 'pass', 'failed': 'fail', 'skipped': 'unavailable'}[row[2]]}
-                for name, row in zip(ids, rows)], total, digest
-    raise LedgerError('head native proof format unavailable')
+    from nightshift_verification.native_ledger import native_results
+    return native_results(native, services=_native_ledger_services())
 
 
 def _head_pytest_capture(command: str, junit: Path, environment: dict[str, str]) -> bool:
-    """Add only an output option for direct pytest; retain its command and selection."""
-    if any(char in command for char in ';&|`$<>\n\r'):
-        return False
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        return False
-    if words[:2] == ['uv', 'run']:
-        words = words[2:]
-        while words[:1] == ['--with'] and len(words) >= 2:
-            words = words[2:]
-    if not words:
-        return False
-    executable = Path(words[0]).name
-    if not (executable in {'pytest', 'pytest-3'} or
-            (re.fullmatch(r'python(?:3(?:\.\d+)?)?', executable) and words[1:3] == ['-m', 'pytest'])):
-        return False
-    environment['PYTEST_ADDOPTS'] = (environment.get('PYTEST_ADDOPTS', '') +
-                                    ' --junitxml=' + shlex.quote(str(junit))).strip()
-    return True
+    from nightshift_verification.native_ledger import pytest_capture
+    return pytest_capture(command, junit, environment, services=_native_ledger_services())
 
 def head_run_errors(record: Any, *, plan: Mapping[str, Any] | None = None,
                     require_admission: bool = False, spec_id: str | None = None) -> list[str]:
-    """Verify executed native proof, then its accepted parent transport when consumed."""
-    errors = verify_record(record)
-    if errors:
-        return errors
-    try:
-        native, producer = record['native_result'], record['producer']
-        if record['label'] != 'executed' or producer['kind'] != 'independent-head-native-v1':
-            raise ValueError('record is not an independently executed head')
-        if producer['helper_sha256'] != sha256_hex(Path(__file__).read_bytes()):
-            raise ValueError('untrusted head producer')
-        if native['executed'] is not True or type(native['exit_code']) is not int or native['exit_code'] != 0:
-            raise ValueError('head native execution did not pass')
-        if native['created'] != record['created'] or native['command'] != record['identity']['command']:
-            raise ValueError('original native creation/command mismatch')
-        receipt = native['process_receipt']
-        if (receipt['kind'] != 'native' or receipt['arm'] != 'head'
-                or receipt['spec_id'] != producer['spec_id'] or receipt['run_id'] != record['originating_run']
-                or receipt['command'] != ['bash', '-c', native['command']]
-                or receipt['created'] != native['created'] or receipt['native_exit_code'] != native['exit_code']
-                or receipt['launch_denied'] is not False or receipt['raw_complete'] is not True
-                or receipt['raw_sha256'] != sha256_hex(native['raw_output'].encode('utf-8'))):
-            raise ValueError('head native process receipt mismatch')
-        results, claimed, digest = _head_native_results(native)
-        if record['evidence_digest'] != digest:
-            raise ValueError('head evidence digest mismatch')
-        rebuilt = build_record(record['identity'], results, run_id=record['originating_run'],
-            commit=record['commit'], native_result=native, evidence_digest=digest,
-            now=_parse_iso(record['created']), reported_total=claimed,
-            bug_links={name: item['bug'] for name, item in record['tests'].items() if 'bug' in item})
-        if any(record[key] != rebuilt[key] for key in ('tests', 'counts', 'coverage', 'executed_ids')):
-            raise ValueError('head coverage does not rederive from native JUnit')
-        if spec_id is not None and producer['spec_id'] != spec_id:
-            raise ValueError('head spec identity mismatch')
-        if plan is not None:
-            binding = plan['ledger_head']
-            if (binding.get('status') != 'ready' or binding['identity'] != record['identity']
-                    or plan['head_commit'] != record['commit']
-                    or producer['plan_digest'] != _head_plan_digest(plan)
-                    or producer['spec_id'] != plan['spec_id']
-                    or record['originating_run'] != plan['run_id']):
-                raise ValueError('head proof differs from accepted dispatch')
-        if require_admission:
-            admission = record['head_admission']
-            if (admission['kind'] != 'accepted-merge-gate-v1'
-                    or admission['executed_head'] != record['commit']
-                    or not GIT_OBJECT_ID_RE.fullmatch(admission['candidate'])
-                    or admission['plan_digest'] != producer['plan_digest']
-                    or admission['spec_id'] != producer['spec_id']
-                    or not SHA256_RE.fullmatch(admission['original_receipt_digest'])
-                    or _parse_iso(admission['accepted_at']) is None):
-                raise ValueError('head proof has no accepted parent admission')
-            original = copy.deepcopy(record)
-            del original['head_admission']
-            original['receipt_digest'] = admission['original_receipt_digest']
-            if verify_record(original):
-                raise ValueError('original independent receipt changed during admission')
-    except (ValueError, KeyError, TypeError, AttributeError, ET.ParseError, OSError) as error:
-        return [str(error)]
-    return []
+    from nightshift_verification.native_ledger import head_errors
+    return head_errors(record, plan=plan, require_admission=require_admission, spec_id=spec_id, services=_native_ledger_services())
 
 
-def run_ledger_head(plan: Mapping[str, Any], out_dir: Path) -> dict[str, Any]:
-    """Execute the assigned full head command; never seal caller-supplied native status."""
-    binding = plan.get('ledger_head') or {}
-    if binding.get('status') != 'ready':
-        raise LedgerError('dispatch has no eligible full head identity')
-    command = binding['identity']['command']
-    if plan.get('suite_commands') != [command]:
-        raise LedgerError('head command differs from dispatch')
-    arm = Path(plan['arm_working_directories']['head']).resolve()
-    out_dir = out_dir.resolve()
-    if out_dir == arm or out_dir.is_relative_to(arm):
-        raise LedgerError('native head evidence must be outside the assigned checkout')
-    if _run_git(arm, 'rev-parse', 'HEAD').strip() != plan['head_commit']:
-        raise LedgerError('assigned head moved before native execution')
-    before = capture_verifier_footprint(arm)
-    expected = (plan.get('footprint_before') or {}).get('head')
-    if expected != {'tree': before.tree, 'porcelain': before.porcelain}:
-        raise LedgerError('assigned head changed before native execution')
-    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    junit, target = out_dir / 'junit.xml', out_dir / 'record.json'
-    for old in (junit, target):
-        old.unlink(missing_ok=True)
-    environment = {**os.environ, **binding['identity'].get('env', {}), 'PYTHONDONTWRITEBYTECODE': '1', 'NIGHTSHIFT_LEDGER_JUNIT': str(junit)}
-    capture = _head_pytest_capture(command, junit, environment)
-    helper_digest = sha256_hex(Path(__file__).read_bytes())
-    sample_root = out_dir / ('native-sample-' + uuid.uuid4().hex)
-    environment.update(NIGHTSHIFT_LEDGER_HEAD_CAPTURE='1', NIGHTSHIFT_RUN_ID=str(plan['run_id']))
-    argv = [sys.executable, str(Path(__file__).resolve()), 'suite-sample', '--spec-id', plan['spec_id'],
-            '--arm', 'head', '--suite', 'ledger-head-full', '--metrics-dir', str(out_dir / 'metrics'),
-            '--output-dir', str(sample_root), '--', 'bash', '-c', command]
-    with (out_dir / 'wrapper-output.log').open('wb') as sink:
-        done = subprocess.run(argv, cwd=arm, stdout=sink, stderr=subprocess.STDOUT, env=environment)
-    result = {'native_exit': None, 'wrapper_exit': done.returncode,
-              'record_status': 'unavailable', 'reason': 'head_proof_unavailable'}
+def fresh_main_run_errors(record: Any, *, plan: Mapping[str, Any] | None = None,
+                          spec_id: str | None = None) -> list[str]:
+    from nightshift_verification.native_ledger import fresh_main_errors
+    return fresh_main_errors(record, plan=plan, spec_id=spec_id, services=_native_ledger_services())
+
+
+def _full_native_run_errors(record: Any, *, producer_kind: str,
+                           plan: Mapping[str, Any] | None = None,
+                           require_admission: bool = False, spec_id: str | None = None) -> list[str]:
+    from nightshift_verification.native_ledger import run_errors
+    return run_errors(record, producer_kind=producer_kind, plan=plan, require_admission=require_admission, spec_id=spec_id, services=_native_ledger_services())
+
+
+def run_ledger_head(plan: Mapping[str, Any], out_dir: Path, *, metrics_dir: Path | None = None, source_review=None) -> dict[str, Any]:
+    if isinstance((plan.get('ledger_head') or {}).get('suites'), list):
+        return _run_ledger_head_suites(plan, out_dir, metrics_dir=metrics_dir, source_review=source_review)
+    outcome = _run_ledger_full(plan, out_dir, purpose='head', source_review=source_review)
+    if metrics_dir is not None:
+        _publish_private_native_timings(plan, out_dir, metrics_dir)
+    return outcome
+
+
+def _run_ledger_head_suites(plan: Mapping[str, Any], out_dir: Path, *, metrics_dir: Path | None, source_review) -> dict[str, Any]:
+    """SPEC-NS-KIT-348: one independent head run and record per declared suite.
+
+    Each suite runs in its own private subdirectory with its own one-suite plan
+    view. The outcome passes only when every suite's native run passed.
+    """
+    outcomes: dict[str, Any] = {}
+    for row in plan['ledger_head']['suites']:
+        name = row['name']
+        if not isinstance(name, str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', name):
+            raise LedgerError('invalid suite name in dispatch')
+        suite_dir = Path(out_dir) / ('suite-' + name)
+        suite_plan = suite_head_plan(plan, name)
+        outcomes[name] = _run_ledger_full(suite_plan, suite_dir, purpose='head', source_review=source_review)
+        if metrics_dir is not None:
+            _publish_private_native_timings(suite_plan, suite_dir, metrics_dir)
+    exits = [outcome.get('native_exit') for outcome in outcomes.values()]
+    failed = [name for name, outcome in outcomes.items() if outcome.get('native_exit') != 0]
+    return {'native_exit': 0 if not failed else next((code for code in exits if code not in (0, None)), None),
+            'wrapper_exit': next((outcome.get('wrapper_exit') for outcome in outcomes.values()
+                                  if outcome.get('native_exit') is None), None),
+            'failed_suites': failed, 'suites': outcomes}
+
+
+def run_ledger_fresh_main(repository: Path, out_dir: Path, *, spec_id: str,
+                          run_id: str, command: str, extras: Mapping[str, Any],
+                          timeout_s: float, ledger_path: str = LEDGER_RELATIVE_PATH,
+                          economics_binding: Path | None = None,
+                          metrics_dir: Path | None = None, native_observer: dict | None = None) -> dict[str, Any]:
+    """Capture the owner's actual full main run, never an extra verifier run."""
+    repository, out_dir = Path(repository).resolve(), Path(out_dir).resolve()
+    if out_dir == repository or out_dir.is_relative_to(repository):
+        raise LedgerError('fresh-main native evidence requires external private scratch')
+    commit = _ledger_git(repository, 'rev-parse', 'HEAD').decode().strip()
+    identity_error = None
     try:
-        stem = _suite_sample_stem(plan['spec_id'], 'head', 'ledger-head-full', 1)
-        process = json.loads((sample_root / (stem + '.process.json')).read_text())
-        receipt = process['retained_native']
-        if not receipt['raw_complete'] or receipt['launch_denied']:
-            raise LedgerError('suite-sample native receipt unavailable')
-        raw = (sample_root / (stem + '.log')).read_bytes()
-        if sha256_hex(raw) != receipt['raw_sha256']:
-            raise LedgerError('suite-sample native bytes changed')
-        (out_dir / 'native-output.log').write_bytes(raw)
-        created = _parse_iso(receipt['created'])
-        if created is None:
-            raise LedgerError('suite-sample native creation time unavailable')
-        native = {'exit_code': receipt['native_exit_code'], 'executed': True, 'created': receipt['created'],
-                  'command': command, 'process_receipt': receipt, 'raw_output': raw.decode('utf-8'),
-                  'capture': {'pytest_junit_output_option': capture}}
-        result['native_exit'] = native['exit_code']
-    except (LedgerError, ValueError, OSError, KeyError, TypeError) as error:
-        result['detail'] = str(error)
-        persist_private(out_dir, 'head-result.json', json.dumps(result, sort_keys=True))
-        return result
-    try:
-        after = capture_verifier_footprint(arm)
-        if before != after or _run_git(arm, 'rev-parse', 'HEAD').strip() != plan['head_commit']:
-            raise LedgerError('head checkout mutated during native execution')
-        if junit.is_file():
-            xml = junit.read_bytes()
-            native.update({'format': 'junit', 'junit_xml': xml.decode('utf-8'), 'junit_sha256': sha256_hex(xml)})
-        else:
-            text = (out_dir / 'native-output.log').read_text(encoding='utf-8')
-            native.update({'format': 'xcode-terminal', 'output_log': text, 'output_sha256': sha256_hex(text.encode())})
-        results, claimed, digest = _head_native_results(native)
-        record = build_record(binding['identity'], results, run_id=plan['run_id'],
-            commit=plan['head_commit'], native_result=native, evidence_digest=digest,
-            now=created, reported_total=claimed)
-        record['producer'] = {'kind': 'independent-head-native-v1',
-            'helper_sha256': helper_digest,
-            'spec_id': plan['spec_id'], 'plan_digest': _head_plan_digest(plan)}
-        record['receipt_digest'] = _receipt_digest(record)
-        errors = head_run_errors(record, plan=plan)
-        if errors:
-            raise LedgerError(errors[0])
-        write_ledger(target, record)
-        result.update({'record_status': 'sealed', 'reason': 'independent_head_executed',
-                       'record': str(target), 'receipt_digest': record['receipt_digest']})
-    except (LedgerError, ValueError, KeyError, OSError, ET.ParseError) as error:
-        result['detail'] = str(error)
-    persist_private(out_dir, 'native-exit.json', json.dumps(native, sort_keys=True))
-    persist_private(out_dir, 'head-result.json', json.dumps(result, sort_keys=True))
-    return result
+        configured = ledger_identity_extras(extras, suites=(command,))
+        identity = identity_from_extras(repository, commit, configured,
+            exempt=[ledger_path], ledger_path=ledger_path)
+    except (LedgerError, ValueError, TypeError) as error:
+        # Invalid reuse configuration must not fabricate a ledger or prevent
+        # the original native validation. Capture its actual command, but make
+        # this fallback proof ineligible for configured-ledger promotion.
+        identity_error = error.reason if isinstance(error, LedgerRefusal) else 'identity_derivation_failed'
+        identity = build_identity(repository, commit, command=command)
+    footprint = capture_verifier_footprint(repository)
+    plan = {'spec_id': spec_id, 'run_id': run_id, 'head_commit': commit,
+            'implementation_head_digest': identity_digest(identity),
+            'ledger_head': {'status': 'ready', 'identity': identity},
+            'suite_commands': [command], 'arm_working_directories': {'head': str(repository)},
+            'native_timeout_s': timeout_s,
+            'footprint_before': {'head': asdict(footprint)}}
+    if economics_binding is not None:
+        plan['economics_binding'] = str(economics_binding)
+    persist_private(out_dir, 'fresh-main-plan.json', json.dumps(plan, sort_keys=True))
+    outcome = _run_ledger_full(plan, out_dir, purpose='fresh_main', native_timeout_s=timeout_s, native_observer=native_observer)
+    # Observe after native/footprint/ledger authority has finished; this copy
+    # must never affect its result or require another suite execution.
+    target = metrics_dir or (repository / '.nightshift' / 'metrics' if (repository / '.nightshift' / 'config.yaml').is_file() else None)
+    if target is not None:
+        _publish_private_native_timings(plan, out_dir, target)
+    if identity_error is not None:
+        outcome.update(record_status='unavailable', reason=identity_error)
+        outcome.pop('record', None)
+    return outcome
+
+
+def _run_ledger_full(plan: Mapping[str, Any], out_dir: Path, *, purpose: str,
+                     native_timeout_s: float | None = None, source_review=None, native_observer: dict | None = None) -> dict[str, Any]:
+    from nightshift_verification.native_ledger import run_full
+    return run_full(plan, out_dir, purpose=purpose, native_timeout_s=native_timeout_s, source_review=source_review, native_observer=native_observer, services=_native_ledger_services())
+
+
+def stage_fresh_main_ledger(record: Any, repository: Path, transport: Path, *,
+                            spec_id: str, owner, suite: str | None = None) -> dict[str, Any]:
+    """Stage an actual executed-main record; this does not project or commit it.
+
+    *suite* (SPEC-NS-KIT-348) stages one declared suite under its own transport names.
+    """
+    _check_ledger_owner(owner, repository)
+    if (not re.fullmatch(r'[A-Z][A-Z0-9-]*', spec_id)
+            or fresh_main_run_errors(record, spec_id=spec_id)):
+        raise LedgerRefusal('promotion_source_untrusted')
+    if record['commit'] != _ledger_git(repository, 'rev-parse', 'HEAD').decode().strip():
+        raise LedgerRefusal('promotion_main_changed')
+    decision = {'action': 'record_native_main', 'reuse': False, 'reason': 'native_passed',
+                'record_digest': record['receipt_digest'], 'identity_digest': record['identity_digest']}
+    binding = ledger_promotion_binding(owner, repository, spec_id, decision=decision,
+        source=record, pending=record, proof_kind='executed_main')
+    key = suite_transport_key(spec_id, suite)
+    write_ledger(Path(transport) / f'ledger-native-{key}.json', record)
+    write_ledger(Path(transport) / f'ledger-pending-{key}.json', record)
+    persist_private(Path(transport), f'ledger-native-decision-{key}.json', json.dumps({**decision, 'promotion': binding}, sort_keys=True))
+    return decision
+
+
+def _merge_gate_retain_suites(args, plan, evidence, bound, wip: Path, spec_id: str, root: Path, suite_rows) -> None:
+    """Retain each declared suite's head record (``--suite-head-record NAME=PATH``).
+
+    A suite without a trusted record records its own run_full_fresh_main
+    decision; the other suites are unaffected (per-suite reuse, AC3).
+    """
+    supplied: dict[str, Path] = {}
+    for value in getattr(args, 'suite_head_record', None) or []:
+        name, separator, path = str(value).partition('=')
+        if not separator or name in supplied:
+            raise MergeGateRefused('invalid suite head record argument')
+        supplied[name] = Path(path)
+    for row in suite_rows:
+        name = row.get('name') if isinstance(row, dict) else None
+        if not isinstance(name, str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', name):
+            raise MergeGateRefused('invalid suite name in dispatch')
+        key = suite_transport_key(spec_id, name)
+        (wip / f"ledger-head-{key}.json").unlink(missing_ok=True)
+        try:
+            if name not in supplied:
+                raise LedgerError("independent head proof missing")
+            retained = retain_accepted_head(load_ledger(supplied[name]), plan, evidence,
+                candidate=bound, ledger_root=root, suite=name)
+            decision = {"action": "head_proof_retained", "receipt_digest": retained["receipt_digest"]}
+        except (LedgerError, ValueError, OSError, KeyError, TypeError) as error:
+            decision = {"action": "run_full_fresh_main", "reason": "head_proof_untrusted", "detail": str(error)}
+        persist_private(wip, f"ledger-head-transport-{key}.json", json.dumps(decision, sort_keys=True))
 
 
 def retain_accepted_head(record: Any, plan: Mapping[str, Any], evidence: Mapping[str, Any],
-                         *, candidate: str, ledger_root: Path) -> dict[str, Any]:
-    """Parent-only transport after the candidate's existing merge gate succeeds."""
+                         *, candidate: str, ledger_root: Path, suite: str | None = None) -> dict[str, Any]:
+    """Parent-only transport after the candidate's existing merge gate succeeds.
+
+    *suite* (SPEC-NS-KIT-348) retains one declared suite's head record against
+    its one-suite plan view, under its own transport name.
+    """
     if plan.get('ledger_head') != evidence.get('ledger_head'):
         raise LedgerError('head identity differs from private dispatch evidence')
+    if suite is not None:
+        plan = suite_head_plan(plan, suite)
+    elif isinstance((plan.get('ledger_head') or {}).get('suites'), list):
+        raise LedgerError('multi-suite head proof needs its suite name')
     errors = head_run_errors(record, plan=plan)
     if errors:
         raise LedgerError(errors[0])
@@ -7333,7 +9944,7 @@ def retain_accepted_head(record: Any, plan: Mapping[str, Any], evidence: Mapping
         'spec_id': plan['spec_id'], 'plan_digest': _head_plan_digest(plan),
         'original_receipt_digest': record['receipt_digest'], 'accepted_at': _iso(utc_now())}
     retained['receipt_digest'] = _receipt_digest(retained)
-    write_ledger(ledger_root / 'reports' / '_wip' / f"ledger-head-{plan['spec_id']}.json", retained)
+    write_ledger(ledger_transport_root(ledger_root) / f"ledger-head-{suite_transport_key(plan['spec_id'], suite)}.json", retained)
     return retained
 
 
@@ -7354,8 +9965,12 @@ class TrustedKitError(RuntimeError):
     """The main branch's trusted copy of the kit cannot be established (R5)."""
 
 
-class VerdictAssemblyError(ValueError):
-    """The verifier-supplied input or a raw sample cannot yield a verdict."""
+if _native_evidence is not None:
+    VerdictAssemblyError = _native_evidence.VerdictAssemblyError
+else:  # Static-only standalone inspection; native methods require the bundle.
+    class VerdictAssemblyError(ValueError):
+        """The verifier-supplied input or a raw sample cannot yield a verdict."""
+
 
 
 ARM_LABELS = ("baseline", "head")
@@ -7496,7 +10111,7 @@ def _main_kit_entries(source: Path, main_branch: str, kit_rel: str) -> tuple[str
     if commit is None:
         return None, {}
     commit = commit.strip()
-    listing = _plain_git(source, "ls-tree", "-z", commit, "--", f"{kit_rel}/", check=False) or ""
+    listing = _plain_git(source, "ls-tree", "-r", "-z", commit, "--", f"{kit_rel}/", check=False) or ""
     entries: dict[str, str] = {}
     for record in listing.split("\0"):
         meta, _, path = record.partition("\t")
@@ -7513,11 +10128,21 @@ def _main_kit_entries(source: Path, main_branch: str, kit_rel: str) -> tuple[str
         if oid:
             entries[rel] = oid.strip()
             pinned.add(rel)
-    return commit, {
-        name.rsplit("/", 1)[-1] if name not in pinned else name: oid
-        for name, oid in entries.items()
-        if name in pinned or name.endswith(".py")
-    }
+    prefix = '' if kit_rel == '.' else kit_rel.rstrip('/') + '/'
+    relative = {name[len(prefix):]: oid for name, oid in entries.items()
+                if name.startswith(prefix)}
+    # Regular runtime packages travel as packages; report/run/test artifacts
+    # never become executable tooling or public trusted-tool inventory.
+    packages = {name.split('/')[0] for name in relative
+                if name.count('/') == 1 and name.endswith('/__init__.py')
+                and name.split('/')[0] not in {'reports', 'runs', 'tests', 'metrics'}}
+    selected = {name: oid for name, oid in relative.items()
+                if name.endswith('.py') and ('/' not in name or name.split('/')[0] in packages)}
+    for name in pinned:
+        if name in entries:
+            selected[name] = entries[name]
+    return commit, selected
+
 
 
 def resolve_trusted_kit(
@@ -7559,13 +10184,10 @@ def resolve_trusted_kit(
     record.update({
         "copy": "main", "main_commit": commit, "kit_path": kit_rel, "matches": not differing,
         "differing": differing,
+        "snapshot_paths": sorted(entries),
         "sha256": {
             name: hashlib.sha256(bodies[entries[name]]).hexdigest()
-            for name in (
-                "verification_report.py", "scope_guard.py", SKILL_RELATIVE_PATH,
-                *(f"{GUIDES_RELATIVE_DIR}/{g}" for g in PINNED_GUIDE_NAMES),
-            )
-            if name in entries
+            for name in entries
         },
     })
     record["_entries"] = entries
@@ -7601,6 +10223,26 @@ def ensure_trusted_kit(source: Path, argv: list[str], *, main_branch: str = "mai
         expected = (record.get("sha256") or {}).get("verification_report.py")
         if record.get("reexecuted") and expected != hashlib.sha256(Path(__file__).read_bytes()).hexdigest():
             raise TrustedKitError("re-executed copy does not match the recorded main copy")
+        if record.get("reexecuted"):
+            declared = record.get('snapshot_paths')
+            if declared is not None and (not isinstance(declared, list)
+                    or any(not isinstance(name, str) for name in declared)
+                    or len(set(declared)) != len(declared)
+                    or set(declared) != set(record.get('sha256') or {})
+                    or 'verification_report.py' not in declared):
+                raise TrustedKitError('incomplete recorded trusted-tool snapshot')
+            for name, digest in (record.get("sha256") or {}).items():
+                relative = PurePosixPath(name)
+                if (relative.is_absolute() or not relative.parts or relative.as_posix() != name
+                        or any(part in {'', '.', '..'} for part in relative.parts)
+                        or '\\' in name):
+                    raise TrustedKitError("invalid recorded trusted-tool path")
+                target = Path(__file__).resolve().parent / relative
+                if (target.is_symlink() or any(parent.is_symlink() for parent in target.parents
+                        if parent != Path(__file__).resolve().parent and parent.is_relative_to(Path(__file__).resolve().parent))
+                        or not target.is_file()
+                        or hashlib.sha256(target.read_bytes()).hexdigest() != digest):
+                    raise TrustedKitError("re-executed dependency does not match the recorded main copy")
         return record, None
     record = resolve_trusted_kit(source, main_branch=main_branch)
     if record["copy"] != "main" or record["matches"]:
@@ -7617,119 +10259,29 @@ def ensure_trusted_kit(source: Path, argv: list[str], *, main_branch: str = "mai
 
 # ---- raw sample parsing
 
-_PYTEST_FAIL_LINE_RE = re.compile(r"^(?:FAILED|ERROR) (\S+?)(?: - .*)?$", re.M)
+_PYTEST_FAIL_LINE_RE = _native_evidence._PYTEST_FAIL_LINE_RE if _native_evidence is not None else (re.compile('^(?:FAILED|ERROR) (\\S+?)(?: - .*)?$', re.M))
 
 
-_UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in [\d.]+s\s*$", re.M)
-_UNITTEST_RESULT_RE = re.compile(r"^(OK|FAILED) ?(?:\((.*)\))?\s*$", re.M)
-_UNITTEST_HEADER_RE = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([\w.]+)\)(?: .*)?$", re.M)
-_XCODE_CASE_RE = re.compile(r"^Test Case '-\[(\S+) (\S+)\]' (passed|failed|skipped)\b", re.M)
-_XCODE_SUMMARY_RE = re.compile(
-    r"^\s*Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures?\b", re.M)
-_SAMPLE_FORMATS_MESSAGE = (
-    "the raw output matches no accepted sample format. Accepted: pytest -q (a summary line such as '3 passed in 0.1s'), "
-    "junit XML, python -m unittest ('Ran N tests in Xs' then OK or FAILED (...) with FAIL:/ERROR: headers), "
-    "xcodebuild test ('Test Case ... passed|failed' lines and 'Executed N tests, with F failures'). "
-    'Any other runner: supply a structured sample {"executed": true, "failing": [names], "failed": n, '
-    '"passed": n, "skipped": n} with failed == len(failing)'
-)
+_UNITTEST_RAN_RE = _native_evidence._UNITTEST_RAN_RE if _native_evidence is not None else (re.compile('^Ran (\\d+) tests? in [\\d.]+s\\s*$', re.M))
+_UNITTEST_RESULT_RE = _native_evidence._UNITTEST_RESULT_RE if _native_evidence is not None else (re.compile('^(OK|FAILED) ?(?:\\((.*)\\))?\\s*$', re.M))
+_UNITTEST_HEADER_RE = _native_evidence._UNITTEST_HEADER_RE if _native_evidence is not None else (re.compile('^(?:FAIL|ERROR): (\\S+) \\(([\\w.]+)\\)(?: .*)?$', re.M))
+_XCODE_CASE_RE = _native_evidence._XCODE_CASE_RE if _native_evidence is not None else (re.compile("^Test Case '-\\[(\\S+) (\\S+)\\]' (passed|failed|skipped)\\b", re.M))
+_XCODE_SUMMARY_RE = _native_evidence._XCODE_SUMMARY_RE if _native_evidence is not None else (re.compile('^\\s*Executed (\\d+) tests?, with (?:(\\d+) tests? skipped and )?(\\d+) failures?\\b', re.M))
+_SAMPLE_FORMATS_MESSAGE = _native_evidence._SAMPLE_FORMATS_MESSAGE if _native_evidence is not None else ('the raw output matches no accepted sample format. Accepted: pytest -q (a summary line such as \'3 passed in 0.1s\'), junit XML, python -m unittest (\'Ran N tests in Xs\' then OK or FAILED (...) with FAIL:/ERROR: headers), xcodebuild test (\'Test Case ... passed|failed\' lines and \'Executed N tests, with F failures\'). Any other runner: supply a structured sample {"executed": true, "failing": [names], "failed": n, "passed": n, "skipped": n} with failed == len(failing)')
 
 
 def _parse_pytest_text(text: str, summary: list[str]) -> dict[str, Any]:
     # Pytest captures child runner output inside failure diagnostics. Only the
     # final outer short-summary section owns top-level failure membership.
-    headers = list(re.finditer(r"^=+ short test summary info =+\s*$", text, re.M))
-    outer = text[headers[-1].end():] if headers else text
-    outer_summaries = [ln for ln in outer.splitlines() if _PYTEST_COUNT_RE.search(ln) and " in " in ln]
-    counts: dict[str, int] = {}
-    for number, word in _PYTEST_COUNT_RE.findall(summary[-1]):
-        counts["error" if word.startswith("error") else word] = int(number)
-    if headers and not outer_summaries:
-        raise VerdictAssemblyError("missing final top-level summary after outer short-summary header")
-    if len(outer_summaries) > 1:
-        raise VerdictAssemblyError("conflicting or unbounded top-level summaries; supply one native invocation")
-    expected = counts.get("failed", 0) + counts.get("error", 0)
-    names = sorted(set(_PYTEST_FAIL_LINE_RE.findall(outer)))
-    failing = names if expected else []
-    if expected and not failing:
-        raise VerdictAssemblyError(f"summary reports {expected} failing but no FAILED/ERROR names were found (use -rfE)")
-    if expected != len(failing):
-        raise VerdictAssemblyError(f"summary reports {expected} failing but only {len(failing)} top-level names were found")
-    if headers and not expected and names:
-        raise VerdictAssemblyError("top-level FAILED/ERROR names conflict with passing summary")
-    nested = text[:headers[-1].start()] if headers else text if not expected else ""
-    return {
-        "executed": True, "failing": failing, "failed": expected,
-        "passed": counts.get("passed", 0), "skipped": counts.get("skipped", 0),
-        "nested_diagnostics": sorted(set(_PYTEST_FAIL_LINE_RE.findall(nested))),
-    }
+    return _evidence_codec()._parse_pytest_text(text, summary)
 
 
 def _parse_unittest_text(text: str) -> dict[str, Any]:
-    ran = int(_UNITTEST_RAN_RE.findall(text)[-1])
-    result = _UNITTEST_RESULT_RE.findall(text)
-    if not result:
-        raise VerdictAssemblyError("unittest output has a 'Ran N tests' line but no OK / FAILED (...) result line")
-    if len(result) != 1 or len(_UNITTEST_RAN_RE.findall(text)) != 1:
-        raise VerdictAssemblyError("multiple unittest summaries leave ambiguous outer membership")
-    verdict, detail = result[-1]
-    fields = {key.strip(): int(num) for key, num in re.findall(r"([a-z ]+)=(\d+)", detail)}
-    headers = _UNITTEST_HEADER_RE.findall(text)
-    failing = sorted({
-        dotted if dotted.rsplit(".", 1)[-1] == test else f"{dotted}.{test}" for test, dotted in headers
-    })
-    skipped = fields.get("skipped", 0)
-    expected = fields.get("failures", 0) + fields.get("errors", 0) + fields.get("unexpected successes", 0)
-    if verdict == "OK" and headers:
-        raise VerdictAssemblyError("unittest output says OK but also holds FAIL:/ERROR: headers; refusing to pick one")
-    if verdict == "FAILED" and not expected:
-        raise VerdictAssemblyError("unittest FAILED line reports no failures= / errors= count")
-    if expected and not headers:
-        raise VerdictAssemblyError(f"summary reports {expected} failing but no FAIL:/ERROR: names were found")
-    if len(failing) + skipped > ran:
-        raise VerdictAssemblyError("unittest summary outcomes exceed executed tests")
-    if expected > len(headers):
-        raise VerdictAssemblyError(f"summary reports {expected} failing but only {len(headers)} FAIL:/ERROR: names were found")
-    if expected != len(headers):
-        raise VerdictAssemblyError(f"summary reports {expected} failing but {len(headers)} FAIL:/ERROR: headers and {len(failing)} names were found; ambiguous outer membership")
-    header_lines = [match.group(0).strip() for match in _UNITTEST_HEADER_RE.finditer(text)]
-    repeated = {name for name in headers if headers.count(name) > 1}
-    if (len(set(header_lines)) != len(header_lines)
-            or any(not re.search(r"\) \([^()\n]+\)\s*$", line)
-                   for name, line in zip(headers, header_lines) if name in repeated)):
-        raise VerdictAssemblyError("duplicate unittest headers without distinct subtests leave ambiguous outer membership")
-    return {
-        "executed": True, "failing": failing, "failed": len(failing),
-        "passed": max(ran - len(failing) - skipped, 0), "skipped": skipped,
-    }
+    return _evidence_codec()._parse_unittest_text(text)
 
 
 def _parse_xcodebuild_text(text: str) -> dict[str, Any]:
-    summaries = _XCODE_SUMMARY_RE.findall(text)
-    total, skipped_text, failures = summaries[-1] if summaries else ("0", "", "0")
-    if not summaries:
-        raise VerdictAssemblyError("xcodebuild output has Test Case lines but no 'Executed N tests, with F failures' summary")
-    outcomes: dict[str, str] = {}
-    for klass, method, state in _XCODE_CASE_RE.findall(text):
-        key = f"{klass}.{method}"
-        outcomes[key] = "failed" if "failed" in (state, outcomes.get(key)) else state
-    failing = sorted(k for k, v in outcomes.items() if v == "failed")
-    if int(failures) and not failing:
-        raise VerdictAssemblyError(
-            f"summary reports {failures} failures but no failed Test Case names were found (names, never totals alone)")
-    if "** TEST FAILED **" in text and not failing:
-        raise VerdictAssemblyError("xcodebuild reports TEST FAILED but no failed Test Case names were found")
-    if (len(failing) > int(failures)
-            or (len(failing) < int(failures)
-                and (len(outcomes) != int(total) or len(_XCODE_CASE_RE.findall(text)) != int(total)))):
-        raise VerdictAssemblyError(f"summary reports {failures} failing but {len(failing)} Test Case names were found; ambiguous outer membership")
-    skipped = int(skipped_text or 0)
-    if len(failing) + skipped > int(total):
-        raise VerdictAssemblyError("xcodebuild summary outcomes exceed executed tests")
-    return {
-        "executed": True, "failing": failing, "failed": len(failing),
-        "passed": max(int(total) - len(failing) - skipped, 0), "skipped": skipped,
-    }
+    return _evidence_codec()._parse_xcodebuild_text(text)
 
 
 def parse_raw_sample(text: str) -> dict[str, Any]:
@@ -7737,87 +10289,19 @@ def parse_raw_sample(text: str) -> dict[str, Any]:
 
     Detection is by evidence, not order: a text that matches more than one recogniser is refused.
     """
-    stripped = text.lstrip()
-    if stripped.startswith("<"):
-        return _parse_junit(stripped)
-    summary = [ln for ln in text.splitlines() if _PYTEST_COUNT_RE.search(ln) and " in " in ln]
-    matched = [
-        name for name, hit in (
-            ("pytest", bool(summary)),
-            ("unittest", bool(_UNITTEST_RAN_RE.search(text))),
-            ("xcodebuild", bool(_XCODE_SUMMARY_RE.search(text) or _XCODE_CASE_RE.search(text))),
-        ) if hit
-    ]
-    if len(matched) > 1:
-        raise VerdictAssemblyError(
-            f"the raw output matches more than one sample format ({', '.join(matched)}); supply one runner's output per sample")
-    if not matched:
-        raise VerdictAssemblyError(_SAMPLE_FORMATS_MESSAGE)
-    if matched[0] == "unittest":
-        return _parse_unittest_text(text)
-    if matched[0] == "xcodebuild":
-        return _parse_xcodebuild_text(text)
-    return _parse_pytest_text(text, summary)
+
+    return _evidence_codec().parse_raw_sample(text)
 
 
 def _parse_junit(text: str) -> dict[str, Any]:
-    try:
-        root = ET.fromstring(text)
-    except ET.ParseError as exc:
-        raise VerdictAssemblyError(f"junit xml does not parse: {exc}") from exc
-    if root.tag not in {"testsuite", "testsuites"}:
-        raise VerdictAssemblyError("junit root must be testsuite or testsuites")
-    cases: list[Any] = []
-    containers: list[tuple[Any, list[Any]]] = []
-
-    def collect(node: Any) -> list[Any]:
-        own = [child for child in node if child.tag == "testcase"]
-        for child in node:
-            if child.tag in {"testsuite", "testsuites"}:
-                own.extend(collect(child))
-        containers.append((node, own))
-        return own
-
-    cases = collect(root)
-    if not cases:
-        raise VerdictAssemblyError("junit xml holds no testcase elements")
-    for node, members in containers:
-        observed = {"tests": len(members),
-            "failures": sum(case.find("failure") is not None for case in members),
-            "errors": sum(case.find("error") is not None for case in members),
-            "skipped": sum(case.find("skipped") is not None for case in members)}
-        for key, count in observed.items():
-            if key in node.attrib:
-                try:
-                    declared = int(node.get(key))
-                except (TypeError, ValueError) as exc:
-                    raise VerdictAssemblyError(f"junit {key} summary is not an integer") from exc
-                if declared != count:
-                    raise VerdictAssemblyError(f"junit {key} summary conflicts with testcase membership")
-    failing, skipped = set(), 0
-    failure_count = 0
-    for case in cases:
-        name = f"{case.get('classname')}::{case.get('name')}" if case.get("classname") else str(case.get("name"))
-        if sum(case.find(tag) is not None for tag in ("failure", "error", "skipped")) > 1:
-            raise VerdictAssemblyError("junit testcase has conflicting outcomes")
-        if case.find("failure") is not None or case.find("error") is not None:
-            failing.add(name)
-            failure_count += 1
-        elif case.find("skipped") is not None:
-            skipped += 1
-    if failure_count != len(failing):
-        raise VerdictAssemblyError("junit duplicate failing testcase identities leave ambiguous membership")
-    diagnostics = sorted({name for node in root.iter("system-out")
-                          for name in _PYTEST_FAIL_LINE_RE.findall("".join(node.itertext()))})
-    return {
-        "executed": True, "failing": sorted(failing), "failed": failure_count,
-        "passed": len(cases) - failure_count - skipped, "skipped": skipped,
-        "nested_diagnostics": diagnostics,
-    }
+    return _evidence_codec()._parse_junit(text)
 
 
-def classify_sample_sets(baseline: list[set[str]], head: list[set[str]]) -> dict[str, list[str]]:
-    """The five lists over sample sets; the same formulas the embedded validator recomputes."""
+def classify_sample_sets(baseline: list[set[str]], head: list[set[str]], *, known_flaky_waived: list[str] | None = None) -> dict[str, list[str]]:
+    """Existing five lists; qualified flakes are removed before every formula."""
+    if known_flaky_waived is not None:
+        from known_flaky import classify_sets
+        return classify_sets(baseline, head, known_flaky_waived)
     b_any, b_all = set().union(*baseline), set.intersection(*baseline)
     h_any, h_all = set().union(*head), set.intersection(*head)
     return {
@@ -7832,23 +10316,104 @@ def classify_sample_sets(baseline: list[set[str]], head: list[set[str]]) -> dict
 # ---- scope
 
 def safe_canonical_protocol_files(kit_dir: Path) -> frozenset[str] | None:
-    """`scope_guard._canonical_protocol_files` without executing the arm's `nightshift-sync.py`.
+    """Read the literal or registry-backed declaration without candidate execution.
 
-    The stock helper imports that file from the candidate's tree; here the literal list is read
-    with `ast`, so no candidate code runs inside the trusted process.
+    The registry dialect is deliberately inert: literal tuples, an annotations
+    future import and undecorated functions without evaluated defaults. Its
+    protocol accessor must be exactly a fresh list of the declared tuple.
+    Unknown indirection/mutation refuses instead of importing the candidate.
     """
     import ast
+    from pathlib import Path
 
-    sync_path = Path(kit_dir).parent / "nightshift-sync.py"
+    def declaration(tree, name):
+        rows = [n for n in tree.body if isinstance(n, ast.Assign)
+                and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+                and n.targets[0].id == name]
+        stores = [n for n in ast.walk(tree) if isinstance(n, ast.Name)
+                  and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id == name]
+        return rows[0].value if len(rows) == len(stores) == 1 else None
+
+    def inventory(value):
+        values = ast.literal_eval(value)
+        if (not isinstance(values, (list, tuple)) or not values
+                or any(not isinstance(v, str) or not v or v != v.strip()
+                       or v.startswith('/') or '\\' in v
+                       or any(ord(c) < 32 or ord(c) == 127 for c in v)
+                       or any(p in ('', '.', '..') for p in v.split('/'))
+                       or any(c in v for c in '*?[]{}') for v in values)
+                or len(values) != len(set(values))):
+            raise ValueError('invalid protocol declaration')
+        return frozenset(values)
+
     try:
-        for node in ast.parse(sync_path.read_text(encoding="utf-8")).body:
-            if isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id == "CANONICAL_PROTOCOL_FILES" for t in node.targets
-            ):
-                return frozenset(str(item) for item in ast.literal_eval(node.value))
-    except (OSError, SyntaxError, ValueError):
+        root = Path(kit_dir)
+        sync = root.parent / 'nightshift-sync.py'
+        if root.is_symlink() or sync.is_symlink():
+            return None
+        tree = ast.parse(sync.read_text(encoding='utf-8'))
+        value = declaration(tree, 'CANONICAL_PROTOCOL_FILES')
+        if value is None:
+            return None
+        if not isinstance(value, ast.Call):
+            return inventory(value)  # Retain the original literal declaration.
+        if (not isinstance(value.func, ast.Name) or value.func.id != 'protocol_files'
+                or value.args or value.keywords):
+            return None
+        bindings = [n for n in tree.body if isinstance(n, ast.ImportFrom)
+                    for a in n.names if (a.asname or a.name) == 'protocol_files']
+        if (len(bindings) != 1 or bindings[0].level
+                or bindings[0].module != 'nightshift_contracts.managed_payload'
+                or not any(a.name == 'protocol_files' and not a.asname for a in bindings[0].names)
+                or any(isinstance(n, ast.Name) and n.id == 'protocol_files'
+                       and isinstance(n.ctx, (ast.Store, ast.Del)) for n in ast.walk(tree))
+                or any(isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name == 'protocol_files'
+                       for n in tree.body)
+                or any(isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+                       and n.value.id == 'CANONICAL_PROTOCOL_FILES' for n in ast.walk(tree))):
+            return None
+        directory = root / 'nightshift_contracts'
+        registry = directory / 'managed_payload.py'
+        if directory.is_symlink() or registry.is_symlink():
+            return None
+        registry_tree = ast.parse(registry.read_text(encoding='utf-8'))
+        if sum(isinstance(n, ast.ImportFrom) and n.module == '__future__'
+               and any(a.name == 'annotations' for a in n.names)
+               for n in registry_tree.body) != 1:
+            return None
+        for node in registry_tree.body:
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                continue
+            if (isinstance(node, ast.ImportFrom) and node.module == '__future__'
+                    and not node.level and all(a.name == 'annotations' and not a.asname for a in node.names)):
+                continue
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id in {'_PROTOCOL_FILES', '_SEED_FILES'}):
+                ast.literal_eval(node.value)
+                continue
+            if (isinstance(node, ast.FunctionDef) and node.name not in {'list', '_PROTOCOL_FILES', '_SEED_FILES'}
+                    and not node.decorator_list and not node.args.defaults
+                    and not any(v is not None for v in node.args.kw_defaults)):
+                continue
+            return None
+        accessors = [n for n in registry_tree.body if isinstance(n, ast.FunctionDef) and n.name == 'protocol_files']
+        if len(accessors) != 1:
+            return None
+        accessor = accessors[0]
+        if (accessor.args.args or accessor.args.posonlyargs or accessor.args.kwonlyargs
+                or accessor.args.vararg or accessor.args.kwarg):
+            return None
+        expected = ast.parse('def protocol_files():\n    return list(_PROTOCOL_FILES)\n').body[0].body
+        if [ast.dump(n, include_attributes=False) for n in accessor.body] != [ast.dump(n, include_attributes=False) for n in expected]:
+            return None
+        data = declaration(registry_tree, '_PROTOCOL_FILES')
+        if not isinstance(data, ast.Tuple):
+            return None
+        return inventory(data)
+    except (OSError, SyntaxError, ValueError, TypeError):
         return None
-    return None
+
 
 
 def harden_scope_guard() -> Any:
@@ -7884,6 +10449,28 @@ def derive_verdict_scope(
             scope_guard, surface, spec_file, main_root=main_root, main_branch=main_branch)
 
 
+def verifier_scope_inventory(surface: Path) -> list[str]:
+    """Read the complete assigned inventory; this grants no scope or acceptance."""
+    with hardened_scope_guard() as scope_guard:
+        return _verifier_scope_inventory(scope_guard, surface)
+
+
+def _verifier_scope_inventory(scope_guard: Any, surface: Path) -> list[str]:
+    env = _git_environment()
+    refs = {arm: _run_git(surface, "rev-parse", "--verify", "--end-of-options",
+                         f"verifier-{arm}^{{commit}}").strip() for arm in ARM_LABELS}
+    diff = subprocess.run(
+        ["git", "diff", "--no-ext-diff", "--no-textconv", "-z", "--name-only",
+         "--diff-filter=ACDMR", refs["baseline"], refs["head"], "--"],
+        cwd=surface, capture_output=True, env=env,
+    )
+    if diff.returncode:
+        raise VerdictAssemblyError("cannot diff verifier-baseline..verifier-head in the surface")
+    return scope_guard.merge_source_intake_inventory(
+        surface, sorted(p for p in diff.stdout.decode("utf-8", "surrogateescape").split("\0") if p),
+        env=env, refs=refs)
+
+
 def _derive_verdict_scope(
     scope_guard: Any, surface: Path, spec_file: Path, *, main_root: Path | None, main_branch: str,
 ) -> dict[str, list[str]]:
@@ -7894,13 +10481,7 @@ def _derive_verdict_scope(
             "the spec copy carries placeholdered scope entries; pass --main-root so scope is read from main"
         )
     scope = scope_guard.resolve_scope(spec_text)
-    diff = subprocess.run(
-        ["git", "diff", "--name-only", "--diff-filter=ACDMR", "verifier-baseline", "verifier-head", "--"],
-        cwd=surface, capture_output=True, text=True,
-    )
-    if diff.returncode:
-        raise VerdictAssemblyError("cannot diff verifier-baseline..verifier-head in the surface")
-    diff_paths = sorted(p for p in diff.stdout.splitlines() if p.strip())
+    diff_paths = _verifier_scope_inventory(scope_guard, surface)
     project_root = Path(surface)
     try:
         spec_relpath = str(spec_file.resolve().relative_to(project_root.resolve()))
@@ -7985,10 +10566,31 @@ def locate_skill(explicit: Path | None = None) -> Path:
     raise VerdictAssemblyError("SKILL.md (embedded verdict validator) not found; pass --skill")
 
 
+
+def validate_known_flaky_suite(plan, suite, *, project_root=None):
+    """Trusted intake re-reads baseline policy rather than accepting recorded claims."""
+    if not isinstance(plan, Mapping):
+        raise VerdictAssemblyError('known_flaky_trusted_dispatch_context_required')
+    import known_flaky
+    expected = Path(__file__).resolve().with_name('known_flaky.py')
+    if Path(known_flaky.__file__).resolve() != expected:
+        raise VerdictAssemblyError('known_flaky_trusted_reader_unavailable')
+    return known_flaky.validate_suite_projection(plan, suite, project_root=project_root)
+
+
+def validate_known_flaky_summary(verdict):
+    import known_flaky
+    expected = known_flaky.aggregate(verdict.get('suites') or [])
+    declared = verdict.get('known_flaky')
+    if json.dumps(expected, sort_keys=True) != json.dumps(declared, sort_keys=True):
+        raise VerdictAssemblyError('known_flaky_count_or_visibility_disagrees')
+    return expected
+
 def run_embedded_validator(
     verdict_path: Path, spec_file: Path, surface: Path, main_root: Path | None, main_branch: str,
     skill_path: Path, *, dispatch_plan: Mapping[str, Any] | None = None,
     sampling_anchor: SamplingAnchor | None = None,
+    attestation_evidence: Mapping[str, Any] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run the embedded validator with this (trusted) kit's scope_guard pinned in sys.modules.
 
@@ -7997,6 +10599,47 @@ def run_embedded_validator(
     intended-kit import route is not used, so candidate code cannot supply the classifier.
     Bytecode is not written (it would dirty the arm).
     """
+    if dispatch_plan and 'source_review_contract' in dispatch_plan:
+        from source_compliance import validate_verdict
+        try:
+            validate_verdict(dispatch_plan, json.loads(verdict_path.read_text(), object_pairs_hook=_unique_json_object))
+        except (ValueError, TypeError, KeyError, OSError) as error:
+            return subprocess.CompletedProcess(['source-review-parent-validator'], 1,
+                stdout=f'SCHEMA:     reject: {error}\nGATE:       reject\n', stderr='')
+    if ((attestation_evidence is not None and not isinstance(attestation_evidence, Mapping))
+            or (dispatch_plan is not None and not isinstance(dispatch_plan, Mapping))):
+        return subprocess.CompletedProcess(['attested-parent-validator'], 1,
+            stdout='SCHEMA:     reject: attestation_approval_mismatch\nGATE:       reject\n', stderr='')
+    if ((dispatch_plan or {}).get('attested_clauses') or (dispatch_plan or {}).get('parent_capture_history_required')
+            or (attestation_evidence is not None and any(attestation_evidence.get(key) is not None
+                for key in ('attested_capture', 'attested_evidence_declaration', 'retained_capture_history')))):
+        try:
+            if attestation_evidence is None:
+                raise ValueError('attestation_approval_mismatch: private parent evidence required')
+            verdict = json.loads(verdict_path.read_text(), object_pairs_hook=_unique_json_object)
+            capture = attestation_evidence.get('attested_capture') or attestation_evidence['retained_capture_history']
+            validate_dispatch_identity(dispatch_plan=dict(dispatch_plan or {}), containment_evidence=dict(attestation_evidence),
+                verdict=verdict, spec_id=str(dispatch_plan['spec_id']), run_id=str(dispatch_plan['run_id']),
+                candidate_revision=capture['source_head'])
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            reason = str(error).split(':', 1)[0]
+            if reason not in ATTESTATION_REFUSALS:
+                reason = 'attestation_approval_mismatch'
+            return subprocess.CompletedProcess(['attested-parent-validator'], 1,
+                stdout=f'SCHEMA:     reject: {reason}\nGATE:       reject\n', stderr='')
+    if ((dispatch_plan or {}).get('suite_selection') is not None
+            or (attestation_evidence or {}).get('suite_capture') is not None):
+        try:
+            if attestation_evidence is None:
+                raise ValueError('suite_capture_required')
+            verdict = json.loads(verdict_path.read_text(), object_pairs_hook=_unique_json_object)
+            capture = attestation_evidence['suite_capture']
+            validate_dispatch_identity(dispatch_plan=dict(dispatch_plan), containment_evidence=dict(attestation_evidence),
+                verdict=verdict, spec_id=str(dispatch_plan['spec_id']), run_id=str(dispatch_plan['run_id']),
+                candidate_revision=capture['head_ref'])
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            return subprocess.CompletedProcess(['suite-parent-validator'], 1,
+                stdout=f'SCHEMA:     reject: {error}\nGATE:       reject\n', stderr='')
     with tempfile.TemporaryDirectory(prefix="ns-validator-") as scratch:
         script = Path(scratch) / "validate_verdict.py"
         script.write_text(_load_validator_source(skill_path), encoding="utf-8")
@@ -8013,6 +10656,10 @@ def run_embedded_validator(
             "anchor=v._sampling_anchor_from_payload(json.load(open(sys.argv[3]))); sys.argv = sys.argv[4:]; "
             "runpy.run_path(sys.argv[0], run_name='__main__', init_globals={"
             "'_nightshift_sampling_checker':lambda *a,**kw:v.validate_expected_baseline_fix(*a,sampling_anchor=anchor,**kw),"
+            "'_nightshift_attestation_checker':v.validate_attested_verdict_rows,"
+            "'_nightshift_source_review_checker':__import__('source_compliance').validate_verdict,"
+            "'_nightshift_known_flaky_checker':lambda suite:v.validate_known_flaky_suite(plan,suite,project_root=__import__('pathlib').Path(sys.argv[2]).resolve().parent.parent.parent),"
+            "'_nightshift_known_flaky_summary_checker':v.validate_known_flaky_summary,"
             "'_nightshift_dispatch_plan':plan,'_nightshift_trusted_scope_guard':scope})"
         )
         return subprocess.run(
@@ -8022,10 +10669,16 @@ def run_embedded_validator(
         )
 
 
-def _read_sample(entry: Any, base: Path) -> dict[str, Any]:
+def _read_sample(entry: Any, base: Path, *, collect_failure_messages: bool = False) -> dict[str, Any]:
     if not isinstance(entry, Mapping):
         raise VerdictAssemblyError("a sample must be an object")
     if "path" in entry or "output" in entry:
+        source_execution = entry.get('source_execution')
+        if source_execution is None and 'path' in entry:
+            raw_path = base / str(entry['path'])
+            receipt = raw_path.with_suffix('.process.json')
+            if receipt.is_file():
+                source_execution = {'path': str(receipt.resolve()), 'sha256': hashlib.sha256(receipt.read_bytes()).hexdigest()}
         text = entry["output"] if "output" in entry else (base / str(entry["path"])).read_text(encoding="utf-8", errors="replace")
         if "native" in entry:
             native = entry["native"]
@@ -8038,6 +10691,8 @@ def _read_sample(entry: Any, base: Path) -> dict[str, Any]:
             if record["state"] != "completed":
                 raise VerdictAssemblyError("native sample unavailable: " + str(record["evidence_gap"]))
             sample = {**record["summary"], "process": record}
+            if source_execution is not None:
+                sample["source_execution"] = source_execution
             if "sampling_observation" in entry:
                 observation = entry["sampling_observation"]
                 if not isinstance(observation, Mapping):
@@ -8048,8 +10703,17 @@ def _read_sample(entry: Any, base: Path) -> dict[str, Any]:
                 for marker in ("executed", "reused", "ledger_digest", "diagnostic_probe"):
                     if marker in entry:
                         sample[marker] = entry[marker]
+            if collect_failure_messages:
+                from known_flaky import attach_observations
+                sample = attach_observations(sample, text)
             return sample
-        return parse_raw_sample(text)
+        parsed = parse_raw_sample(text)
+        if source_execution is not None:
+            parsed["source_execution"] = source_execution
+        if collect_failure_messages:
+            from known_flaky import attach_observations
+            parsed = attach_observations(parsed, text)
+        return parsed
     return dict(entry)  # structured sample (reused ledger baseline, first-scaffold attempt)
 
 
@@ -8116,6 +10780,13 @@ def assemble_verdict(
         raise VerdictAssemblyError("input.acs must be a list of {id, status, evidence} objects")
     if not isinstance(suites_in, list):
         raise VerdictAssemblyError("input.suites must be a list")
+    import known_flaky
+    project_root_for_flakes = Path(spec_file).resolve().parent.parent.parent
+    try:
+        register = known_flaky.plan_register(plan, project_root=project_root_for_flakes)
+        paths = known_flaky.plan_paths(plan, project_root=project_root_for_flakes) if register.present else ()
+    except ValueError as error:
+        raise VerdictAssemblyError(str(error)) from error
     suites: list[dict[str, Any]] = []
     commands = list(plan.get("suite_commands") or [])
     for index, item in enumerate(suites_in):
@@ -8123,12 +10794,15 @@ def assemble_verdict(
         arms: dict[str, list[dict[str, Any]]] = {}
         for arm in ARM_LABELS:
             raw = (item.get("samples") or {}).get(arm)
+            if arm == 'baseline' and raw in (None, []) and (plan.get('sampling') or {}).get('policy') == 'candidate_first_conditional_baseline':
+                arms[arm] = []
+                continue
             if not isinstance(raw, list) or not raw:
                 raise VerdictAssemblyError(f"suite {name!r}: no {arm} samples supplied")
             parsed = []
             for number, entry in enumerate(raw):
                 try:
-                    parsed.append(_read_sample(entry, input_dir))
+                    parsed.append(_read_sample(entry, input_dir, **({"collect_failure_messages": True} if register.present else {})))
                 except (VerdictAssemblyError, OSError) as exc:
                     raise VerdictAssemblyError(f"suite {name!r} {arm} sample {number}: {exc}") from exc
             arms[arm] = parsed
@@ -8141,23 +10815,43 @@ def assemble_verdict(
         for key in ("launch_failures", "baseline_unavailable"):
             if key in item:
                 suite[key] = item[key]
+        qualified = None
+        waived = set()
+        if register.present:
+            qualified = known_flaky.suite_qualification(register, suite, paths,
+                command_kind=known_flaky.plan_command_kind(plan, suite, project_root=project_root_for_flakes))
+            suite['known_flaky'] = qualified
+            waived = set(qualified['known_flaky_waived'])
+        if not arms['baseline']:
+            if any((set(row.get('failing') or []) - waived)
+                   or ((row.get('failed', 0) or row.get('exit_code', 0)) and not waived)
+                   for row in arms['head']):
+                raise VerdictAssemblyError('candidate failed: unresolved failure attribution requires explicit comparison admission')
+            suite['baseline_not_required'] = {'policy': 'candidate_first_conditional_baseline',
+                                               'reason': 'no_unresolved_comparison'}
         suite["classification"] = (
             {k: [] for k in ("regressed", "newly_flaky", "flaky_observed", "fixed", "flake_resolved")}
             if "baseline_unavailable" in item
             else classify_sample_sets(
                 [set(s.get("failing") or []) for s in arms["baseline"]],
                 [set(s.get("failing") or []) for s in arms["head"]],
+                **({"known_flaky_waived": sorted(waived)} if register.present else {}),
             )
         )
+        if register.present and "baseline_unavailable" in item:
+            suite["classification"]["known_flaky_waived"] = []
         suites.append(suite)
     if contamination_exposures(supplied.get("contamination")) is None:
         raise VerdictAssemblyError(
             "contamination must be null or {class, timing[, detail]} objects (R2 closed values)"
         )
     dispute = supplied.get("premise_dispute")
+    unregistered_failure = bool(register.present and not register.errors and any(
+        set(sample.get("failing") or []) - set((suite.get("known_flaky") or {}).get("known_flaky_waived", []))
+        for suite in suites for sample in suite["samples"]["head"]))
     derived = (
         "disputes_premise" if dispute
-        else "fail" if any(a.get("status") == "fail" for a in acs) or any(s["classification"]["regressed"] for s in suites)
+        else "fail" if unregistered_failure or any(a.get("status") == "fail" for a in acs) or any(s["classification"]["regressed"] for s in suites)
         else "pass"
     )
     stated = supplied.get("verdict")
@@ -8189,9 +10883,14 @@ def assemble_verdict(
         "head_commit": plan["head_commit"],
         "identity_schema_version": plan["identity_schema_version"],
         "implementation_head_digest": plan["implementation_head_digest"],
+        **({"suite_selection": copy.deepcopy(plan["suite_selection"]),
+             "verification_lane": plan["verification_lane"]} if "suite_selection" in plan else {}),
+        **({"source_review": supplied.get("source_review"), "source_failure_basis": supplied.get("source_failure_basis")}
+           if "source_review_contract" in plan else {}),
         "verdict": verdict_value,
         "acs": [dict(a) for a in acs],
         "suites": suites,
+        **({"known_flaky": known_flaky.aggregate(suites)} if register.present else {}),
         "git_footprint": footprint,
         "scope": derive_verdict_scope(surface, spec_file, main_root=main_root, main_branch=main_branch),
         "premise_dispute": dispute,
@@ -8200,10 +10899,112 @@ def assemble_verdict(
     }
 
 
+def _native_timing_target(plan, out_dir, metrics_dir=None):
+    from nightshift_verification.native_context import _native_timing_target as implementation
+    return implementation(plan, out_dir, metrics_dir, install_root=Path(__file__).resolve().parent)
+
+
+def _record_native_timing(plan, payload, *, out_dir, arm, suite, sample,
+                          invocation_identity=None, metrics_dir=None):
+    from nightshift_verification.native_context import _record_native_timing as implementation
+    return implementation(plan, payload, out_dir=out_dir, arm=arm, suite=suite, sample=sample, invocation_identity=invocation_identity, metrics_dir=metrics_dir, install_root=Path(__file__).resolve().parent)
+
+
+def _publish_private_native_timings(plan, out_dir, metrics_dir):
+    from record_metrics import append_timing_record, load_timing_sidecar, timing_sidecar_path
+    try:
+        rows = load_timing_sidecar(timing_sidecar_path(Path(out_dir) / 'timing' / 'metrics', str(plan['spec_id'])),
+                                   run_id=plan.get('run_id'))['samples']
+        for row in rows:
+            append_timing_record(Path(metrics_dir), str(plan['spec_id']), 'sample', row, _parent_import=True)
+    except (OSError, ValueError, TimeoutError) as error:
+        print(f'warning: parent native timing publication unavailable: {error}', file=sys.stderr)
+
+
+def _retained_sample_timing(entry, input_dir, plan, arm):
+    """Read the sampler's own adjacent receipt; a prose/pass verdict proves no exit/time."""
+    if not isinstance(entry, Mapping) or not isinstance(entry.get('path'), str):
+        return {}
+    root = Path(input_dir).resolve()
+    raw = (root / entry['path']).resolve()
+    if not raw.is_relative_to(root):
+        return {}
+    process = raw.with_suffix('.process.json')
+    try:
+        if process.is_symlink() or not process.resolve().is_relative_to(root) or process.stat().st_size > 8 * 1024 * 1024:
+            return {}
+        digest = hashlib.sha256()
+        with raw.open('rb') as handle:
+            while chunk := handle.read(65536):
+                digest.update(chunk)
+        receipt = json.loads(process.read_text())['retained_native']
+        if not isinstance(receipt, Mapping):
+            return {}
+        if (receipt.get('kind') != 'native' or receipt.get('spec_id') != plan.get('spec_id')
+                or receipt.get('run_id') != plan.get('run_id') or receipt.get('arm') != arm
+                or receipt.get('raw_sha256') != digest.hexdigest()):
+            return {}
+        return receipt
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def record_admitted_sample_timings(plan, verdict, *, input_dir, spec_file, supplied=None, main_root=None, metrics_dir=None):
+    """Append only samples already admitted by the unchanged canonical validator.
+
+    Reused baseline data is not a new native attempt. Raw legacy outputs may
+    lack endpoints/exit; retain that gap instead of deriving them from a pass.
+    """
+    if metrics_dir is None and main_root is not None:
+        relative = Path(spec_file).resolve().relative_to(Path(plan['arm_working_directories']['head']).resolve())
+        metrics_dir = (Path(main_root) / relative).parent.parent / 'metrics'
+    for suite in verdict.get('suites', []):
+        for arm, samples in suite.get('samples', {}).items():
+            for index, sample in enumerate(samples, 1):
+                if sample.get('reused') or sample.get('executed') is False:
+                    continue
+                observation = sample.get('sampling_observation') or {}
+                source_suite = next((row for row in (supplied or {}).get('suites', []) if row.get('name') == suite['name']), {})
+                source_rows = source_suite.get('samples', {}).get(arm, [])
+                entry = source_rows[index - 1] if index <= len(source_rows) else {}
+                native = _retained_sample_timing(entry, input_dir, plan, arm) or (sample.get('process') or {}).get('retained_native') or observation.get('native') or {}
+                timing = {**native, **{key: observation[key] for key in ('started_at', 'ended_at') if key in observation}}
+                identity = observation.get('invocation_identity') or native.get('invocation_identity')
+                if not identity:
+                    identity = hashlib.sha256(json.dumps([plan.get('run_id'), suite['name'], arm, index, sample], sort_keys=True).encode()).hexdigest()
+                _record_native_timing(plan, timing, out_dir=input_dir, arm=arm, suite=suite['name'],
+                    sample=native.get('sample', index), invocation_identity=identity, metrics_dir=metrics_dir)
+
+
+def _source_refusal_report(error: ValueError, verdict: Mapping[str, Any]) -> str:
+    """Add passive input context; never revalidate or authorize a refused verdict."""
+    lines = [str(error)]
+    for suite in verdict.get("suites", []):
+        for arm, samples in suite.get("samples", {}).items():
+            for index, sample in enumerate(samples):
+                label = f"Reported sample, {suite.get('name')}/{arm}[{index}]"
+                if sample.get("executed") is False:
+                    lines.append(f"{label}: declared executed:false — not a passing sample")
+                elif sample.get("passed", 0) == 0 and sample.get("failed", 0) == 0 and not sample.get("failing"):
+                    lines.append(f"{label}: zero-count placeholder — no evidence the suite actually ran")
+    footprint = verdict.get("git_footprint")
+    for arm, row in (footprint.items() if isinstance(footprint, Mapping) else ()):
+        keys = ("tree_before", "tree_after", "porcelain_before", "porcelain_after")
+        if isinstance(row, Mapping) and all(isinstance(row.get(key), str) for key in keys):
+            before = GitFootprint(row["tree_before"], row["porcelain_before"])
+            after = GitFootprint(row["tree_after"], row["porcelain_after"])
+            for message in verifier_footprint_errors(before, after):
+                message = message.replace("added to the worktree", "added to the working tree")
+                lines.append(f"Reported snapshots, {arm}: {message}")
+    return "\n".join(lines)
+
+
 def assemble_and_validate(
     plan: Mapping[str, Any], supplied: Mapping[str, Any], *, input_dir: Path, spec_file: Path,
     main_root: Path | None = None, main_branch: str = "main", skill_path: Path | None = None,
     sampling_anchor: SamplingAnchor | None = None,
+    attestation_evidence: Mapping[str, Any] | None = None,
+    metrics_dir: Path | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """R1/R2: assemble, run the embedded validator, and return (verdict or None, validator report).
 
@@ -8212,13 +11013,27 @@ def assemble_and_validate(
     verdict = assemble_verdict(
         plan, supplied, input_dir=input_dir, spec_file=spec_file, main_root=main_root, main_branch=main_branch, sampling_anchor=sampling_anchor,
     )
+    from source_compliance import SourceReviewRefusal, validate_verdict
+    try:
+        validate_verdict(plan, verdict)
+    except SourceReviewRefusal as error:
+        # The embedded validator can reproduce a native guard. A source refusal
+        # must return before reaching it or recording any admitted timing.
+        return None, _source_refusal_report(error, verdict)
     with tempfile.TemporaryDirectory(prefix="ns-verdict-") as scratch:
         draft = Path(scratch) / "verdict.json"
         draft.write_text(json.dumps(verdict, indent=2, sort_keys=True), encoding="utf-8")
         result = run_embedded_validator(
             draft, spec_file, _assigned_head_scope_root(plan, spec_file), main_root, main_branch, locate_skill(skill_path), dispatch_plan=plan, sampling_anchor=sampling_anchor,
+            **({'attestation_evidence': attestation_evidence} if attestation_evidence is not None else {}),
         )
     report = (result.stdout + result.stderr).strip()
+    if result.returncode == 0:
+        try:
+            record_admitted_sample_timings(plan, verdict, input_dir=input_dir, spec_file=spec_file,
+                supplied=supplied, main_root=main_root, metrics_dir=metrics_dir)
+        except (OSError, ValueError, TypeError) as error:
+            print(f'warning: admitted timing observation unavailable: {error}', file=sys.stderr)
     return (verdict if result.returncode == 0 else None), report
 
 
@@ -8226,9 +11041,115 @@ class MergeGateRefused(ValueError):
     """BUG-NS-KIT-107: the branch tip or an identity field is not the verified candidate."""
 
 
+def validate_risk_review_pair(plan: Mapping[str, Any], evidence: Mapping[str, Any],
+    verdict: Mapping[str, Any], peer_review: Mapping[str, Any] | None, *,
+    candidate: str, skill_path: Path | None = None,
+    sampling_anchors: Mapping[str, SamplingAnchor] | None = None) -> dict[str, Any]:
+    """Audit both required high-tier verdicts through the ordinary native gates.
+
+    The peer is parent-owned plan/evidence/verdict data, never a worker's
+    assertion that another pass happened. Slot labels alone do not authenticate
+    harnesses; the parent retains dispatch custody. No retry/repair allowance,
+    deployment approval or lifecycle authority is created by this function.
+    """
+    from risk_tier import risk_review_assignment_projection, _risk_json_hash
+    from verifier_feedback import validate_verifier_verdict
+    if not isinstance(peer_review, Mapping) or set(peer_review) != {'plan', 'evidence', 'verdict'}:
+        raise MergeGateRefused('risk_second_pass_missing')
+    anchors = {} if sampling_anchors is None else sampling_anchors
+    if (not isinstance(anchors, Mapping) or set(anchors) - {'primary', 'adversarial'}
+            or any(type(anchor) is not SamplingAnchor for anchor in anchors.values())):
+        raise MergeGateRefused('risk_sampling_context_invalid')
+    primary = {'plan': plan, 'evidence': evidence, 'verdict': verdict}
+    review_group = None
+    policy_hash = None
+    databases = []
+    accepted = []
+    try:
+        for role, item in (('primary', primary), ('adversarial', peer_review)):
+            if any(not isinstance(item.get(key), Mapping) for key in ('plan', 'evidence', 'verdict')):
+                raise ValueError('risk_second_pass_invalid')
+            current_plan, current_evidence, current_verdict = (dict(item[key]) for key in ('plan', 'evidence', 'verdict'))
+            assessment = current_evidence['risk_assessment']
+            context = assessment['context']
+            assignment = current_evidence['risk_review_assignment']
+            public_assignment = risk_review_assignment_projection(assignment)
+            if public_assignment['role'] != role or assessment['policy']['tier'] != 'high':
+                raise ValueError('risk_second_pass_role_mismatch')
+            group = {key: value for key, value in assignment.items() if key != 'role'}
+            if review_group is None:
+                review_group = group
+                policy_hash = _risk_json_hash(assessment['policy'])
+            elif (_risk_json_hash(group) != _risk_json_hash(review_group)
+                    or _risk_json_hash(assessment['policy']) != policy_hash
+                    or current_plan.get('spec_id') != plan.get('spec_id')
+                    or current_plan.get('run_id') != plan.get('run_id')):
+                raise ValueError('risk_second_pass_group_or_policy_mismatch')
+            validate_dispatch_identity(dispatch_plan=current_plan, containment_evidence=current_evidence,
+                verdict=current_verdict, spec_id=str(plan['spec_id']), run_id=str(plan['run_id']),
+                candidate_revision=candidate)
+            if current_plan.get('arm_working_directories') != current_evidence.get('surface_repositories'):
+                raise ValueError('risk_second_pass_surface_mismatch')
+            spec_file = Path(current_plan['arm_working_directories']['head']) / context['spec_path']
+            surface = _assigned_head_scope_root(current_plan, spec_file)
+            common = str(Path(_run_git(surface, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()).resolve())
+            if common in databases:
+                raise ValueError('risk_second_pass_shared_object_database')
+            databases.append(common)
+            expected_ac_ids = acceptance_criterion_ids(spec_file.read_text(encoding='utf-8'))
+            validate_verifier_verdict(current_verdict, spec_id=str(plan['spec_id']),
+                implementation_head_digest=current_plan['implementation_head_digest'],
+                verifier_head_commit=current_plan['head_commit'], expected_ac_ids=expected_ac_ids,
+                verifier_id=public_assignment['verifier_id'], implementer_ids=assignment['implementer_ids'],
+                final_acceptance=True)
+            if (current_verdict.get('verdict') != 'pass'
+                    or any(row.get('status') != 'pass' for row in current_verdict['acs'])):
+                raise ValueError('risk_second_pass_not_pass')
+            with tempfile.TemporaryDirectory(prefix='ns-risk-review-audit-') as scratch:
+                verdict_path = Path(scratch) / 'verdict.json'
+                verdict_path.write_text(json.dumps(current_verdict), encoding='utf-8')
+                audit = run_embedded_validator(verdict_path, spec_file, surface,
+                    Path(context['parent_root']), context['main_branch'], locate_skill(skill_path),
+                    dispatch_plan=current_plan, attestation_evidence=current_evidence,
+                    sampling_anchor=anchors.get(role))
+            if type(audit.returncode) is not int or audit.returncode != 0:
+                raise ValueError('risk_second_pass_native_validation_failed')
+            # Match both recorded footprints to the assigned launch observation
+            # and the actual current arms; a clean-looking invented report cannot
+            # stand in for this final physical read. This is not a historical
+            # no-write proof beyond the existing before/after contract.
+            physical = capture_verifier_footprints({arm: Path(current_plan['arm_working_directories'][arm]) for arm in ARM_LABELS})
+            for arm in ARM_LABELS:
+                observed = current_verdict['git_footprint'][arm]
+                before = current_plan['footprint_before'][arm]
+                if (observed['tree_before'] != before['tree'] or observed['porcelain_before'] != before['porcelain']
+                        or observed['tree_after'] != physical[arm].tree or observed['porcelain_after'] != physical[arm].porcelain):
+                    raise ValueError('risk_second_pass_footprint_mismatch')
+            accepted.append({'role': role, 'verifier_id': public_assignment['verifier_id'],
+                'implementation_head_digest': current_plan['implementation_head_digest'],
+                'verdict_sha256': _risk_json_hash(current_verdict),
+                'containment_evidence_sha256': current_plan['containment_evidence_sha256'],
+                'native_audit_sha256': hashlib.sha256((audit.stdout + audit.stderr).encode()).hexdigest()})
+        # Recheck current committed authority after the potentially long audits.
+        # This does not assert an atomic multi-repository/OS snapshot.
+        for item in (primary, peer_review):
+            validate_dispatch_identity(dispatch_plan=dict(item['plan']), containment_evidence=dict(item['evidence']),
+                verdict=dict(item['verdict']), spec_id=str(plan['spec_id']), run_id=str(plan['run_id']),
+                candidate_revision=candidate)
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        raise MergeGateRefused('risk_required_reviews_rejected') from error
+    return {'review_id': review_group['review_id'], 'candidate_revision_digest': candidate_revision_digest(candidate),
+            'risk_policy_sha256': policy_hash, 'passes': accepted}
+
+
 def check_merge_gate(
     plan: Mapping[str, Any], evidence: Mapping[str, Any], verdict: Mapping[str, Any],
     *, candidate: str, branch_head: str,
+    risk_peer_review: Mapping[str, Any] | None = None, skill_path: Path | None = None,
+    risk_sampling_anchors: Mapping[str, SamplingAnchor] | None = None,
+    confidence_result: Any = None,
+    main_root: Path | None = None, main_branch: str = "main",
+    known_flaky_settlement: dict | None = None,
 ) -> str:
     """Check 7 (Head bound): the merge target is exactly the revision the verifier judged.
 
@@ -8256,6 +11177,53 @@ def check_merge_gate(
         )
     except ValueError as error:
         raise MergeGateRefused(f"dispatch identity does not re-derive from the candidate ({error})") from error
+    if evidence.get('handoff_coverage') is not None:
+        from le_contract import capture as capture_live_completion
+        context=evidence['handoff_coverage_context']
+        try:
+            capture_live_completion(Path(context['repository']), candidate=candidate,
+                spec_path=evidence['handoff_coverage']['spec_path'], current_ref=context['current_ref'])
+        except ValueError as error:
+            raise MergeGateRefused(str(error)) from error
+    from confidence_gate import bind_parent_confidence_result
+    try:
+        confidence_review = bind_parent_confidence_result(confidence_result)
+    except ValueError as error:
+        raise MergeGateRefused('confidence_parent_context_invalid') from error
+    if confidence_review is not None and confidence_review['needs_escalation']:
+        raise MergeGateRefused('confidence_review_needed')
+    if 'risk_assessment' in evidence:
+        from risk_tier import check_risk_authorization
+        assessment = evidence['risk_assessment']
+        try:
+            authorized, reason = check_risk_authorization(assessment,
+                spec_id=str(plan.get('spec_id')), parent_root=assessment['context']['parent_root'],
+                candidate_revision=candidate)
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            raise MergeGateRefused('risk_owner_approval_invalid') from error
+        if not authorized:
+            raise MergeGateRefused(reason)
+        if assessment['policy']['tier'] == 'high':
+            validate_risk_review_pair(plan, evidence, verdict, risk_peer_review,
+                candidate=candidate, skill_path=skill_path, sampling_anchors=risk_sampling_anchors)
+    import known_flaky
+    if known_flaky.has_waiver_schema(verdict):
+        if main_root is None:
+            raise MergeGateRefused('known_flaky_main_context_required')
+        try:
+            current = _run_git(Path(main_root), 'rev-parse', '--verify', main_branch + '^{commit}').strip()
+            view = known_flaky.GitView(Path(main_root), current)
+            context = (evidence.get('risk_assessment') or {}).get('context') or {}
+            relative = Path(context['spec_path']) if context.get('spec_path') else known_flaky.spec_path_in_view(view, str(plan['spec_id']))
+            projection = known_flaky.merge_qualification(plan, verdict, repo=Path(main_root),
+                main_revision=current, candidate=candidate, project_root=Path(main_root), spec_path=relative)
+            if known_flaky_settlement is not None:
+                known_flaky_settlement.update({'settlement': 'known_flaky_waived' if projection['waived_count'] else 'strict',
+                    **projection, 'main_revision': current, 'spec_id': plan['spec_id'], 'run_id': plan['run_id'],
+                    'native_exits': [sample.get('process', {}).get('native_exit_code', sample.get('exit_code'))
+                        for suite in verdict['suites'] for sample in (suite.get('samples') or {}).get('head', [])]})
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            raise MergeGateRefused(str(error)) from error
     return candidate
 
 
@@ -8290,31 +11258,51 @@ def merge_gate_main(args: argparse.Namespace) -> int:
             return 2
         plan = json.loads(args.plan.read_text(encoding="utf-8"))
         evidence = json.loads(args.evidence.read_text(encoding="utf-8"))
+        peer_inputs = tuple(getattr(args, key, None) for key in ('peer_plan', 'peer_evidence', 'peer_verdict'))
+        if any(path is not None for path in peer_inputs) and not all(path is not None for path in peer_inputs):
+            raise MergeGateRefused('risk_second_pass_incomplete_inputs')
+        peer_review = ({key: json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_unique_json_object)
+            for key, path in zip(('plan', 'evidence', 'verdict'), peer_inputs)} if all(peer_inputs) else None)
+        known_settlement = {}
         bound = check_merge_gate(
             plan, evidence, json.loads(args.verdict.read_text(encoding="utf-8")),
-            candidate=args.candidate, branch_head=branch_head,
+            candidate=args.candidate, branch_head=branch_head, risk_peer_review=peer_review,
+            skill_path=getattr(args, 'skill', None),
+            main_root=args.main_root or args.repo, main_branch=args.main_branch,
+            known_flaky_settlement=known_settlement,
         )
+        if known_settlement:
+            root = args.main_root or args.repo
+            persist_private(ledger_transport_root(Path(root)),
+                'known-flaky-merge-' + str(plan['spec_id']) + '.json', json.dumps(known_settlement, sort_keys=True))
         if "ledger_head" in plan:
             root = getattr(args, "ledger_root", None) or getattr(args, "main_root", None) or args.repo
             spec_id = str(plan["spec_id"])
             if not re.fullmatch(r"[A-Z][A-Z0-9-]*", spec_id):
                 raise MergeGateRefused("invalid ledger spec identity")
-            wip = Path(root) / "reports" / "_wip"
-            (wip / f"ledger-head-{spec_id}.json").unlink(missing_ok=True)
-            record_path = getattr(args, "head_record", None)
-            try:
-                if record_path is None:
-                    raise LedgerError("independent head proof missing")
-                retained = retain_accepted_head(load_ledger(record_path), plan, evidence,
-                    candidate=bound, ledger_root=Path(root))
-                decision = {"action": "head_proof_retained", "receipt_digest": retained["receipt_digest"]}
-            except (LedgerError, ValueError, OSError, KeyError, TypeError) as error:
-                decision = {"action": "run_full_fresh_main", "reason": "head_proof_untrusted", "detail": str(error)}
-            persist_private(wip, f"ledger-head-transport-{spec_id}.json", json.dumps(decision, sort_keys=True))
+            wip = ledger_transport_root(Path(root))
+            suite_rows = (plan.get("ledger_head") or {}).get("suites")
+            if isinstance(suite_rows, list):
+                # SPEC-NS-KIT-348: one retained head record per declared suite.
+                _merge_gate_retain_suites(args, plan, evidence, bound, wip, spec_id, Path(root), suite_rows)
+            else:
+                (wip / f"ledger-head-{spec_id}.json").unlink(missing_ok=True)
+                record_path = getattr(args, "head_record", None)
+                try:
+                    if record_path is None:
+                        raise LedgerError("independent head proof missing")
+                    retained = retain_accepted_head(load_ledger(record_path), plan, evidence,
+                        candidate=bound, ledger_root=Path(root))
+                    decision = {"action": "head_proof_retained", "receipt_digest": retained["receipt_digest"]}
+                except (LedgerError, ValueError, OSError, KeyError, TypeError) as error:
+                    decision = {"action": "run_full_fresh_main", "reason": "head_proof_untrusted", "detail": str(error)}
+                persist_private(wip, f"ledger-head-transport-{spec_id}.json", json.dumps(decision, sort_keys=True))
     except MergeGateRefused as refusal:
         return refuse(str(refusal))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         return refuse(f"unreadable input ({type(error).__name__})")
+    if known_settlement:
+        print('known_flaky_waived: count=' + str(known_settlement['waived_count']) + ' ids=' + json.dumps(known_settlement['known_flaky_waived']))
     print(f"MERGE-GATE: bound {bound}")
     return 0
 
@@ -8327,6 +11315,8 @@ def validate_verdict_main(args: argparse.Namespace) -> int:
         result = run_embedded_validator(
             args.verdict, spec_file, _assigned_head_scope_root(plan, spec_file), args.main_root, args.main_branch,
             locate_skill(args.skill), dispatch_plan=plan,
+            **({'attestation_evidence': json.loads(args.evidence.read_text(), object_pairs_hook=_unique_json_object)}
+               if getattr(args, 'evidence', None) is not None else {}),
         )
     except (VerdictAssemblyError, KeyError, ValueError, OSError, TypeError) as refusal:
         print(f"validate-verdict refused: {refusal}", file=sys.stderr)
@@ -8348,6 +11338,9 @@ def assemble_verdict_main(args: argparse.Namespace, trusted: Mapping[str, Any]) 
         verdict, report = assemble_and_validate(
             plan, supplied, input_dir=args.input.resolve().parent, spec_file=spec_file,
             main_root=args.main_root, main_branch=args.main_branch, skill_path=args.skill,
+            metrics_dir=getattr(args, "metrics_dir", None),
+            **({'attestation_evidence': json.loads(args.evidence.read_text(), object_pairs_hook=_unique_json_object)}
+               if getattr(args, 'evidence', None) is not None else {}),
         )
     except ArmIsolationError as refusal:
         print(f"assemble-verdict refused: {refusal}", file=sys.stderr)
@@ -8377,28 +11370,101 @@ def identity_from_extras(
     ledger_path: str = LEDGER_RELATIVE_PATH,
 ) -> dict[str, Any]:
     """Identity at *ref* from a JSON-style mapping of command/selection/flags/env/..."""
+    extras = ledger_identity_extras(extras)
     if "inputs" in extras and extras["inputs"] is None:
         raise LedgerError("input declaration cannot be null; omit it for legacy identity")
+    suite = None
+    if '_suite' in extras:
+        suite = _suite_binding_at(repo, ref, extras['_suite'], extras.get('command') or '')
     return build_identity(
         repo, ref, command=extras.get("command") or "",
         selection=extras.get("selection", "full"), flags=extras.get("flags", ()),
         env=extras.get("env"), toolchain=extras.get("toolchain"),
         device_policy=extras.get("device_policy"), host=extras.get("host"), exempt=exempt,
         inputs=extras.get("inputs"), ledger_path=ledger_path,
+        exclude_kit_telemetry=extras.get('exclude_kit_telemetry', True),
+        runner_kind=extras.get("runner_kind"),
+        **({'suite': suite} if suite is not None else {}),
     )
 
 
 def _identity_from_args(args: argparse.Namespace) -> dict[str, Any]:
     extras: dict[str, Any] = {}
+    configured_command = None
+    if getattr(args, 'config', None) and isinstance(((_cli_config(args).get('commands') or {}).get('test')), list):
+        return _suite_identity_from_args(args)
+    if getattr(args, 'suite', None):
+        raise LedgerRefusal('identity_suite_invalid')  # --suite needs a list-form commands.test
+    if getattr(args, 'config', None):
+        from config_migrations import load_config_documents, merge_config_documents
+        try:
+            config = merge_config_documents(load_config_documents(Path(args.config).read_text()))
+            settings = config.get('test_status_ledger') or {}
+            commands = config.get('commands') or {}
+            configured_command = commands.get('test')
+            extras = ledger_identity_extras(settings.get('identity'), command=configured_command,
+                exclude_kit_telemetry=settings.get('exclude_kit_telemetry', True),
+                **({'runner_kind': commands['test_runner']} if 'test_runner' in commands else {}))
+        except (OSError, ValueError, AttributeError) as error:
+            if isinstance(error, LedgerRefusal):
+                raise
+            raise LedgerRefusal('identity_file_unreadable') from error
     if getattr(args, "identity_file", None):
-        extras = json.loads(Path(args.identity_file).read_text(encoding="utf-8"))
+        extras.update(load_ledger_identity(Path(args.identity_file)))
     if args.command_text:
         extras["command"] = args.command_text
+    extras = ledger_identity_extras(extras, command=configured_command)
     ledger_rel = args.ledger_relpath
-    return identity_from_extras(
+    identity = identity_from_extras(
         Path(args.repo), args.ref, extras, exempt=[ledger_rel] if ledger_rel else [],
         ledger_path=ledger_rel or LEDGER_RELATIVE_PATH,
     )
+    if getattr(args, 'out', None) and args.cmd == 'identity':
+        output = Path(args.out)
+        persist_private(output.parent, output.name, json.dumps(extras, indent=2, sort_keys=True) + '\n')
+    return identity
+
+
+def _cli_config(args: argparse.Namespace) -> dict[str, Any]:
+    from config_migrations import load_config_documents, merge_config_documents
+    try:
+        config = merge_config_documents(load_config_documents(Path(args.config).read_text()))
+    except (OSError, ValueError) as error:
+        raise LedgerRefusal('identity_file_unreadable') from error
+    return config if isinstance(config, dict) else {}
+
+
+def _suite_identity_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    """SPEC-NS-KIT-348: ``ledger identity --config C --suite NAME`` for a list-form commands.test."""
+    import run_validation
+    config = _cli_config(args)
+    if not getattr(args, 'suite', None) or args.command_text:
+        raise LedgerRefusal('identity_command_missing')  # one named suite; its command comes from config
+    try:
+        plan = run_validation.plan_for(config.get('commands') or {})
+    except run_validation.TestSuitesError as error:
+        raise LedgerRefusal('identity_suite_invalid') from error
+    repo = Path(args.repo).resolve()
+    top = Path(_ledger_git(repo, 'rev-parse', '--show-toplevel').decode().strip()).resolve()
+    try:
+        config_path = Path(args.config).resolve().relative_to(top).as_posix()
+    except ValueError as error:
+        raise LedgerRefusal('identity_config_unavailable') from error
+    settings = config.get('test_status_ledger') or {}
+    base = settings.get('identity')
+    if getattr(args, 'identity_file', None):
+        base = {**(base or {}), **load_ledger_identity(Path(args.identity_file))}
+    ledger_rel = args.ledger_relpath or LEDGER_RELATIVE_PATH
+    commands = config.get('commands') or {}
+    extras = suite_identity_extras(base, plan, args.suite, config_path=config_path, ledger_path=ledger_rel,
+                                   exclude_kit_telemetry=settings.get('exclude_kit_telemetry', True),
+                                   **({'runner_kind': commands['test_runner']} if 'test_runner' in commands else {}))
+    own = suite_ledger_path(ledger_rel, args.suite)
+    identity = identity_from_extras(repo, args.ref, extras, exempt=[own], ledger_path=own)
+    if getattr(args, 'out', None) and args.cmd == 'identity':
+        output = Path(args.out)
+        persist_private(output.parent, output.name, json.dumps(extras, indent=2, sort_keys=True) + '\n')
+    return identity
 
 
 def _common(parser: argparse.ArgumentParser) -> None:
@@ -8412,10 +11478,17 @@ def _common(parser: argparse.ArgumentParser) -> None:
 def ledger_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="verification_report.py ledger", description="Main test-status ledger")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    _common(sub.add_parser("identity"))
+    identity = sub.add_parser("identity")
+    _common(identity)
+    identity.add_argument('--config', type=Path, help='derive extras from test_status_ledger.identity and commands.test')
+    identity.add_argument('--out', type=Path, help='write the raw identity-extras file for handoff')
+    identity.add_argument('--suite', default=None, help='one declared suite of a list-form commands.test (SPEC-NS-KIT-348)')
     head = sub.add_parser("head-run")
     head.add_argument("--plan", required=True, type=Path)
     head.add_argument("--out-dir", required=True, type=Path)
+    head.add_argument("--metrics-dir", type=Path)
+    head.add_argument("--source-review", type=Path, required=True)
+    head.add_argument("--source-review-sha256", required=True)
     rec = sub.add_parser("record")
     _common(rec)
     rec.add_argument("--junit", required=True)
@@ -8438,7 +11511,9 @@ def ledger_main(argv: list[str] | None = None) -> int:
     now = utc_now()
     try:
         if args.cmd == "head-run":
-            outcome = run_ledger_head(json.loads(args.plan.read_text()), args.out_dir)
+            from source_compliance import load_reference
+            outcome = run_ledger_head(json.loads(args.plan.read_text()), args.out_dir,
+                metrics_dir=args.metrics_dir, source_review=load_reference({'path': str(args.source_review), 'sha256': args.source_review_sha256}))
             print(json.dumps(outcome, sort_keys=True))
             return outcome["native_exit"] if outcome["native_exit"] is not None else (outcome.get("wrapper_exit") or 74)
         if args.cmd == "identity":
@@ -8487,140 +11562,45 @@ import time as _time
 
 # R1: one reserved key per host; the coordinator store is local, so the key needs no repo
 # component. The directory is the coordinator's own, never an ancestor of a working path.
-HEAVY_LEASE_KEY = os.path.join(os.path.realpath(os.path.expanduser("~")), ".agent-chat-mcp", ".nightshift-heavy-suite")
-HEAVY_DEFAULTS: dict[str, Any] = {"command_patterns": ("xcodebuild",), "wait_limit_s": 1800.0, "poll_s": 5.0}
+try:
+    from nightshift_verification.native_backend import HEAVY_LEASE_KEY, HEAVY_DEFAULTS
+except ImportError:
+    # Static-only compatibility defaults cannot execute a native sample.
+    HEAVY_LEASE_KEY = os.path.join(os.path.realpath(os.path.expanduser("~")), ".agent-chat-mcp", ".nightshift-heavy-suite")
+    HEAVY_DEFAULTS: dict[str, Any] = {"command_patterns": ("xcodebuild",), "wait_limit_s": 1800.0, "poll_s": 5.0}
 
 
-class LeaseUnavailable(RuntimeError):
-    """The coordinator lease could not be taken; callers fail open (SPEC-NS-KIT-001 R5)."""
+
+try:
+    from nightshift_verification.native_backend import LeaseUnavailable
+except ImportError:
+    LeaseUnavailable = None  # Static-only reader, no native execution eligibility.
 
 
 def load_heavy_config(config_path: Path | None) -> dict[str, Any]:
-    """`heavy_suite:` block of config.yaml (commands matching a pattern are heavy), with defaults."""
-    config = dict(HEAVY_DEFAULTS)
-    if config_path is None:
-        return config
-    try:
-        import yaml
-
-        for document in yaml.safe_load_all(config_path.read_text(encoding="utf-8")):
-            block = document.get("heavy_suite") if isinstance(document, dict) else None
-            if isinstance(block, dict):
-                for key in HEAVY_DEFAULTS:
-                    if block.get(key) is not None:
-                        config[key] = block[key]
-    except Exception:  # noqa: BLE001 - a malformed config keeps the defaults
-        return dict(HEAVY_DEFAULTS)
-    return config
+    from nightshift_verification.native_backend import load_heavy_config as implementation
+    return implementation(config_path)
 
 
 def is_heavy_command(command: str, patterns: Iterable[str]) -> bool:
-    return any(pattern and pattern in command for pattern in patterns)
+    from nightshift_verification.native_backend import is_heavy_command as implementation
+    return implementation(command, patterns)
 
 
-class CoordinatorLeaseStore:
-    """Real adapter. The read side mirrors hooks/main-freeze.sh (read-only sqlite, same
-    liveness/expiry rule). Kit code has no coordinator write path, so a free lease cannot be
-    claimed from here: a session that claimed the key through the coordinator holds the lease; a
-    free key makes acquire() raise LeaseUnavailable and the caller fails open with a warning; a
-    live lease held by another session is honoured (the waiter records gate wait)."""
-
-    def __init__(self, db_path: str | None = None, key: str = HEAVY_LEASE_KEY, *, now: Any = None) -> None:
-        self.db_path = db_path or os.environ.get("AGENT_CHAT_LOCAL_COORDINATOR_DB") or os.path.expanduser(
-            "~/.agent-chat-mcp/local-coordinator.db")
-        self.key, self._now = key, now or (lambda: datetime.now(timezone.utc))
-
-    def holder(self) -> tuple[str | None, set[str]]:
-        """(live holder session id or None, coordinator session ids that are this caller)."""
-        import sqlite3
-        from urllib.parse import quote
-
-        try:
-            con = sqlite3.connect(f"file:{quote(self.db_path)}?mode=ro", uri=True, timeout=0.2)
-            try:
-                row = con.execute(
-                    "SELECT c.session_id, c.expires_at, s.status FROM local_path_claims c "
-                    "LEFT JOIN local_sessions s ON s.session_id = c.session_id WHERE c.canonical_path = ?",
-                    (self.key,)).fetchone()
-                mine: set[str] = set()
-                override = os.environ.get("NIGHTSHIFT_COORDINATOR_SESSION", "").strip()
-                if override:  # same identity resolution as hooks/main-freeze.sh
-                    mine.add(override)
-                else:
-                    for name in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "HERMES_SESSION_ID"):
-                        external = os.environ.get(name, "").strip()
-                        if external:
-                            mine.update(r[0] for r in con.execute(
-                                "SELECT session_id FROM local_sessions WHERE external_id = ? AND status != 'ended'",
-                                (external,)))
-                            break
-            finally:
-                con.close()
-        except Exception as error:  # noqa: BLE001 - any read failure is an advisory outage
-            raise LeaseUnavailable(f"coordinator store unreadable ({type(error).__name__})") from error
-        if not row or row[2] in (None, "ended"):
-            return None, mine
-        try:
-            expires = datetime.fromisoformat(str(row[1]).replace("Z", "+00:00"))
-        except ValueError:
-            return None, mine
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=timezone.utc)
-        return (str(row[0]) if expires > self._now() else None), mine
-
-    def acquire(self, session: str) -> str | None:
-        holder, mine = self.holder()
-        if holder is not None and (holder == session or holder in mine):
-            return None  # this session claimed the key (a coordinator path claim): it holds the lease
-        if holder is not None:
-            return holder
-        raise LeaseUnavailable("lease not claimed and kit code has no coordinator write path; "
-                               "claim the key through the coordinator before a heavy suite")
-
-    def release(self, session: str) -> None:
-        return None
+try:
+    from nightshift_verification.native_backend import CoordinatorLeaseStore
+except ImportError:
+    CoordinatorLeaseStore = None  # Static-only reader, no native execution eligibility.
 
 
 def lease_session_id() -> str:
-    for name in ("NIGHTSHIFT_COORDINATOR_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "HERMES_SESSION_ID"):
-        if os.environ.get(name, "").strip():
-            return os.environ[name].strip()
-    return f"pid-{os.getpid()}"
+    from nightshift_verification.native_backend import lease_session_id as implementation
+    return implementation()
 
 
-@contextlib.contextmanager
-def heavy_suite_lease(
-    store: Any, *, session: str, wait_limit_s: float = 1800.0, poll_s: float = 5.0,
-    clock: Any = _time.monotonic, sleep: Any = _time.sleep,
-):
-    """Serialise heavy suites per host (R1). Yields {acquired, fail_open, gate_wait_s, warning}.
-
-    Waiting is bounded; an outage, a wait past the limit or any store error fails open with a
-    warning on stderr (advisory lease, like SPEC-NS-KIT-001)."""
-    info: dict[str, Any] = {"acquired": False, "fail_open": False, "gate_wait_s": 0.0, "warning": None}
-    started = clock()
-    try:
-        while True:
-            holder = store.acquire(session)
-            if holder is None:
-                info["acquired"] = True
-                break
-            if clock() - started >= wait_limit_s:
-                info.update(fail_open=True, warning=f"heavy-suite lease still held by {holder} after {wait_limit_s:g}s")
-                break
-            sleep(poll_s)
-    except Exception as error:  # noqa: BLE001 - lease outage never blocks the suite
-        info.update(fail_open=True, warning=f"heavy-suite lease unavailable ({error})")
-    info["gate_wait_s"] = round(clock() - started, 3)
-    if info["warning"]:
-        print(f"[nightshift heavy-suite lease] WARNING: {info['warning']}; running without the lease (advisory)",
-              file=sys.stderr)
-    try:
-        yield info
-    finally:
-        if info["acquired"]:
-            with contextlib.suppress(Exception):
-                store.release(session)
+def heavy_suite_lease(store: Any, *, session: str, wait_limit_s: float=1800.0, poll_s: float=5.0, clock: Any=_time.monotonic, sleep: Any=_time.sleep):
+    from nightshift_verification.native_backend import heavy_suite_lease as implementation
+    return implementation(store, session=session, wait_limit_s=wait_limit_s, poll_s=poll_s, clock=clock, sleep=sleep)
 
 
 # R2/R3/R4: budgets come from recorded history (child 001 sidecars), never from one fixed run clock.
@@ -8634,14 +11614,33 @@ CLEANUP_DRAIN_S = 120.0
 
 def _sidecars(metrics_dir: Path | None) -> list[dict[str, Any]]:
     import record_metrics
-
-    if metrics_dir is None or not Path(metrics_dir).is_dir():
+    from telemetry_state import telemetry_roots, deduplicate
+    if metrics_dir is None:
         return []
-    return [record_metrics.load_timing_sidecar(p) for p in sorted(Path(metrics_dir).glob("*.verification.json"))]
+    directory = Path(metrics_dir)
+    roots = telemetry_roots(directory.parent, 'metrics') if directory.name == 'metrics' else [directory]
+    rows = deduplicate([record_metrics.load_timing_sidecar(path) for root in roots
+                        for path in sorted(root.glob('*.verification.json'))])
+    projected = []
+    for row in rows:
+        samples = []
+        for sample in row['samples']:
+            if sample.get('observation_origin') == 'parent_import':
+                continue
+            if sample.get('invocation_identity') or sample.get('run_id'):
+                # Before BUG311 the writer upserted this exact logical key.
+                # Preserve that budget view while telemetry keeps every attempt.
+                key = (sample.get('suite'), sample.get('arm'), sample.get('sample'))
+                samples = [prior for prior in samples if
+                           (prior.get('suite'), prior.get('arm'), prior.get('sample')) != key]
+            samples.append(sample)
+        projected.append({**row, 'samples': samples})
+    return projected
 
 
 def _positive(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+    from nightshift_verification.native_evidence import _positive as implementation
+    return implementation(value)
 
 
 def derive_budget_s(history: Iterable[float], default_s: float, *, margin: float = BUDGET_MARGIN) -> float:
@@ -8727,22 +11726,15 @@ def integration_decision(verdict_passed: bool, integration: Budget, *, run_elaps
 
 # R6: durable private diagnostics first, bounded stdout second.
 def persist_private(directory: Path, name: str, text: str) -> dict[str, Any]:
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = directory / name
-    data = text.encode("utf-8", errors="replace")
-    with open(path, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    return {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+    from nightshift_verification.native_context import persist_private as implementation
+    return implementation(directory, name, text)
 
 
 def bounded_summary(record: Mapping[str, Any], text: str, *, head: int = 5, tail: int = 20, width: int = 240) -> str:
     """Path, hash and a few head/tail lines: a marker can never be lost to transport truncation."""
-    lines = text.splitlines()
-    clip = lambda rows: [row[:width] for row in rows]  # noqa: E731
-    return json.dumps({**record, "lines": len(lines), "head": clip(lines[:head]), "tail": clip(lines[-tail:])},
-                      sort_keys=True)
+
+    from nightshift_verification.native_context import bounded_summary as implementation
+    return implementation(record, text, head=head, tail=tail, width=width)
 
 
 # R7: observation of an already-signalled, positively owned helper. This code has no signalling
@@ -8802,54 +11794,19 @@ def observe_signalled_cleanup(
 
 
 # R8: native exit, diagnostics, transport and cleanup are separate fields.
-SUCCESS_MARKER_RE = re.compile(r"(?:\*\* TEST SUCCEEDED \*\*|Test Suite .* passed|\d+ passed)")
+SUCCESS_MARKER_RE = _native_evidence.SUCCESS_MARKER_RE if _native_evidence is not None else (re.compile('(?:\\*\\* TEST SUCCEEDED \\*\\*|Test Suite .* passed|\\d+ passed)'))
 
 
 def native_record(exit_code: Any, *, timed_out: bool = False, output: str = "") -> dict[str, Any]:
     """The native exit is whatever was captured; a success marker or later test-case rows never infer exit 0."""
-    marker = bool(SUCCESS_MARKER_RE.search(output))
-    if timed_out:
-        return {"state": "unavailable", "reason": "native_timeout", "exit_code": None, "suite_marker_seen": marker}
-    if not isinstance(exit_code, int) or isinstance(exit_code, bool):
-        return {"state": "unavailable", "reason": "exit_capture_missing", "exit_code": None,
-                "suite_marker_seen": marker}
-    return {"state": "captured", "exit_code": exit_code, "suite_marker_seen": marker}
+
+    return _evidence_codec().native_record(exit_code, timed_out=timed_out, output=output)
 
 
 def top_level_summary_counts(output: str) -> dict[str, Any] | None:
     """Count evidence independent of named membership, never a completed sample."""
-    if output.lstrip().startswith("<"):
-        try:
-            root = ET.fromstring(output)
-            if root.tag not in {"testsuite", "testsuites"}:
-                return None
-            return {"runner": "junit", "declared": {k: root.get(k) for k in
-                ("tests", "failures", "errors", "skipped") if k in root.attrib}}
-        except ET.ParseError:
-            return None
-    runner_hits = sum((
-        any(_PYTEST_COUNT_RE.search(line) and " in " in line for line in output.splitlines()),
-        bool(_UNITTEST_RAN_RE.search(output)),
-        bool(_XCODE_SUMMARY_RE.search(output) or _XCODE_CASE_RE.search(output)),
-    ))
-    if runner_hits > 1:
-        return None  # conflicting formats do not establish which count is outer
-    headers = list(re.finditer(r"^=+ short test summary info =+\s*$", output, re.M))
-    outer = output[headers[-1].end():] if headers else output
-    summaries = [ln for ln in outer.splitlines() if _PYTEST_COUNT_RE.search(ln) and " in " in ln]
-    if len(summaries) == 1:
-        return {"runner": "pytest", "counts": {"error" if w.startswith("error") else w: int(n)
-            for n, w in _PYTEST_COUNT_RE.findall(summaries[0])}}
-    results = _UNITTEST_RESULT_RE.findall(output)
-    if len(results) == 1 and len(_UNITTEST_RAN_RE.findall(output)) == 1:
-        verdict, detail = results[-1]
-        return {"runner": "unittest", "result": verdict,
-                "counts": {k.strip(): int(n) for k, n in re.findall(r"([a-z ]+)=(\d+)", detail)}}
-    xcode = _XCODE_SUMMARY_RE.findall(output)
-    if xcode:
-        total, skipped, failed = xcode[-1]
-        return {"runner": "xcodebuild", "counts": {"tests": int(total), "skipped": int(skipped or 0), "failed": int(failed)}}
-    return None
+
+    return _evidence_codec().top_level_summary_counts(output)
 
 
 def suite_process_record(
@@ -8858,52 +11815,8 @@ def suite_process_record(
     evidence_root: Path | None = None,
 ) -> dict[str, Any]:
     """Native observation and diagnostic hypothesis never confer acceptance."""
-    native = native_record(exit_code, timed_out=bool(timed_out), output=output)
-    record: dict[str, Any] = {
-        "arm": arm, "invocation_identity": invocation_identity,
-        "raw_sha256": hashlib.sha256(output.encode()).hexdigest(),
-        "native_exit_code": exit_code, "native": native, "state": "unavailable",
-        "summary": None, "top_level_summary": top_level_summary_counts(output), "evidence_gap": None,
-        "diagnostic_inventory": {
-            "pytest_names": sorted(set(_PYTEST_FAIL_LINE_RE.findall(output))),
-            "unittest_headers": [list(row) for row in _UNITTEST_HEADER_RE.findall(output)],
-            "xcode_cases": [list(row) for row in _XCODE_CASE_RE.findall(output)],
-            "membership": "unassigned; only parsed outer summary establishes failing membership",
-        },
-        "diagnostic": {"classification": "inconclusive", "evidence": [], "causal_confidence": "not_established"},
-    }
-    if denied or native["state"] != "captured" or exit_code == 124:
-        record["evidence_gap"] = "launch_denied" if denied else native.get("reason", "native_exit_124_unavailable")
-        return record
-    try:
-        summary = parse_raw_sample(output)
-    except VerdictAssemblyError as exc:
-        record["evidence_gap"] = str(exc)
-        return record
-    if exit_code == 0 and summary["failed"] or exit_code != 0 and not summary["failed"]:
-        record["evidence_gap"] = "native exit conflicts with top-level summary"
-        return record
-    record.update(state="completed", summary=summary)
-    if isinstance(diagnostic, Mapping) and diagnostic.get("classification") in {"implementation", "fixture", "environment"}:
-        evidence = diagnostic.get("evidence")
-        valid = isinstance(evidence, list) and bool(evidence) and evidence_root is not None
-        for item in evidence if isinstance(evidence, list) else []:
-            if not isinstance(item, Mapping):
-                valid = False
-                break
-            rel = Path(str(item.get("path", "")))
-            if rel.is_absolute() or ".." in rel.parts or not rel.parts:
-                valid = False
-                break
-            target = (evidence_root / rel).resolve() if evidence_root else rel
-            if (not evidence_root or not target.is_relative_to(evidence_root.resolve()) or not target.is_file()
-                    or hashlib.sha256(target.read_bytes()).hexdigest() != item.get("sha256")):
-                valid = False
-                break
-        if valid:
-            record["diagnostic"] = {"classification": diagnostic["classification"], "evidence": evidence,
-                                    "causal_confidence": "supported_hypothesis"}
-    return record
+
+    return _evidence_codec().suite_process_record(output, arm=arm, invocation_identity=invocation_identity, exit_code=exit_code, timed_out=timed_out, denied=denied, diagnostic=diagnostic, evidence_root=evidence_root)
 
 
 def persist_setup_recovery(
@@ -8945,6 +11858,7 @@ def persist_setup_recovery(
 def run_native_observed(
     argv: list[str], *, out_dir: Path, inventory_fn: Any, native_timeout_s: float, inventory_timeout_s: float = 5.0,
     popen: Any = subprocess.Popen, transport: str = "ok", cleanup: Mapping[str, Any] | None = None,
+    owned_process_group: bool = False,
 ) -> dict[str, Any]:
     """Run a native command while a diagnostic inventory runs under its own timeout.
 
@@ -8968,7 +11882,12 @@ def run_native_observed(
         except subprocess.TimeoutExpired:
             timed_out = True
             with contextlib.suppress(Exception):
-                proc.kill()  # our own direct child only
+                if owned_process_group:
+                    os.killpg(proc.pid, signal.SIGKILL)  # caller created this session
+                else:
+                    proc.kill()  # our own direct child only
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
     output = log_path.read_text(encoding="utf-8", errors="replace")
     native = native_record(code, timed_out=timed_out, output=output)
     native_file = persist_private(out_dir, "native-exit.json", json.dumps(native, sort_keys=True))
@@ -8997,6 +11916,156 @@ class HandoffRefused(RuntimeError):
         self.reason, self.detail = reason, detail
 
 
+# The worker never supplies this authority in its metadata. The parent owns
+# this separate transport and pins its descriptor before invoking handoff.
+_HANDOFF_PARENT_ISSUER = object()
+
+
+@dataclass(frozen=True)
+class ParentHandoffDirection:
+    path: Path
+    sha256: str
+    record_json: str
+    issuer: object = field(repr=False)
+
+    def __post_init__(self):
+        if self.issuer is not _HANDOFF_PARENT_ISSUER:
+            raise HandoffRefused('handoff_parent_authority_required')
+
+    def record(self):
+        return json.loads(self.record_json)
+
+
+def _handoff_binding(req):
+    root, worker = req.project_root.resolve(), req.worktree.resolve()
+    common = subprocess.run(['git', '-C', str(root), 'rev-parse', '--path-format=absolute',
+        '--git-common-dir'], capture_output=True, text=True, timeout=30)
+    if common.returncode or not re.fullmatch('[0-9a-f]{40}', req.worker_done_head):
+        raise HandoffRefused('handoff_parent_binding_invalid')
+    return {'spec_id': req.spec_id, 'run_id': req.run_id, 'head': req.worker_done_head,
+            'project_sha256': hashlib.sha256(str(root).encode()).hexdigest(),
+            'repository_sha256': hashlib.sha256(str(Path(common.stdout.strip()).resolve()).encode()).hexdigest(),
+            'worker_sha256': hashlib.sha256(str(worker).encode()).hexdigest()}
+
+
+def _private_parent_file(path, req):
+    import stat
+    path = Path(path)
+    resolved = path.resolve()
+    if (not path.is_absolute() or resolved.is_relative_to(req.worktree.resolve())
+        or resolved.is_relative_to(req.project_root.resolve())
+        or any(part.is_symlink() for part in [path, *path.parents])):
+        raise HandoffRefused('handoff_parent_context_custody')
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+        or info.st_mode & 0o077 or info.st_size > 65536):
+        raise HandoffRefused('handoff_parent_context_custody')
+    return path.read_bytes()
+
+
+def load_parent_handoff_direction(req):
+    """Only the parent request transport supplies this file and expected pin."""
+    if req.parent_direction is None or not isinstance(req.parent_direction_sha256, str) or not re.fullmatch('[0-9a-f]{64}', req.parent_direction_sha256):
+        raise HandoffRefused('handoff_parent_authority_required', 'directed_by needs a parent-issued context and pin')
+    try:
+        raw = _private_parent_file(req.parent_direction, req)
+        if hashlib.sha256(raw).hexdigest() != req.parent_direction_sha256:
+            raise HandoffRefused('handoff_parent_context_changed')
+        record = json.loads(raw, object_pairs_hook=_unique_json_object)
+        expected = _handoff_binding(req)
+        if (not isinstance(record, dict)
+            or set(record) != set(expected) | {'schema_version', 'directed_by', 'actor_role', 'worker_identity'}
+            or type(record['schema_version']) is not int or record['schema_version'] != 1
+            or any(record[key] != value for key, value in expected.items())):
+            raise HandoffRefused('handoff_parent_binding_invalid')
+        if (record['actor_role'] not in {'owner', 'parent'}
+            or any(not isinstance(record[key], str) or not record[key].strip()
+                   or len(record[key]) > 256 or any(ord(c) < 32 for c in record[key])
+                   for key in ['directed_by', 'worker_identity'])
+            or record['directed_by'] == record['worker_identity']):
+            raise HandoffRefused('handoff_parent_identity_invalid')
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise HandoffRefused('handoff_parent_context_invalid', str(error)) from error
+    return ParentHandoffDirection(Path(req.parent_direction), req.parent_direction_sha256,
+        json.dumps(record, sort_keys=True), _HANDOFF_PARENT_ISSUER)
+
+
+def issue_parent_handoff_direction(req, *, directory, directed_by, worker_identity, actor_role='parent'):
+    """Control-plane API: parent creates/pins this; never accept it from worker JSON."""
+    directory = Path(directory).absolute()
+    if (directory.resolve().is_relative_to(req.project_root.resolve())
+        or directory.resolve().is_relative_to(req.worktree.resolve())
+        or any(p.is_symlink() for p in [directory, *directory.parents])):
+        raise HandoffRefused('handoff_parent_context_custody')
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    record = {**_handoff_binding(req), 'schema_version': 1, 'directed_by': directed_by,
+              'worker_identity': worker_identity, 'actor_role': actor_role}
+    raw = (json.dumps(record, sort_keys=True) + '\n').encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    path = directory / ('handoff-direction-' + digest + '.json')
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        if _private_parent_file(path, req) != raw:
+            raise HandoffRefused('handoff_parent_context_changed')
+    else:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw); stream.flush(); os.fsync(stream.fileno())
+    # Validate the same actual transport used by the supported CLI.
+    bound = copy.copy(req); bound.parent_direction = path; bound.parent_direction_sha256 = digest
+    load_parent_handoff_direction(bound)
+    return {'path': str(path), 'sha256': digest}
+
+
+def _worker_handoff_fields(path):
+    import stat
+    path = Path(path)
+    if any(part.is_symlink() for part in [path, *path.parents]):
+        raise HandoffRefused('handoff_fields', 'worker metadata symlink refused')
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024 * 1024:
+        raise HandoffRefused('handoff_fields', 'worker metadata must be a bounded regular file')
+    data = json.loads(path.read_bytes(), object_pairs_hook=_unique_json_object)
+    if not isinstance(data, dict) or set(data) - {'testing', 'risk', 'how_to_revert'}:
+        raise HandoffRefused('handoff_fields', 'worker may supply only testing/risk/how_to_revert; directed_by is parent-owned')
+    return data
+
+
+def render_handoff_run_lines(handoffs):
+    """One labelled field per spec, preserving every supplied value verbatim."""
+    from validate_specs import validate_handoff_field_presence
+    lines = []
+    seen = set()
+    for item in handoffs:
+        if not isinstance(item, dict) or not isinstance(item.get('spec_id'), str) or item['spec_id'] in seen:
+            raise HandoffRefused('handoff_report_input_invalid')
+        seen.add(item['spec_id'])
+        if not any(key in item for key in ('testing', 'risk', 'how_to_revert')):
+            continue  # existing legacy report bytes need no new block
+        errors = validate_handoff_field_presence(item)
+        if errors or not isinstance(item.get('directed_by'), str) or not item['directed_by'].strip():
+            raise HandoffRefused('handoff_report_input_invalid', '; '.join(errors) or 'directed_by missing')
+        lines.extend([f"## {item['spec_id']}", 'Testing: ' + item['testing'],
+                      'Risk: ' + item['risk'], 'How to revert: ' + item['how_to_revert'],
+                      'Directed by: ' + item['directed_by'], ''])
+    return '\n'.join(lines)
+
+
+def handoff_report_main(args):
+    if len(args.handoff) != len(args.sha256):
+        raise HandoffRefused('handoff_report_input_invalid', 'one parent-recorded digest is required per handoff')
+    records = []
+    for path, digest in zip(args.handoff, args.sha256):
+        if not re.fullmatch('[0-9a-f]{64}', digest) or path.is_symlink():
+            raise HandoffRefused('handoff_report_input_invalid')
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise HandoffRefused('handoff_report_input_changed')
+        records.append(json.loads(raw, object_pairs_hook=_unique_json_object))
+    sys.stdout.write(render_handoff_run_lines(records))
+    return 0
+
+
 @dataclass
 class HandoffRequest:
     project_root: Path
@@ -9016,12 +12085,20 @@ class HandoffRequest:
     suite_commands: list[str] = field(default_factory=list)
     metrics_dir: Path | None = None
     no_suite: bool = False
+    materialize_suite_environment: bool = False
     run_kind: str = "kickoff"
     kit_root: Path | None = None
     evidence: Path | None = None
     economics_context: Mapping[str, Any] | None = None
     ledger_path: Path | None = None
     ledger_identity_file: Path | None = None
+    document_intake: Path | None = None
+    attestation_context: Path | None = None
+    coverage_authorities: Path | None = None
+    prehandoff_receipt: Path | None = None
+    worker_handoff: Path | None = None
+    parent_direction: Path | None = None
+    parent_direction_sha256: str | None = None
 
 
 def _skill_block(skill: Path, begin: str, end: str) -> str:
@@ -9043,13 +12120,23 @@ def _ac_block(spec_text: str) -> str:
     return found.group(1).strip()
 
 
-def compose_handoff_brief(skill: Path, spec_text: str, plan: Mapping[str, Any], verdict_path: Path) -> str:
-    """Verifier brief from the SKILL template: ACs verbatim from main's spec, canonical verdict block."""
+def compose_handoff_brief(skill: Path, spec_text: str, plan: Mapping[str, Any], verdict_path: Path, *, project_root: Path | None = None) -> str:
+    """Verifier brief from the SKILL template: ACs verbatim and canonical verdict.
+
+    The shared template states SPEC-391's existing declared-projection intake
+    path after independent derivation. This composer grants no projection access
+    and changes no checker or acceptance decision (BUG-NS-KIT-294).
+    """
     if plan.get('suite_commands') and (plan.get('suite_environment') or {}).get('launch_allowed') is not True:
         raise HandoffRefused('verification_environment_unavailable', 'Setup eligibility is required before composing a suite verifier brief.')
     import yaml
 
     suites = list(plan.get("suite_commands") or [])
+    coverage_addition = ('\nStructural handoff check identities (not proof of relevance or correctness): ' +
+        json.dumps(plan['handoff_coverage'], sort_keys=True) + '\nInspect actual linkage/assertions and reject disconnected or tautological checks.\n'
+        if plan.get('handoff_coverage') else '')
+    suite_addition = ("\nAssigned suite selection: " + json.dumps(plan["suite_selection"], sort_keys=True) + "\n"
+                      if "suite_selection" in plan else "")
     tag = "VERIFIER-BRIEF" if suites else "VERIFIER-BRIEF-NOSUITE"
     block = _skill_block(skill, f"<!-- NIGHTSHIFT-{tag}-BEGIN -->", f"<!-- NIGHTSHIFT-{tag}-END -->")
     # BUG-NS-KIT-166: a stale/manual template must not silently dispatch without
@@ -9060,6 +12147,16 @@ def compose_handoff_brief(skill: Path, spec_text: str, plan: Mapping[str, Any], 
             or block.index(intake_end) <= block.index(intake_begin) + len(intake_begin)
             or not block[block.index(intake_begin) + len(intake_begin):block.index(intake_end)].strip()):
         raise HandoffRefused("required_deliverable_intake_missing", tag)
+    text = load_guide(skill, TEMPLATE_GUIDE)
+    template = text[:text.index(VERDICT_TEMPLATE_SENTENCE)]
+    verdict_block = template[template.rindex("```json") + len("```json"):template.rindex("```")].strip("\n")
+    from known_flaky import RegisterError, verifier_brief_parts
+    trusted_project = project_root or Path(plan['arm_working_directories']['head'])
+    try:
+        block, verdict_block = verifier_brief_parts(trusted_project, plan['baseline_commit'],
+            tag=tag, block=block, verdict_json=verdict_block)
+    except RegisterError as error:
+        raise HandoffRefused('known_flaky_brief_compatibility_unavailable', str(error)) from error
     front = yaml.safe_load(spec_text.split("---")[1]) or {}
     scope = _complete_scope_summary(plan.get("scope_summary"), front.get("scope"))
     sampling = plan.get("sampling") or {}
@@ -9074,13 +12171,45 @@ def compose_handoff_brief(skill: Path, spec_text: str, plan: Mapping[str, Any], 
     }
     for key, value in values.items():
         block = block.replace("{" + key + "}", value)
-    text = load_guide(skill, TEMPLATE_GUIDE)
-    template = text[:text.index(VERDICT_TEMPLATE_SENTENCE)]
-    verdict_block = template[template.rindex("```json") + len("```json"):template.rindex("```")].strip("\n")
     # The template's example scope path names a run report, which the contamination scan flags in a
     # parent-authored brief; the example value is neutral, the shape stays canonical.
     verdict_block = verdict_block.replace("nightshift-report", "example-file")
+    if plan.get('attested_clauses'):
+        from spec_frontmatter import attested_ac_texts
+        example = json.loads(verdict_block)
+        ac_example = example['acs'][0]
+        example['acs'] = [{**ac_example, 'id': ac,
+            'attested_clauses': list(plan['attested_clauses'].get(ac, []))}
+            for ac in attested_ac_texts(spec_text)]
+        verdict_block = json.dumps(example, indent=2, ensure_ascii=False)
     arms = plan["arm_working_directories"]
+    scope_instruction = (
+        f"scope.checked must equal exactly the output of `git -C {plan['repository']} diff --name-only "
+        "--diff-filter=ACDMR verifier-baseline verifier-head --` (rename-aware). scope.amended holds paths only.\n"
+    )
+    if plan.get(DOCUMENT_INTAKE_KEY) is not None:
+        tool = Path(__file__).resolve()
+        if not tool.is_file() or not tool.with_name("scope_guard.py").is_file():
+            raise HandoffRefused("scope_tooling_unavailable", "Retained trusted scope tooling is unavailable.")
+        for root in arms.values():
+            if tool.is_relative_to(Path(root).resolve()):
+                raise HandoffRefused("scope_tooling_unavailable", "Scope tooling must be parent-assigned outside both arms.")
+        hashes = (plan.get("trusted_tooling") or {}).get("sha256", {})
+        for name in ("verification_report.py", "scope_guard.py"):
+            if name in hashes and hashlib.sha256(tool.with_name(name).read_bytes()).hexdigest() != hashes[name]:
+                raise HandoffRefused("scope_tooling_unavailable", "Scope tooling differs from the assigned trusted kit.")
+        command = shlex.join([sys.executable, "-B", str(tool), "scope-inventory",
+                              "--surface", str(plan["repository"]), "--"])
+        scope_instruction = (
+            f"scope.checked must equal exactly the output of `{command}`. "
+            "scope.checked is the sorted union of the synthetic name-only diff and the exact "
+            "source_changed_paths in the parent-bound intake manifest, excluding only "
+            f"{DOCUMENT_INTAKE_PATH}; withholding cannot hide source writes. "
+            "scope.amended holds paths only.\n"
+            "Tooling exception: execute only this parent-assigned trusted command and read its sibling Python modules; "
+            "the parent must retain this kit and interpreter until verification ends. "
+            "No other parent/source/history/evidence access is granted.\n"
+        )
     header = (
         "Assigned verifier surface (your ONLY working directories; never read anything else under /Users):\n"
         f"- repository: {plan['repository']}\n- baseline arm dir: {arms['baseline']}\n- head arm dir: {arms['head']}\n"
@@ -9088,13 +12217,21 @@ def compose_handoff_brief(skill: Path, spec_text: str, plan: Mapping[str, Any], 
         f"Identity fields to copy into the verdict: baseline_commit={plan['baseline_commit']}, "
         f"head_commit={plan['head_commit']}, branch=\"{plan['head_ref']}\", "
         f"implementation_head_digest={plan['implementation_head_digest']}, identity_schema_version=\"1.0.0\".\n"
-        f"scope.checked must equal exactly the output of `git -C {plan['repository']} diff --name-only "
-        "--diff-filter=ACDMR verifier-baseline verifier-head --` (rename-aware). scope.amended holds paths only.\n"
+        + scope_instruction +
         "git_footprint: record `git -C <arm> rev-parse HEAD^{tree}` and `git -C <arm> status --porcelain` "
         "before and after your work, per arm.\n"
         "A test file that exists only at head is NOT a suite entry: cite its head result in the AC evidence strings.\n"
         f"Canonical verdict JSON template (copy shape exactly):\n```json\n{verdict_block}\n```\n\n"
     )
+    if plan.get(DOCUMENT_INTAKE_KEY) is not None:
+        plan_digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+        header += (
+            f"Parent-assigned neutral plan input (explicit directory exception): {verdict_path.parent / 'plan.json'}; "
+            f"SHA-256 {plan_digest}. Read this exact plan only; it grants no access to other parent files.\n"
+            "Use its document_intake manifest for source roles and its exact both-arm bindings. "
+            "The verify-document-intake command needs this plan and this parent-assigned hash. "
+            "A verified intake is a content/ordering check, never an independent verdict or proof of thought.\n"
+        )
     declaration = sampling.get("expected_baseline_fix")
     if isinstance(declaration, Mapping) and declaration.get("schema_version") == "2.0.0":
         header += (
@@ -9103,7 +12240,23 @@ def compose_handoff_brief(skill: Path, spec_text: str, plan: Mapping[str, Any], 
             "the public plan does not authenticate approval. Retain raw exits and complete collection for the clean members too.\n"
             + "Neutral expected targets: " + json.dumps(declaration["targets"], sort_keys=True) + "\n"
         )
-    out = header + block
+    if 'source_review_contract' in plan:
+        plan_digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+        header += (f"Parent-assigned neutral plan input (explicit directory exception): {verdict_path.parent / 'plan.json'}; SHA-256 {plan_digest}. Read only this file.\n"
+            "Before any suite/native verifier command, independently inspect current source against EVERY R/AC. Keep execution-dependent or uncertain findings distinct.\n"
+            "Write schema_version=1, implementation_head_digest, head_commit, verifier_id, status=completed (or interrupted), and rows of id/outcome/evidence/anchors.\n"
+            "Outcomes: source_supported, source_mismatch, execution_required, uncertain. Anchors name arm/path/start_line/end_line/blob_sha256/excerpt_sha256 in committed product source; reports and author conclusions are excluded.\n"
+            "Use record-source-review --plan <plan.json> --plan-sha256 <assigned-hash> --input <independent-review.json> --output-dir <private-output>. A record establishes identity/order, never independent reasoning or semantic truth.\n"
+            "A conclusive mismatch holds automatic native execution. Independently issue the ordinary failed-AC verdict with exact source evidence and source_failure_basis=independent_source_contract_judgment; preserve all exposure/reproduction and remediation gates.\n"
+            "Otherwise run every exact assigned suite and required samples in the existing arm order. suite-sample requires --plan/--plan-sha256 and --source-review/--source-review-sha256. Preserve the retained process receipt for every sample.\n"
+            "Include the completed source_review record in verdict input. Source clearance is never PASS, never fewer samples; uncertainty alone is never FAIL. Interrupted records cannot launch; restart rechecks current clean arms. No-suite verdicts need substantive source support for every AC.\n")
+    out = header + suite_addition + coverage_addition + block
+    if plan.get('attested_clauses'):
+        out += ('\nThe following attested clauses are excluded from independent judgement. '
+                'Do not read or validate parent capture artifacts. Independently judge the remaining clauses of every AC.\n'
+                'Each per-AC attested_clauses list must match these exclusions, using [] for other ACs. '
+                'Status and evidence describe only the independent remainder; every AC needs a substantive remainder that passed.\n'
+                + json.dumps(plan['attested_clauses'], ensure_ascii=False, sort_keys=True) + '\n')
     if HANDOFF_PLACEHOLDER_RE.search(out):
         raise HandoffRefused("brief_placeholder_unfilled", HANDOFF_PLACEHOLDER_RE.search(out).group(0))
     return out
@@ -9134,13 +12287,23 @@ class RealHandoffSteps:
         import managed_payload_provenance as provenance
 
         result = provenance.verify_terminal_integrity(
-            self.kit, spec_id=self.req.spec_id, receipt_ref=self.req.receipt_ref,
+            self.req.worktree / '.nightshift', spec_id=self.req.spec_id, receipt_ref=self.req.receipt_ref,
             receipt_sha256=self.req.receipt_sha256, run_id=None)
         return str(result.outcome), str(result.reason_code)
 
     def scope_gate(self) -> dict[str, Any]:
         import textwrap
 
+        # BUG-NS-KIT-328: the supplied baseline and branch (the gate's own pair; handoff has
+        # already pinned the branch to the worker-done head) are classified before any path
+        # is; an obsolete pair stops here with the shared reason and its correction.
+        guard = _comparison_context_authority()
+        context = guard.classify_comparison_context(
+            self.req.project_root, baseline=self.req.baseline, head=self.req.branch,
+            main_branch=self.req.main_branch)
+        if guard.refuses(context, "scope"):
+            return {"status": context.reason, "output": context.render()[-2000:],
+                    "comparison_context": context.as_dict()}
         block = _skill_block(self.skill, "# NIGHTSHIFT-SCOPE-GATE-BEGIN", "# NIGHTSHIFT-SCOPE-GATE-END")
         with tempfile.TemporaryDirectory(prefix="ns-scope-gate-") as scratch:
             script = Path(scratch) / "scope_gate.py"
@@ -9160,31 +12323,81 @@ class RealHandoffSteps:
         if not path.is_file():
             return ["run report missing"]
         findings = validate_specs.validate_report_headings(path)
+        from handoff_coverage import capture, CoverageRefusal
+        try:
+            capture(self.req.worktree, candidate=self.req.worker_done_head, spec_id=self.req.spec_id,
+                spec_path=self.req.spec_path, report_paths=[self.req.report_path], current_ref=self.req.main_branch,
+                authority_root=self.req.project_root,
+                authorities=json.loads(self.req.coverage_authorities.read_text()) if getattr(self.req, 'coverage_authorities', None) else None)
+        except (CoverageRefusal, OSError, ValueError) as error:
+            findings.append(str(error))
         if "❌" in path.read_text(encoding="utf-8"):
             findings.append("report contains a failed-check marker")
         return findings
+
+    def handoff_details(self):
+        import yaml
+        from validate_specs import handoff_fields_required, validate_handoff_revert_lines
+        try:
+            text = self._git('show', f'{self.req.main_branch}:{self.req.spec_path}')
+            fm = yaml.safe_load(text.split('---', 2)[1]) or {}
+            created = fm.get('created')
+            birth = None
+            if created is None:
+                dates = self._git('log', self.req.main_branch, '--follow', '--diff-filter=A',
+                    '--format=%cs', '--', self.req.spec_path).splitlines()
+                if not dates:
+                    raise HandoffRefused('handoff_fields', 'trusted source creation date unavailable')
+                birth = dates[-1]
+            required = handoff_fields_required(created, source_birth=birth)
+            if not required and self.req.worker_handoff is None:
+                return {}
+            worker = _worker_handoff_fields(self.req.worker_handoff) if self.req.worker_handoff else {}
+            from validate_specs import validate_handoff_field_presence
+            missing = validate_handoff_field_presence(worker)
+            if missing:
+                raise HandoffRefused('handoff_fields', '; '.join(missing))
+            direction = load_parent_handoff_direction(self.req)
+            details = {**worker, 'directed_by': direction.record()['directed_by'], 'head': self.req.worker_done_head}
+            errors = validate_handoff_revert_lines(details, created=created, source_birth=birth,
+                recorded_head=self.req.worker_done_head, parent_direction=direction.record())
+            if errors:
+                raise HandoffRefused('handoff_fields', '; '.join(errors))
+            details['direction_context_sha256'] = direction.sha256
+            return details
+        except (OSError, ValueError, IndexError, TypeError) as error:
+            raise HandoffRefused('handoff_fields', str(error)) from error
+
+    def recheck_handoff_details(self, original):
+        if self.handoff_details() != original:
+            raise HandoffRefused('handoff_fields_changed')
 
     def verification_economics(self) -> dict[str, Any]:
         import verification_economics as economics
         from nightshift_coordinator import load_yaml
 
-        policy = economics.load_policy(self.kit)
+        spec_file = self.req.project_root / self.req.spec_path
+        policy = economics.load_policy(spec_file.parent.parent)
         if not policy.get("enabled", False):
             return {"status": "disabled", "launch_allowed": True, "marks_done": False}
         context = dict(self.req.economics_context or {})
         intent = context.pop("intent", {})
-        commands = self.req.suite_commands or [load_yaml(self.kit / "config.yaml").get("commands", {}).get("test", "")]
-        if self.req.no_suite:
-            commands = ["no-suite contractual verification"]
-        command = commands[0] if len(commands) == 1 else json.dumps(commands)
+        from suite_lanes import capture_selection
+        selection = capture_selection(self.req.worktree, baseline_ref=self.req.baseline,
+            head_ref=self.req.worker_done_head, spec_path=self.req.spec_path, main_branch=self.req.main_branch,
+            override_commands=(() if self.req.no_suite else self.req.suite_commands or None))['record']
+        if not selection['executable']:
+            raise HandoffRefused('suite_full_command_unavailable')
+        commands = selection['commands'] or ['no-suite contractual verification']
+        command = " && ".join(commands)
         spec_file = self.req.project_root / self.req.spec_path
         proposal = economics.pinned_proposal(self.req.worktree, spec_file,
             source_ref=self.req.worker_done_head, command=command, action="prepare_dispatch",
-            action_id=intent.get("action_id", "handoff-preparation"),
+            action_id="prepare-dispatch",
             expected_new_evidence=intent.get("expected_new_evidence", ""),
             changed_boundary=intent.get("changed_boundary", ""))
-        return economics.checkpoint(self.kit, spec_file, run_id=self.req.run_id,
-                                    proposal=proposal, context=context, policy=policy)
+        return economics.admit_launch(spec_file.parent.parent, spec_file, run_id=self.req.run_id,
+                                    proposal=proposal, context=context, policy=policy, phase='review')
 
     def prepare_dispatch(self, timeout_s: float) -> dict[str, Any]:
         req = self.req
@@ -9194,26 +12407,57 @@ class RealHandoffSteps:
                 "--destination", str(surface), "--baseline", req.baseline, "--head", req.worker_done_head,
                 "--spec-id", req.spec_id, "--run-id", req.run_id, "--report-path", req.report_path,
                 "--evidence", str(evidence), "--spec-path", req.spec_path]
+        if req.economics_context is not None:
+            binding = req.private_dir / 'economics-binding.json'
+            binding.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            binding.write_text(json.dumps({'root': str((req.project_root / req.spec_path).parent.parent), 'repository': str(req.worktree),
+                'spec_file': str(req.project_root / req.spec_path), 'source_ref': req.worker_done_head,
+                'run_id': req.run_id, 'context': dict(req.economics_context)}, sort_keys=True))
+            argv += ['--economics-binding', str(binding)]
         for command in req.suite_commands:
             argv += ["--suite-command", command]
         if req.no_suite:
             argv.append("--no-suite")
+        if req.materialize_suite_environment:
+            argv.append("--materialize-suite-environment")
         if req.ledger_path is not None:
             argv += ["--ledger", str(req.ledger_path)]
         if req.ledger_identity_file is not None:
             argv += ["--ledger-identity-file", str(req.ledger_identity_file)]
+        if req.document_intake is not None:
+            argv += ["--document-intake", str(req.document_intake.resolve())]
+        if req.attestation_context is not None:
+            argv += ['--attestation-context', str(req.attestation_context)]
+        if req.coverage_authorities is not None:
+            argv += ['--coverage-authorities', str(req.coverage_authorities)]
+        if req.prehandoff_receipt is not None:
+            argv += ['--prehandoff-receipt', str(req.prehandoff_receipt)]
         shutil.rmtree(surface, ignore_errors=True)
         try:
             done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
         except subprocess.TimeoutExpired as error:
             raise HandoffRefused("prepare_dispatch_timeout", f"{timeout_s:g}s derived budget") from error
         if done.returncode != 0:
-            raise HandoffRefused("prepare_dispatch_failed", done.stderr[-300:])
+            try:
+                diagnostic = json.loads(done.stderr)
+                reason = diagnostic.get('controller_reason', '')
+                if reason.startswith('prehandoff_') and diagnostic.get('guard_file'):
+                    self.prehandoff = json.loads(Path(diagnostic['guard_file']['path']).read_text())
+            except (OSError, ValueError, TypeError, AttributeError):
+                reason = ''
+            raise HandoffRefused(reason if reason.startswith(('prehandoff_', 'comparison_context_'))
+                                 else 'prepare_dispatch_failed', done.stderr[-300:])
+        if evidence.is_file():
+            try:
+                self.prehandoff = json.loads(evidence.read_text()).get('prehandoff')
+            except (OSError, ValueError, AttributeError):
+                raise HandoffRefused('prehandoff_result_unavailable')
         return json.loads(done.stdout)
 
     def build_brief(self, plan: Mapping[str, Any]) -> tuple[str, str]:
         spec_text = self._git("show", f"{self.req.main_branch}:{self.req.spec_path}")
-        return compose_handoff_brief(self.skill, spec_text, plan, self.req.private_dir / "verdict.json"), spec_text
+        return compose_handoff_brief(self.skill, spec_text, plan, self.req.private_dir / "verdict.json",
+            project_root=(Path(plan["arm_working_directories"]["head"]) / self.req.spec_path).parent.parent.parent), spec_text
 
     def brief_check(self, brief_path: Path, spec_copy: Path) -> tuple[bool, str]:
         block = _skill_block(self.skill, "# NIGHTSHIFT-BRIEF-CHECK-BEGIN", "# NIGHTSHIFT-BRIEF-CHECK-END")
@@ -9244,6 +12488,7 @@ def run_handoff(req: HandoffRequest, steps: Any, *, clock: Any = _time.monotonic
     """Every post-worker-done step in one invocation; refuses if the worker head moved (R5)."""
     done: list[str] = []
     economics_summary = None
+    handoff_details = None
     # A poller can tell "running" from "crashed": the record exists before any step runs.
     persist_private(req.result_path.parent, req.result_path.name,
                     json.dumps({"status": "running", "spec_id": req.spec_id}, sort_keys=True))
@@ -9267,12 +12512,17 @@ def run_handoff(req: HandoffRequest, steps: Any, *, clock: Any = _time.monotonic
             raise HandoffRefused("terminal_integrity", f"{outcome} {reason}")
         done.append("scope_gate")
         gate = steps.scope_gate()
+        if gate.get("comparison_context") is not None:
+            raise HandoffRefused(gate["status"], gate["output"][-300:])
         if gate["status"] not in {"clean", "amended", "not_run"}:
             raise HandoffRefused("scope_gate", gate["status"])
         done.append("report_check")
         findings = steps.report_check()
         if findings:
             raise HandoffRefused("report_check", "; ".join(findings))
+        details_step = getattr(steps, 'handoff_details', None)
+        if details_step is not None:
+            handoff_details = details_step()
         economics_step = getattr(steps, "verification_economics", None)
         if economics_step is not None:
             try:
@@ -9305,6 +12555,8 @@ def run_handoff(req: HandoffRequest, steps: Any, *, clock: Any = _time.monotonic
         if not clean:
             raise HandoffRefused("brief_contaminated", text.strip()[:300])
         head_unmoved("final")
+        if handoff_details is not None:
+            steps.recheck_handoff_details(handoff_details)
         for event in ("work.completed", "verification.requested"):
             done.append(f"checkpoint:{event}")
             steps.checkpoint(event)
@@ -9316,15 +12568,19 @@ def run_handoff(req: HandoffRequest, steps: Any, *, clock: Any = _time.monotonic
                           "required_samples_per_arm", SAMPLES_DEFAULT)),
                       suites=len(plan.get("suite_commands") or []) or 1),
                   "integration_budget_s": integration_budget_s(req.metrics_dir)}
+        if handoff_details:
+            result.update(handoff_details)
         if "ledger_baseline" in plan:
             result["ledger_baseline"] = copy.deepcopy(plan["ledger_baseline"])
     except HandoffRefused as refusal:
         result = {"status": "refused", "spec_id": req.spec_id, "reason": refusal.reason, "detail": refusal.detail,
                   "steps": done}
+    if getattr(steps, 'prehandoff', None) is not None:
+        result['prehandoff'] = steps.prehandoff
     if economics_summary is not None and economics_summary.get("status") != "disabled":
         result["verification_economics"] = economics_summary
     persisted = persist_private(req.result_path.parent, req.result_path.name, json.dumps(result, sort_keys=True))
-    if result.get('status') == 'ok':
+    if result.get('status') == 'ok' and not req.no_suite and bool(plan.get('suite_commands', req.suite_commands)):
         try:
             from loop_events import observe_delivery_boundary
             import spec_artifacts
@@ -9351,9 +12607,16 @@ def handoff_main(args: argparse.Namespace) -> int:
         private_dir=args.private_dir.resolve(),
         result_path=(args.result_path or root / ".nightshift" / "reports" / args.spec_id / "handoff.json").resolve(),
         main_branch=args.main_branch, suite_commands=list(args.suite_command), metrics_dir=args.metrics_dir,
-        no_suite=args.no_suite, run_kind=args.run_kind, kit_root=args.kit_root, evidence=args.evidence,
+        no_suite=args.no_suite, materialize_suite_environment=args.materialize_suite_environment, run_kind=args.run_kind, kit_root=args.kit_root, evidence=args.evidence,
         economics_context=json.loads(args.economics_context.read_text()) if getattr(args, "economics_context", None) else None,
-        ledger_path=args.ledger, ledger_identity_file=args.ledger_identity_file)
+        ledger_path=args.ledger, ledger_identity_file=args.ledger_identity_file,
+        document_intake=args.document_intake,
+        attestation_context=getattr(args, 'attestation_context', None),
+        coverage_authorities=getattr(args, 'coverage_authorities', None),
+        prehandoff_receipt=getattr(args, 'prehandoff_receipt', None),
+        worker_handoff=getattr(args, 'worker_handoff', None),
+        parent_direction=getattr(args, 'parent_direction', None),
+        parent_direction_sha256=getattr(args, 'parent_direction_sha256', None))
     try:
         steps = RealHandoffSteps(req, skill=args.skill)
     except VerdictAssemblyError as error:
@@ -9371,10 +12634,14 @@ def main(argv: list[str] | None = None) -> int:
     if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in {
         "prepare-dispatch",
         "prepare-surface",
+        "document-intake-inventory",
+        "verify-document-intake",
+        "scope-inventory",
         "verifier-self-test",
         "verify-preflight-proof",
         "verify-evidence-projection",
         "suite-sample",
+        "record-source-review",
         "throughput-report",
         "lane-spend-report",
         "ledger",
@@ -9382,7 +12649,11 @@ def main(argv: list[str] | None = None) -> int:
         "validate-verdict",
         "trusted-kit",
         "handoff",
+        "handoff-report",
         "merge-gate",
+        "findings",
+        "probe-projection",
+        "capture-attested-evidence",
     }:
         data = load_report(Path(raw_argv[0]))
         errors = validate_report_dict(data)
@@ -9394,8 +12665,48 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if raw_argv[:1] == ["ledger"]:
         return ledger_main(raw_argv[1:])
+    if raw_argv[:1] == ["findings"]:
+        import findings_ledger
+        return findings_ledger.main(raw_argv[1:])
     parser = argparse.ArgumentParser(description="Nightshift verification helpers")
     subparsers = parser.add_subparsers(dest="command")
+    probe = subparsers.add_parser('probe-projection')
+    probe.add_argument('--source', required=True, type=Path)
+    probe.add_argument('--source-id', required=True)
+    probe.add_argument('--source-root', required=True, type=Path)
+    probe.add_argument('--source-path', required=True)
+    probe.add_argument('--baseline', required=True)
+    probe.add_argument('--head', required=True)
+    probe.add_argument('--spec-id', required=True)
+    probe.add_argument('--spec-path', default=None)
+    probe.add_argument('--report-path', action='append', default=[])
+    probe.add_argument('--preflight-proof-sha256', default=None)
+    capture = subparsers.add_parser('capture-attested-evidence')
+    capture.add_argument('--source', required=True, type=Path)
+    capture.add_argument('--baseline', required=True)
+    capture.add_argument('--head', required=True)
+    capture.add_argument('--spec-id', required=True)
+    capture.add_argument('--spec-path', required=True)
+    capture.add_argument('--declaration-sha256', required=True)
+    capture.add_argument('--attestation-context', required=True, type=Path)
+    capture.add_argument('--capturing-actor', required=True)
+    capture.add_argument('--main-branch', default='main')
+    capture.add_argument('--report-path', action='append', default=[])
+    inventory = subparsers.add_parser("document-intake-inventory")
+    inventory.add_argument("--source", required=True, type=Path)
+    inventory.add_argument("--baseline", required=True)
+    inventory.add_argument("--head", required=True)
+    inventory.add_argument("--spec-id", required=True)
+    inventory.add_argument("--spec-path", default=None)
+    inventory.add_argument("--report-path", action="append", required=True)
+    inventory.add_argument('--main-branch', default='main')
+    intake_check = subparsers.add_parser("verify-document-intake")
+    intake_check.add_argument("--plan", required=True, type=Path)
+    intake_check.add_argument("--plan-sha256", required=True)
+    intake_check.add_argument("--path", required=True)
+    intake_check.add_argument("--phase", required=True, choices=("before_derivation", "after_derivation"))
+    intake_check.add_argument("--derived-subject", action="append", default=[])
+    intake_check.add_argument("--arm", choices=ARM_LABELS, default=None)
     prepare = subparsers.add_parser("prepare-surface")
     prepare.add_argument("--source", required=True, type=Path)
     prepare.add_argument("--destination", required=True, type=Path)
@@ -9405,7 +12716,18 @@ def main(argv: list[str] | None = None) -> int:
     prepare.add_argument("--evidence", required=True, type=Path)
     prepare.add_argument("--spec-id", required=True)
     prepare.add_argument("--spec-path", default=None)
+    prepare.add_argument("--document-intake", type=Path, default=None)
+    prepare.add_argument('--main-branch', default='main')
     dispatch = subparsers.add_parser("prepare-dispatch")
+    dispatch.add_argument('--economics-context', type=Path)
+    dispatch.add_argument('--economics-binding', type=Path)
+    dispatch.add_argument('--risk-paired', action='store_true',
+        help='Prepare the policy-required nominal verifier roles before launching either')
+    dispatch.add_argument('--primary-verifier-id')
+    dispatch.add_argument('--adversarial-verifier-id')
+    dispatch.add_argument('--adversarial-destination', type=Path)
+    dispatch.add_argument('--adversarial-evidence', type=Path)
+    dispatch.add_argument('--implementer-id', action='append', default=[])
     dispatch.add_argument("--source", required=True, type=Path)
     dispatch.add_argument("--destination", required=True, type=Path)
     dispatch.add_argument("--baseline", required=True)
@@ -9415,13 +12737,20 @@ def main(argv: list[str] | None = None) -> int:
     dispatch.add_argument("--spec-id", required=True)
     dispatch.add_argument("--run-id", required=True)
     dispatch.add_argument("--suite-command", action="append", default=[])
+    dispatch.add_argument("--materialize-suite-environment", action="store_true",
+        help="Parent-owned bounded UV dependency preparation; never executes the configured suite")
     # SPEC-NS-KIT-004 R1: docs/design specs: emit the no-test-suite brief and never
     # default to commands.test.
     dispatch.add_argument("--no-suite", action="store_true")
+    dispatch.add_argument('--review-mode', default='full')
     # SPEC-288: repository-relative path of the spec under verification. Supplying
     # it is what permits that spec's predeclared external evidence to be projected;
     # omitting it leaves the dispatch exactly as it was before SPEC-288.
     dispatch.add_argument("--spec-path", default=None)
+    dispatch.add_argument("--document-intake", type=Path, default=None)
+    dispatch.add_argument('--attestation-context', type=Path, default=None)
+    dispatch.add_argument('--coverage-authorities', type=Path, default=None)
+    dispatch.add_argument('--prehandoff-receipt', type=Path, default=None)
     # SPEC-NS-KIT-002-005 R1: give the verifier each arm's contractual spec projection.
     # SPEC-NS-KIT-008: default-on; --project-spec is an accepted no-op, --no-project-spec opts out.
     dispatch.add_argument("--project-spec", dest="project_spec", action="store_true", default=True)
@@ -9440,7 +12769,9 @@ def main(argv: list[str] | None = None) -> int:
     dispatch.add_argument("--arm-runtime", action="append", default=[])
     dispatch.add_argument("--main-branch", default="main")
     assemble = subparsers.add_parser("assemble-verdict")
+    assemble.add_argument("--metrics-dir", type=Path, default=None, help="parent timing destination; default main-root install or private input metrics")
     assemble.add_argument("--plan", required=True, type=Path)
+    assemble.add_argument('--evidence', type=Path, default=None)
     assemble.add_argument("--input", required=True, type=Path)
     assemble.add_argument("--spec-path", default=None)
     assemble.add_argument("--spec-file", type=Path, default=None)
@@ -9450,6 +12781,7 @@ def main(argv: list[str] | None = None) -> int:
     assemble.add_argument("--out", type=Path, default=None)
     validate = subparsers.add_parser("validate-verdict")
     validate.add_argument("--plan", required=True, type=Path)
+    validate.add_argument('--evidence', type=Path, default=None)
     validate.add_argument("--verdict", required=True, type=Path)
     validate.add_argument("--spec-path", default=None)
     validate.add_argument("--spec-file", type=Path, default=None)
@@ -9460,18 +12792,29 @@ def main(argv: list[str] | None = None) -> int:
     trusted.add_argument("--source", required=True, type=Path)
     trusted.add_argument("--main-branch", default="main")
     trusted.add_argument("--materialize", type=Path, default=None)
+    inventory = subparsers.add_parser("scope-inventory")
+    inventory.add_argument("--surface", required=True, type=Path)
+    inventory.add_argument("paths", nargs="*", help=argparse.SUPPRESS)
     gate = subparsers.add_parser("merge-gate")
     gate.add_argument("--plan", type=Path, default=None)
     gate.add_argument("--evidence", type=Path, default=None)
     gate.add_argument("--verdict", type=Path, default=None)
+    gate.add_argument("--peer-plan", type=Path, default=None)
+    gate.add_argument("--peer-evidence", type=Path, default=None)
+    gate.add_argument("--peer-verdict", type=Path, default=None)
     gate.add_argument("--branch", required=True)
     gate.add_argument("--candidate", default=None)
     gate.add_argument("--head-record", type=Path, default=None)
+    gate.add_argument("--suite-head-record", action="append", default=[],
+                      help="NAME=PATH: one declared suite's head record (list-form commands.test, SPEC-NS-KIT-348)")
     gate.add_argument("--ledger-root", type=Path, default=None)
     gate.add_argument("--heartbeat", type=Path, default=None)
     gate.add_argument("--repo", type=Path, default=Path.cwd())
     gate.add_argument("--main-root", type=Path, default=None)
     gate.add_argument("--main-branch", default="main")
+    handoff_report = subparsers.add_parser('handoff-report')
+    handoff_report.add_argument('--handoff', action='append', type=Path, required=True)
+    handoff_report.add_argument('--sha256', action='append', required=True)
     hand = subparsers.add_parser("handoff")
     hand.add_argument("--project-root", type=Path, default=Path.cwd())
     hand.add_argument("--worktree", required=True, type=Path)
@@ -9483,21 +12826,44 @@ def main(argv: list[str] | None = None) -> int:
     hand.add_argument("--main-branch", default="main")
     hand.add_argument("--suite-command", action="append", default=[])
     hand.add_argument("--no-suite", action="store_true")
+    hand.add_argument("--materialize-suite-environment", action="store_true")
     hand.add_argument("--metrics-dir", type=Path, default=None)
     hand.add_argument("--run-kind", default="kickoff", choices=("run", "kickoff"))
     hand.add_argument("--kit-root", type=Path, default=None)
     hand.add_argument("--evidence", type=Path, default=None)
     hand.add_argument("--ledger", type=Path, default=None)
     hand.add_argument("--ledger-identity-file", type=Path, default=None)
+    hand.add_argument("--document-intake", type=Path, default=None)
+    hand.add_argument('--attestation-context', type=Path, default=None)
+    hand.add_argument('--coverage-authorities', type=Path, default=None)
+    hand.add_argument('--prehandoff-receipt', type=Path, default=None)
+    hand.add_argument('--worker-handoff', type=Path, default=None,
+                      help='worker testing/risk/how_to_revert JSON; no actor authority')
+    hand.add_argument('--parent-direction', type=Path, default=None,
+                      help='separate parent-controlled sealed context, never worker input')
+    hand.add_argument('--parent-direction-sha256', default=None)
     hand.add_argument("--skill", type=Path, default=None)
     hand.add_argument("--economics-context", type=Path, default=None,
                       help="parent intent, receipt references and exact owner disposition; opt-in config only")
     subparsers.add_parser("verifier-self-test")
     sample = subparsers.add_parser("suite-sample")
+    source = subparsers.add_parser('record-source-review')
+    source.add_argument('--plan', type=Path, required=True)
+    source.add_argument('--plan-sha256', required=True)
+    source.add_argument('--input', type=Path, required=True)
+    source.add_argument('--output-dir', type=Path, required=True)
+    for flag in ('--plan', '--source-review'):
+        sample.add_argument(flag, type=Path)
+        sample.add_argument(flag+'-sha256')
     sample.add_argument("--spec-id", required=True)
     sample.add_argument("--arm", required=True)
     sample.add_argument("--suite", required=True)
     sample.add_argument("--sample", type=int, default=1)
+    sample.add_argument('--economics-context', type=Path)
+    sample.add_argument('--economics-binding', type=Path)
+    sample.add_argument('--read-only-arm', action='append', default=[], type=Path)
+    sample.add_argument('--temporary-dir', type=Path)
+    sample.add_argument('--native-timeout-s', type=float, default=None)
     sample.add_argument("--metrics-dir", type=Path, default=Path(".nightshift/metrics"))
     sample.add_argument("--xcode", action="store_true")
     sample.add_argument("--output-dir", type=Path, default=None,
@@ -9528,10 +12894,49 @@ def main(argv: list[str] | None = None) -> int:
     proof_check.add_argument("--surface", required=True, type=Path)
     proof_check.add_argument("--candidate-revision-digest", required=True)
     args = parser.parse_args(raw_argv)
+    if args.command == "scope-inventory":
+        if args.paths:
+            parser.error("scope-inventory does not accept path filters")
+        try:
+            names = verifier_scope_inventory(args.surface)
+            if any(name.splitlines() != [name] for name in names):
+                raise ValueError("scope inventory contains a name unrepresentable as one output line")
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            print(f"scope-inventory refused: {type(error).__name__}", file=sys.stderr)
+            return 2
+        if names:
+            print("\n".join(names))
+        return 0
+    if args.command == 'prepare-dispatch' and args.review_mode != 'full':
+        print('prepare-dispatch refused: persona_verifier_diff_only_refused', file=sys.stderr)
+        return 2
+    if args.command == 'prepare-dispatch':
+        role_values = (args.primary_verifier_id, args.adversarial_verifier_id,
+                       args.adversarial_destination, args.adversarial_evidence)
+        if ((args.risk_paired and any(value is None for value in role_values))
+                or (not args.risk_paired and (any(value is not None for value in role_values)
+                                             or args.implementer_id))):
+            print('prepare-dispatch refused: risk_pair_arguments_incomplete', file=sys.stderr)
+            return 2
+    if args.command == 'probe-projection':
+        try:
+            record = probe_projection(args.source, source_id=args.source_id,
+                source_root=args.source_root, source_path=args.source_path,
+                baseline_ref=args.baseline, head_ref=args.head, spec_path=args.spec_path,
+                spec_id=args.spec_id, report_paths=args.report_path,
+                preflight_proof_sha256=args.preflight_proof_sha256)
+        except (ValueError, OSError, RuntimeError) as error:
+            # Failure details may contain private source bindings. Publish only
+            # the exception class, never a host path from an underlying reader.
+            print(json.dumps({'status': 'evidence_gap', 'reason': 'projection_probe_unavailable',
+                              'error_type': type(error).__name__}), file=sys.stderr)
+            return 2
+        print(json.dumps(record, sort_keys=True))
+        return 0
     trusted_record: dict[str, Any] | None = None
-    if args.command in {"prepare-dispatch", "assemble-verdict", "validate-verdict", "merge-gate"}:
+    if args.command in {"prepare-dispatch", "assemble-verdict", "validate-verdict", "merge-gate", "capture-attested-evidence"}:
         # SPEC-NS-KIT-002-004 R5: these commands always run from main's copy of the kit.
-        trust_source = args.source if args.command == "prepare-dispatch" else (args.main_root or Path.cwd())
+        trust_source = args.source if args.command in {"prepare-dispatch", "capture-attested-evidence"} else (args.main_root or Path.cwd())
         try:
             trusted_record, rerun = ensure_trusted_kit(trust_source, raw_argv, main_branch=args.main_branch)
         except TrustedKitError as refusal:
@@ -9540,6 +12945,22 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if rerun is not None:
             return rerun
+    if args.command == 'capture-attested-evidence':
+        from spec_artifacts import ArtifactError
+        try:
+            result = capture_attested_evidence(args.source, baseline_ref=args.baseline,
+                head_ref=args.head, spec_path=args.spec_path, spec_id=args.spec_id,
+                declaration_sha256=args.declaration_sha256,
+                context=load_attestation_context(args.attestation_context, args.spec_path),
+                capturing_actor=args.capturing_actor, main_branch=args.main_branch,
+                report_paths=args.report_path)
+        except (ValueError, OSError, RuntimeError, ArtifactError) as error:
+            reason = error.reason if isinstance(error, DeclaredInputRefusal) else 'attestation_declaration_invalid'
+            print(json.dumps({'status': 'evidence_gap', 'reason': reason,
+                'error_type': type(error).__name__}), file=sys.stderr)
+            return 2
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args.command == "trusted-kit":
         try:
             record = resolve_trusted_kit(args.source, main_branch=args.main_branch)
@@ -9552,6 +12973,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(public_trusted_record(record, reexecuted=False), sort_keys=True))
         return 0
+    if args.command == 'handoff-report':
+        try:
+            return handoff_report_main(args)
+        except (HandoffRefused, OSError, ValueError) as error:
+            print(str(error), file=sys.stderr)
+            return 2
     if args.command == "handoff":
         return handoff_main(args)
     if args.command == "merge-gate":
@@ -9560,7 +12987,22 @@ def main(argv: list[str] | None = None) -> int:
         return validate_verdict_main(args)
     if args.command == "assemble-verdict":
         return assemble_verdict_main(args, trusted_record or {})
+    if args.command == 'record-source-review':
+        from source_compliance import load_reference, review, publish, _json
+        plan = load_reference({'path': str(args.plan), 'sha256': args.plan_sha256})
+        request = _json(args.input.read_bytes())
+        record = review(plan, request)
+        reference = publish(plan, record, args.output_dir)
+        if os.environ.get('NIGHTSHIFT_RUN_ID') and (args.output_dir.parent / 'config.yaml').is_file():
+            from loop_events import open_run_log
+            open_run_log(args.output_dir.parent, plan['run_id']).emit('step_completed', plan['spec_id'],
+                step='source_review', status=record['status'], review_sha256=record['review_sha256'])
+        print(json.dumps(reference, sort_keys=True))
+        return 0
     if args.command == "suite-sample":
+        from source_compliance import load_reference
+        plan = load_reference({'path': str(args.plan), 'sha256': args.plan_sha256}) if args.plan else None
+        source_review = load_reference({'path': str(args.source_review), 'sha256': args.source_review_sha256}) if args.source_review else None
         command = list(args.suite_command)
         if command and command[0] == "--":
             command = command[1:]
@@ -9570,7 +13012,11 @@ def main(argv: list[str] | None = None) -> int:
         return run_suite_sample(
             command, spec_id=args.spec_id, arm=args.arm, suite=args.suite,
             sample=args.sample, metrics_dir=args.metrics_dir, xcode=args.xcode,
+            dispatch_plan=plan, source_review=source_review,
             output_dir=args.output_dir, heavy=not args.no_heavy_lease,
+            economics_context=json.loads(args.economics_context.read_text()) if args.economics_context else None,
+            economics_binding=args.economics_binding, read_only_arms=args.read_only_arm, temporary_dir=args.temporary_dir,
+            **({'native_timeout_s': args.native_timeout_s} if args.native_timeout_s is not None else {}),
         )
     if args.command == "lane-spend-report":
         args.specs_dir_in_repo = args.specs_dir_in_repo or ["canonical/specs", ".nightshift/specs", "specs"]
@@ -9620,13 +13066,56 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(outcome, sort_keys=True))
         return 0 if outcome["result"] == "verified" else 1
+    if args.command == "verify-document-intake":
+        try:
+            if args.plan.is_symlink() or not args.plan.is_file():
+                raise ValueError("plan is not a regular file")
+            body = args.plan.read_bytes()
+            if hashlib.sha256(body).hexdigest() != args.plan_sha256:
+                raise ValueError("plan differs from parent assignment")
+            plan = json.loads(body, object_pairs_hook=_unique_json_object)
+            outcome = check_document_intake(plan, path=args.path, phase=args.phase,
+                                            derived_subjects=args.derived_subject, arm=args.arm)
+        except (OSError, ValueError, RuntimeError):
+            outcome = {"result": "unverifiable", "reasons": ["document_intake_identity"]}
+        print(json.dumps(outcome, sort_keys=True))
+        return 0 if outcome["result"] == "verified" else 1
+    if args.command == "document-intake-inventory":
+        try:
+            result = prepare_document_intake_inventory(args.source, baseline_ref=args.baseline,
+                head_ref=args.head, spec_id=args.spec_id, spec_path=args.spec_path,
+                report_paths=args.report_path, main_branch=args.main_branch)
+        except (OSError, ValueError, RuntimeError):
+            print(json.dumps({"status": "refused", "reason": "document_intake_inventory_unavailable"}), file=sys.stderr)
+            return 2
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    if args.command in {"prepare-surface", "prepare-dispatch"}:
+        try:
+            classification = load_document_intake(args.document_intake)
+        except DeclaredInputRefusal as refusal:
+            _write_refusal_evidence(args.evidence, args.spec_id, args.spec_path, refusal)
+            print(json.dumps({"status": "evidence_gap", "controller_reason": "verifier_surface_unavailable",
+                              "document_intake_reason": refusal.reason}), file=sys.stderr)
+            return 2
+    if args.command in {"prepare-surface", "prepare-dispatch"}:
+        context_refusal = _comparison_context_authority().ComparisonContextRefusal
     if args.command == "prepare-surface":
-        prepare_verifier_surface(
-            args.source, args.destination, baseline_ref=args.baseline,
-            head_ref=args.head, report_paths=args.report_path, evidence_path=args.evidence,
-            spec_id=args.spec_id, spec_path=args.spec_path,
-            preflight_proof_sha256=args.preflight_proof_sha256,
-        )
+        try:
+            prepare_verifier_surface(
+                args.source, args.destination, baseline_ref=args.baseline,
+                head_ref=args.head, report_paths=args.report_path, evidence_path=args.evidence,
+                spec_id=args.spec_id, spec_path=args.spec_path,
+                preflight_proof_sha256=args.preflight_proof_sha256,
+                document_intake=classification, main_branch=args.main_branch,
+            )
+        except context_refusal as refusal:
+            return _print_comparison_context_refusal(refusal)
+        except (ValueError, OSError, RuntimeError) as error:
+            print(json.dumps({'status': 'evidence_gap',
+                'reason': error.reason if isinstance(error, DeclaredInputRefusal) else 'surface_preparation_unavailable',
+                'error_type': type(error).__name__}), file=sys.stderr)
+            return 2
         return 0
     if args.command == "prepare-dispatch":
         # R2/SPEC-243-001: when the caller supplies no explicit --suite-command,
@@ -9637,9 +13126,7 @@ def main(argv: list[str] | None = None) -> int:
             print("--no-suite conflicts with --suite-command", file=sys.stderr)
             return 2
         if not suite_commands and not args.no_suite:
-            configured = configured_suite_command(args.source)
-            if configured is not None:
-                suite_commands = [configured]
+            suite_commands = None
         proof_digest = args.preflight_proof_sha256
         if proof_digest is None:
             # SPEC-390-002-002: no explicit flag -> the out-of-band record preflight
@@ -9664,14 +13151,23 @@ def main(argv: list[str] | None = None) -> int:
                     }, sort_keys=True), file=sys.stderr)
                     return 2
         try:
-            prepared = prepare_verifier_dispatch(
-                args.source, args.destination, baseline_ref=args.baseline,
+            dispatch_options = dict(
+                coverage_authorities=json.loads(args.coverage_authorities.read_text()) if getattr(args, 'coverage_authorities', None) else None,
+                prehandoff_receipt=getattr(args, 'prehandoff_receipt', None),
+                baseline_ref=args.baseline,
+                economics_context=json.loads(args.economics_context.read_text()) if args.economics_context else None,
+                economics_binding=args.economics_binding,
                 head_ref=args.head, report_paths=args.report_path,
-                evidence_path=args.evidence, suite_commands=suite_commands,
+                suite_commands=suite_commands,
+                materialize_suite_environment=args.materialize_suite_environment,
                 spec_id=args.spec_id, run_id=args.run_id, spec_path=args.spec_path,
+                review_mode=args.review_mode,
                 preflight_proof_sha256=proof_digest,
                 project_spec=args.project_spec,
                 contract_ref=args.contract_ref, main_branch=args.main_branch,
+                document_intake=classification,
+                **({'attestation_context': load_attestation_context(args.attestation_context, args.spec_path)}
+                   if args.attestation_context is not None else {}),
                 ledger_path=args.ledger,
                 arm_isolation={
                     "devices": dict(item.split("=", 1) for item in args.arm_device) or None,
@@ -9679,28 +13175,150 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 trusted_tooling=trusted_record,
                 ledger_identity=(
-                    load_ledger(args.ledger_identity_file)
+                    load_ledger_identity(args.ledger_identity_file)
                     if args.ledger is not None and args.ledger_identity_file is not None else None
                 ),
             )
+            if args.risk_paired:
+                prepared_roles = prepare_risk_verifier_dispatches(args.source,
+                    destinations={'primary': args.destination, 'adversarial': args.adversarial_destination},
+                    evidence_paths={'primary': args.evidence, 'adversarial': args.adversarial_evidence},
+                    verifier_ids={'primary': args.primary_verifier_id, 'adversarial': args.adversarial_verifier_id},
+                    implementer_ids=args.implementer_id, **dispatch_options)
+            else:
+                prepared = prepare_verifier_dispatch(args.source, args.destination,
+                    evidence_path=args.evidence, **dispatch_options)
+        except context_refusal as refusal:
+            return _print_comparison_context_refusal(refusal)
         except (ArmIsolationError, ContractRefRefusal) as refusal:
             print(json.dumps({
                 "status": "evidence_gap", "controller_reason": refusal.reason,
                 "detail": refusal.detail,
             }, sort_keys=True), file=sys.stderr)
             return 2
-        except VerifierSurfacePreparationError:
+        except DeclaredInputRefusal as refusal:
+            _write_refusal_evidence(args.evidence, args.spec_id, args.spec_path, refusal)
+            print(json.dumps({'status': 'evidence_gap', 'controller_reason': 'verifier_surface_unavailable',
+                              'attestation_reason': refusal.reason}), file=sys.stderr)
+            return 2
+        except PrehandoffRefused as refusal:
+            print(json.dumps({'status': 'evidence_gap', 'controller_reason': refusal.reason,
+                              'check_sha256': refusal.record.get('command_sha256'),
+                              'guard_file': refusal.record.get('record_file')}, sort_keys=True), file=sys.stderr)
+            return 2
+        except VerifierSurfacePreparationError as refusal:
+            diagnostic = ({"document_intake_reason": refusal.__cause__.reason}
+                          if isinstance(refusal.__cause__, DeclaredInputRefusal)
+                          and refusal.__cause__.declaration == DOCUMENT_INTAKE_KEY else {})
+            if isinstance(refusal.__cause__, DeclaredInputRefusal) and refusal.__cause__.declaration == 'attested_evidence':
+                diagnostic['attestation_reason'] = refusal.__cause__.reason
             print(json.dumps({
                 "status": "evidence_gap",
                 "controller_reason": "verifier_surface_unavailable",
+                **diagnostic,
             }, sort_keys=True), file=sys.stderr)
             return 2
-        print(json.dumps(prepared.public_plan(), sort_keys=True))
+        except (ValueError, OSError, RuntimeError):
+            if not args.risk_paired:
+                raise
+            print(json.dumps({'status': 'evidence_gap',
+                'controller_reason': 'risk_dispatch_preparation_unavailable'}, sort_keys=True), file=sys.stderr)
+            return 2
+        if args.risk_paired:
+            # Only complete prepared tuples become launchable. Private source,
+            # owner-decision and prior-review material stays in parent evidence.
+            result = {'schema_version': 1, 'dispatches': [
+                {'role': role, 'verifier_id': args.primary_verifier_id if role == 'primary'
+                    else args.adversarial_verifier_id, 'plan': item.public_plan()}
+                for role, item in zip(('primary', 'adversarial'), prepared_roles)]}
+            print(json.dumps(result, sort_keys=True))
+        else:
+            print(json.dumps(prepared.public_plan(), sort_keys=True))
         return 0
     if args.command == "verifier-self-test":
         verifier_surface_self_test()
         return 0
     parser.error("a report path or subcommand is required")
+
+
+def prepare_risk_verifier_dispatches(source_repository: Path, *, destinations: Mapping[str, Path],
+    evidence_paths: Mapping[str, Path], verifier_ids: Mapping[str, str],
+    implementer_ids: Iterable[str] = (), **dispatch_options) -> tuple[PreparedVerifierDispatch, ...]:
+    """Prepare the required nominal passes before the parent launches either harness.
+
+    Both high-tier surfaces are independent standalone repositories produced by
+    the normal boundary. No verdict, retry/repair authority or first-review
+    conclusion is accepted here. Any second preparation failure returns no
+    launchable tuple; existing refusal evidence and partial surfaces remain.
+    Non-high risk prepares only the primary and adds no nominal second pass.
+    """
+    from risk_tier import capture_committed_risk, risk_review_assignment_projection, _risk_json_hash
+    options = dict(dispatch_options)
+    if '_captured_inputs' in options:
+        raise ValueError('dispatch_input_capture_parent_owned')
+    if type(options.get('review_mode', 'full')) is not str or options.get('review_mode', 'full') != 'full':
+        raise ValueError('persona_verifier_diff_only_refused')
+    if 'risk_review_assignment' in options:
+        raise ValueError('risk_review_assignment_parent_owned')
+    options['report_paths'] = tuple(options.get('report_paths', ()))
+    if options.get('suite_commands') is not None:
+        options['suite_commands'] = tuple(options['suite_commands'])
+    labels = [('baseline', str(options['baseline_ref'])), ('head', str(options['head_ref']))]
+    for key in ('baseline_ref', 'head_ref'):
+        options[key] = _run_git(source_repository, 'rev-parse', '--verify',
+            '--end-of-options', str(options[key]) + '^{commit}').strip()
+    main_branch = options.get('main_branch', 'main')
+    if options.get('contract_ref') is not None:
+        if not (options.get('spec_path') and options.get('project_spec')):
+            raise ContractRefRefusal('contract_ref_needs_projection',
+                '--contract-ref needs --spec-path and spec projection')
+        labels.append(('contract', str(options['contract_ref'])))
+        options['contract_ref'], _ = resolve_contract_ref(Path(source_repository).resolve(),
+            options['contract_ref'], options['spec_path'], main_branch)
+    commits = [('baseline', options['baseline_ref']), ('head', options['head_ref'])]
+    if options.get('contract_ref') is not None:
+        commits.append(('contract', options['contract_ref']))
+    options['_captured_inputs'] = _DispatchInputCapture(
+        str(Path(source_repository).resolve()), options.get('spec_path'), main_branch,
+        options['spec_id'], options['run_id'], tuple(labels), tuple(commits))
+    parent = _registered_main_capture_root(source_repository, main_branch)
+    assessment = capture_committed_risk(source_repository, parent,
+        baseline_ref=options['baseline_ref'], head_ref=options['head_ref'],
+        spec_path=options.get('spec_path'), spec_id=options['spec_id'], main_branch=main_branch)
+    roles = ('primary', 'adversarial') if assessment['policy']['tier'] == 'high' else ('primary',)
+    implementers = list(implementer_ids)
+    if (len(implementers) > 64 or any(not isinstance(identity, str)
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', identity) for identity in implementers)
+            or len(implementers) != len(set(implementers))):
+        raise ValueError('risk_review_issuer_not_independent')
+    if len(roles) == 2:
+        group = {'schema_version': 1, 'review_id': hashlib.sha256(uuid.uuid4().bytes).hexdigest(),
+                 'role': 'primary', 'primary_verifier_id': verifier_ids.get('primary'),
+                 'adversarial_verifier_id': verifier_ids.get('adversarial'), 'implementer_ids': implementers}
+        risk_review_assignment_projection(group)  # refuse reused/implementer issuer before surface writes
+    else:
+        identity = verifier_ids.get('primary')
+        if (not isinstance(identity, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', identity)
+                or identity in implementers):
+            raise ValueError('risk_review_issuer_not_independent')
+        group = None
+    roots = [Path(destinations[role]).resolve() for role in roles]
+    outputs = [Path(evidence_paths[role]).resolve() for role in roles]
+    if (any(a == b or a.is_relative_to(b) or b.is_relative_to(a)
+            for i, a in enumerate(roots) for b in roots[i+1:])
+            or len(outputs) != len(set(outputs))
+            or any(output == root or output.is_relative_to(root) for output in outputs for root in roots)):
+        raise ValueError('risk_review_surfaces_not_isolated')
+    prepared = []
+    for role in roles:
+        current = prepare_verifier_dispatch(source_repository, destinations[role],
+            evidence_path=evidence_paths[role], **options,
+            **({'risk_review_assignment': {**group, 'role': role}} if group is not None else {}))
+        # A concurrently changed owner policy cannot leave a mixed pair launchable.
+        if _risk_json_hash(current.evidence['risk_assessment']['policy']) != _risk_json_hash(assessment['policy']):
+            raise VerifierSurfacePreparationError('risk_review_policy_changed_during_preparation')
+        prepared.append(current)
+    return tuple(prepared)
 
 
 if __name__ == "__main__":  # pragma: no cover

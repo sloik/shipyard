@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+# One implementation owner for context/preparation, with legacy API exports.
+
 GUIDE_MAX_BYTES = 24 * 1024
 RELEASE_INVENTORY_RECORD = "tests/fixtures/spec-229-006/le2-installed-allow.json"
 GUIDE_FRONT_KEYS = ("Load when:", "Covers:", "Not here:", "Requires:")
@@ -110,7 +112,7 @@ def guide_route_problems(board_text: str, guide_text: str,
 def guide_enrollment_problems(canonical: Path, manifest: dict, guide_paths: list[Path]) -> list[tuple[str, str]]:
     """Check manifest, sync, and public classification through their authorities."""
     import observability_enroll
-    import release
+    from nightshift_contracts import payload_validation
     sync_path = canonical.parent / "nightshift-sync.py"
     if not sync_path.is_file():
         return []
@@ -123,7 +125,7 @@ def guide_enrollment_problems(canonical: Path, manifest: dict, guide_paths: list
         sync_paths = set(sync.CANONICAL_PROTOCOL_FILES)
     except (OSError, ValueError, ImportError) as error:
         return [("sync_enrollment", f"nightshift-sync.py: {error}")]
-    manifest_paths = {str(item.get("path")) for item in release.release_entries(manifest)}
+    manifest_paths = {str(item.get("path")) for item in payload_validation.release_entries(manifest)}
     problems = []
     for guide in guide_paths:
         relative = guide.relative_to(canonical).as_posix()
@@ -161,7 +163,7 @@ def release_invariant_preflight(canonical: Path, manifest: dict, *, previous: di
     import artifact_reachability
     import observability_enroll
     import skill_tutorial
-    import release
+    from nightshift_contracts import payload_validation
     import release_handoff
 
     canonical = canonical.resolve()
@@ -227,7 +229,7 @@ def release_invariant_preflight(canonical: Path, manifest: dict, *, previous: di
                                 if not p.name.startswith(".") and p.name not in artifact_reachability.REPORTS_EXCLUDED_NAMES)
         if tracked_paths is None and report_entries:
             finding("report_ownership", "reports", "Git index ownership unavailable")
-    entries = release.release_entries(manifest)
+    entries = payload_validation.release_entries(manifest)
     inventory = {"status": "not_present", "comparison_performed": False}
     record = canonical / RELEASE_INVENTORY_RECORD
     data = bind(record)
@@ -270,6 +272,38 @@ try:
 except ImportError:  # pragma: no cover
     print("Error: PyYAML required.", file=sys.stderr)
     sys.exit(2)
+
+from execution_context import (
+    KitRootError,
+    PROJECTION_SCHEMA_VERSION,
+    _ADMISSION_VALUES,
+    _GIT_OBJECT_ID_RE,
+    _INVOCATION_ID_RE,
+    _SHA256_RE,
+    _SPEC_ID_RE,
+    _SUITE_ENVIRONMENT_PROBE,
+    _SUITE_MATERIALIZER_CONTROLLER,
+    _SUITE_NATIVE_ENVIRONMENT_PROBE,
+    _SUITE_RESOLUTION_PROBE,
+    _TIMESTAMP_RE,
+    _bool_or_none,
+    _check_suite_resolution_anchor,
+    _count_or_none,
+    _pattern_or_none,
+    _resolved_suite_runtime,
+    _simple_suite_command,
+    _suite_executable,
+    _suite_native_runtime,
+    _suite_resolution_anchor,
+    _suite_resolution_identity,
+    _uv_dependency_command,
+    load_commands,
+    materialize_suite_environment,
+    resolve_kit_root,
+    sanitized_preflight_projection,
+    suite_environment_preflight,
+    suite_environment_public,
+)
 
 try:
     from spec_frontmatter import FrontmatterError, parse_spec_file
@@ -422,21 +456,6 @@ def check_terminal_outcome_guard(repo: Path, config_path: Path) -> list[str]:
     return []
 
 
-def load_commands(config_path: Path) -> dict[str, Any]:
-    """Extract the commands block from a possibly multi-document config.yaml."""
-    cfg: dict[str, Any] = {}
-    if not config_path.is_file():
-        return {}
-    try:
-        for doc in yaml.safe_load_all(config_path.read_text(encoding="utf-8")):
-            if isinstance(doc, dict):
-                cfg.update(doc)
-    except yaml.YAMLError:
-        return {}
-    commands = cfg.get("commands", {})
-    return commands if isinstance(commands, dict) else {}
-
-
 def _run(cmd: str, cwd: Path, timeout: int | None = None) -> tuple[int, str]:
     """Run a shell command and return (exit_code, combined_output)."""
     try:
@@ -460,91 +479,6 @@ def _repository_head(repo: Path) -> str | None:
     code, output = _run("git rev-parse --verify HEAD^{commit}", repo)
     head = output.strip()
     return head if code == 0 and _GIT_OBJECT_ID_RE.fullmatch(head) else None
-
-
-_GIT_OBJECT_ID_RE = re.compile(r"[0-9a-f]{40,64}")
-_SHA256_RE = re.compile(r"[0-9a-f]{64}")
-_TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
-_SPEC_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-_INVOCATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
-_ADMISSION_VALUES = frozenset({"allow", "deny", "indeterminate"})
-PROJECTION_SCHEMA_VERSION = "1.0.0"
-
-
-def _pattern_or_none(value: Any, pattern: re.Pattern[str]) -> str | None:
-    return value if isinstance(value, str) and pattern.fullmatch(value) else None
-
-
-def _bool_or_none(value: Any) -> bool | None:
-    return value if isinstance(value, bool) else None
-
-
-def _count_or_none(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
-
-
-def sanitized_preflight_projection(result: Any, *, result_sha256: str) -> dict[str, Any]:
-    """Project a retained preflight result onto an allowlist of parsed fields (SPEC-390-002 R1).
-
-    The retained result holds local paths, command lines and test output, so it
-    never crosses a verifier boundary. This projection is built field by field:
-    every value is re-validated against a closed shape (a digest, an enum, a
-    boolean, a count, an identifier) and replaced by ``None`` when it is not one.
-    A field therefore cannot smuggle free text or a host path through, and a
-    value the result did not carry is reported as unset rather than invented.
-
-    ``result_sha256`` is the digest of the retained bytes the caller parsed.
-    ``repository_head`` is the raw commit the run executed against; it is for the
-    parent to turn into a protocol digest and must not reach a verifier as-is.
-    """
-    if not isinstance(result, dict):
-        raise ValueError("preflight result is not a mapping")
-    if not isinstance(result_sha256, str) or not _SHA256_RE.fullmatch(result_sha256):
-        raise ValueError("result digest must be a lowercase SHA-256")
-    checks = result.get("checks") if isinstance(result.get("checks"), dict) else {}
-    admission = checks.get("install_admission")
-    admission = admission if isinstance(admission, dict) else {}
-    git = checks.get("git") if isinstance(checks.get("git"), dict) else {}
-    commands = checks.get("commands") if isinstance(checks.get("commands"), dict) else {}
-    test = commands.get("test") if isinstance(commands.get("test"), dict) else {}
-    coverage = admission.get("coverage")
-    coverage_projection = (
-        {
-            key: _count_or_none(coverage.get(key))
-            for key in ("applicable", "checked", "passed", "failed")
-        }
-        if isinstance(coverage, dict)
-        else None
-    )
-    failures = result.get("blocking_failures")
-    return {
-        "schema_version": PROJECTION_SCHEMA_VERSION,
-        "result_sha256": result_sha256,
-        "spec_id": _pattern_or_none(result.get("spec_id"), _SPEC_ID_RE),
-        "timestamp": _pattern_or_none(result.get("timestamp"), _TIMESTAMP_RE),
-        "ok": _bool_or_none(result.get("ok")),
-        "blocking_failure_count": len(failures) if isinstance(failures, list) else None,
-        "git_clean": _bool_or_none(git.get("clean")),
-        "install_admission": {
-            "ok": _bool_or_none(admission.get("ok")),
-            "admission": admission.get("admission")
-            if admission.get("admission") in _ADMISSION_VALUES else None,
-            "invocation_id": _pattern_or_none(
-                admission.get("integrity_run_id"), _INVOCATION_ID_RE
-            ),
-            "artifact_sha256": _pattern_or_none(admission.get("artifact_sha256"), _SHA256_RE),
-            "integrity_receipt_sha256": _pattern_or_none(
-                admission.get("integrity_receipt_sha256"), _SHA256_RE
-            ),
-            "coverage": coverage_projection,
-        },
-        "declared_test": {
-            "configured": bool(test) and test.get("cmd") is not None and test.get("skipped") is False,
-            "exit": _count_or_none(test.get("exit")),
-            "skipped": _bool_or_none(test.get("skipped")),
-        },
-        "repository_head": _pattern_or_none(result.get("repository_head"), _GIT_OBJECT_ID_RE),
-    }
 
 
 def _git_status(repo: Path) -> dict[str, Any]:
@@ -601,10 +535,43 @@ def _dependency_state(spec: dict[str, Any], specs: dict[str, dict[str, Any]]) ->
     return {"ok": not unresolved, "required": required, "unresolved": unresolved}
 
 
+def _suite_test_state(commands: dict[str, Any], repo: Path) -> dict[str, Any] | None:
+    """SPEC-NS-KIT-348: list-form commands.test (or a declared test_build).
+
+    None for a string commands.test, which keeps the unchanged path below.
+    """
+    import run_validation as suite_commands
+    try:
+        plan = suite_commands.plan_for(commands)
+    except suite_commands.TestSuitesError as error:
+        return {"cmd": None, "exit": None, "skipped": False, "blocking": True,
+                "error": f"commands.test is invalid: {error}"}
+    if plan is None:
+        return None
+    outcome = suite_commands.run_plan(plan, suite_commands.shell_runner(repo))
+    failures = outcome.failures
+    first = failures[0] if failures else None
+    return {
+        "cmd": plan.display(),
+        "exit": 0 if first is None else (124 if first.timed_out else first.exit if first.exit is not None else 127),
+        "skipped": False,
+        "blocking": True,
+        "output_tail": "\n".join(f"[{row.step.name}] {row.output[-1000:]}"
+                                  for row in ([outcome.build] if outcome.build else []) + list(outcome.suites))[-4000:],
+        "suites": outcome.to_dict(),
+        **({"error": outcome.failure_message()} if first is not None else {}),
+    }
+
+
 def _command_state(commands: dict[str, Any], repo: Path) -> dict[str, Any]:
     results: dict[str, Any] = {}
     timeout = commands.get("test_timeout_s", 300)
     for key in COMMAND_KEYS:
+        if key == "test":
+            suite_state = _suite_test_state(commands, repo)
+            if suite_state is not None:
+                results[key] = suite_state
+                continue
         cmd = str(commands.get(key, "") or "").strip()
         blocking = key in BLOCKING_COMMANDS
         if not cmd:
@@ -624,72 +591,6 @@ def _command_state(commands: dict[str, Any], repo: Path) -> dict[str, Any]:
             "output_tail": output[-4000:],
         }
     return results
-
-
-class KitRootError(RuntimeError):
-    """Raised when no supported Nightshift kit-root layout resolves (R3)."""
-
-
-def resolve_kit_root(repo: Path, *, own_dir: Path | None = None) -> Path:
-    """Resolve this repository's Nightshift kit root layout (R1-R3).
-
-    Prefers the canonical in-repo kit root (``own_dir`` — this script's own
-    directory when it is literally named ``canonical`` and shaped like a kit)
-    and falls back to an ordinary installed project's ``.nightshift/``
-    directory. Fails closed — raises ``KitRootError`` — when neither layout
-    resolves, when both resolve to distinct locations (ambiguous), or when a
-    candidate belongs to a different Git project than ``repo``.
-
-    Reuses ``worktree_paths.git_common_dir``, the existing Git-project
-    ownership helper, rather than adding an independent path heuristic.
-    """
-    repo = repo.resolve()
-    own = (own_dir if own_dir is not None else Path(__file__).resolve().parent).resolve()
-    if worktree_paths is None:
-        raise KitRootError("worktree_paths.py is unavailable; kit-root ownership cannot be verified")
-    try:
-        repo_common = worktree_paths.git_common_dir(repo)
-    except worktree_paths.WorktreePathError as exc:
-        raise KitRootError(f"repo is not a Git repository: {exc}") from exc
-
-    def _shaped(path: Path) -> bool:
-        return path.is_dir() and (path / "config.yaml").is_file()
-
-    def _owned(path: Path) -> bool:
-        try:
-            return worktree_paths.git_common_dir(path) == repo_common
-        except worktree_paths.WorktreePathError:
-            return False
-
-    layouts: dict[str, Path | None] = {
-        "installed": repo / ".nightshift",
-        "canonical": own if own.name == "canonical" else None,
-    }
-    valid: dict[str, Path] = {}
-    foreign: dict[str, Path] = {}
-    for name, candidate in layouts.items():
-        if candidate is None or not _shaped(candidate):
-            continue
-        if _owned(candidate):
-            valid[name] = candidate
-        else:
-            foreign[name] = candidate
-
-    resolved = {path.resolve() for path in valid.values()}
-    if len(resolved) > 1:
-        detail = ", ".join(f"{name}={path}" for name, path in sorted(valid.items()))
-        raise KitRootError(f"ambiguous Nightshift kit root for {repo}: {detail}")
-    if resolved:
-        return resolved.pop()
-    if foreign:
-        detail = ", ".join(f"{name}={path}" for name, path in sorted(foreign.items()))
-        raise KitRootError(
-            f"Nightshift kit root candidate(s) belong to a different Git project than {repo}: {detail}"
-        )
-    raise KitRootError(
-        f"no supported Nightshift kit root found for {repo} "
-        "(expected .nightshift/ or a canonical/ kit directory)"
-    )
 
 
 def _kit_root_denial_result(spec_id: str, repo: Path, reason: str) -> dict[str, Any]:
@@ -935,7 +836,7 @@ def run_preflight(spec_id: str, repo: Path, specs_dir: Path, config_path: Path) 
                 result["warnings"].append(f"commands.{key} is not configured; skipped.")
             continue
         if item["exit"] != 0:
-            message = f"commands.{key} exited {item['exit']}."
+            message = item.get("error") or f"commands.{key} exited {item['exit']}."
             if item["blocking"]:
                 result["blocking_failures"].append(message)
             else:
@@ -1040,345 +941,3 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
-_SUITE_ENVIRONMENT_PROBE = r'''
-import importlib, importlib.metadata, json, os, pathlib, tempfile, sys, hashlib
-request = json.loads(sys.stdin.read())
-failures, modules = [], {}
-for name in request['imports']:
-    try:
-        module = importlib.import_module(name)
-        origin = getattr(module, '__file__', None)
-        try:
-            version = importlib.metadata.version({'yaml': 'PyYAML', 'xdist': 'pytest-xdist'}.get(name, name))
-        except importlib.metadata.PackageNotFoundError:
-            version = getattr(module, '__version__', None)
-        modules[name] = {'origin': origin, 'version': version,
-                         'sha256': hashlib.sha256(pathlib.Path(origin).read_bytes()).hexdigest() if origin and pathlib.Path(origin).is_file() else None}
-    except Exception:
-        failures.append('dependency_import:' + name)
-for raw in request['caches']:
-    path = pathlib.Path(raw)
-    try:
-        if not path.is_dir() or not os.access(path, os.R_OK | os.W_OK | os.X_OK):
-            raise OSError()
-        with os.scandir(path) as entries:
-            next(entries, None)
-    except OSError:
-        failures.append('cache_access')
-try:
-    with tempfile.TemporaryFile(dir=request['output']) as probe:
-        probe.write(b'setup-capability'); probe.flush(); os.fsync(probe.fileno())
-except OSError:
-    failures.append('output_access')
-print(json.dumps({'failures': failures, 'modules': modules, 'executable': sys.executable,
-                  'prefix': sys.prefix, 'version': sys.version}))
-sys.exit(1 if failures else 0)
-'''
-
-
-_SUITE_NATIVE_ENVIRONMENT_PROBE = r'''
-output=$1
-probe=$2
-shift 2
-failures=''
-for cache do
-    if ! test -d "$cache" || ! test -r "$cache" || ! test -w "$cache" || ! test -x "$cache"; then
-        failures='"cache_access",'
-    fi
-done
-if ! (umask 077; set -C; printf setup-capability > "$output/$probe") 2>/dev/null; then
-    failures="$failures\"output_access\","
-elif ! /bin/rm -- "$output/$probe"; then
-    failures="$failures\"output_access\","
-fi
-case "$failures" in
-    '') printf '{"failures":[],"runtime_kind":"native"}\n' ;;
-    *) printf '{"failures":[%s],"runtime_kind":"native"}\n' "${failures%,}"; exit 1 ;;
-esac
-'''
-
-
-def _suite_executable(value: str, root: Path, env: dict[str, str]) -> str | None:
-    """Resolve with the same cwd/PATH semantics as the eventual suite launch."""
-    import os
-    import shutil
-    if '/' in value:
-        candidate = Path(os.path.abspath(root / value))
-        return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
-    search = os.pathsep.join(str(root / item) if not Path(item).is_absolute() else item
-                             for item in env.get('PATH', os.defpath).split(os.pathsep))
-    return shutil.which(value, path=search)
-
-
-def _suite_native_runtime(executable: str, selected: list[str], root: Path, env: dict[str, str]):
-    """Inspect identities only; never execute a declared suite or script."""
-    import os
-    import shlex
-    import stat
-    scripts, interpreters, failures = [], [], []
-
-    def bind_script(path):
-        candidate = Path(os.path.abspath(root / path))
-        try:
-            if not candidate.is_file() or not os.access(candidate, os.R_OK):
-                raise OSError()
-            content = candidate.read_bytes()
-            scripts.append({'path_sha256': hashlib.sha256(str(candidate).encode()).hexdigest(),
-                            'sha256': hashlib.sha256(content).hexdigest(),
-                            'mode': stat.S_IMODE(candidate.stat().st_mode)})
-            return content
-        except OSError:
-            failures.append('script_unavailable')
-            return b''
-
-    runtime = executable
-    try:
-        with Path(executable).open('rb') as handle:
-            header = handle.read(4096)
-    except OSError:
-        return None, 'native', scripts, interpreters, ['runtime_unavailable']
-    if header.startswith(b'#!'):
-        bind_script(executable)
-        try:
-            # Kernels do not apply shell quoting to the interpreter or split its one argument.
-            words = header.split(b'\n', 1)[0][2:].decode().strip().split(None, 1)
-        except UnicodeError:
-            words = []
-        interpreter = _suite_executable(words[0], root, env) if words else None
-        if interpreter and Path(words[0]).name == 'env':
-            interpreters.append({'path_sha256': hashlib.sha256(interpreter.encode()).hexdigest(),
-                                 'sha256': hashlib.sha256(Path(interpreter).read_bytes()).hexdigest()})
-            argument = words[1] if len(words) == 2 else ''
-            try:
-                words = shlex.split(argument[2:].lstrip()) if argument.startswith('-S') else [argument] if argument else []
-            except ValueError:
-                words = []
-            interpreter = _suite_executable(words[0], root, env) if words and not words[0].startswith('-') else None
-        runtime = interpreter
-        if runtime is None:
-            failures.append('runtime_unavailable')
-    elif not header.startswith((b'\x7fELF', b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe',
-                                b'\xfe\xed\xfa\xcf', b'\xfe\xed\xfa\xce',
-                                b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca',
-                                b'\xca\xfe\xba\xbf', b'\xbf\xba\xfe\xca')):
-        failures.append('runtime_unresolved')
-        runtime = None
-    if Path(selected[0]).name in ('sh', 'bash'):
-        operands = selected[1:]
-        while operands and operands[0].startswith('-'):
-            flag = operands.pop(0)
-            if flag == '--': break
-            if flag not in ('--noprofile', '--norc') and not (flag.startswith('-') and
-                    len(flag) > 1 and set(flag[1:]) <= set('euxvfn')):
-                failures.append('runtime_unresolved')
-                break
-        if operands and not failures:
-            bind_script(operands[0])
-    kind = 'python' if runtime and Path(runtime).name.startswith('python') else 'native'
-    return runtime, kind, scripts, interpreters, failures
-
-
-def suite_environment_public(result: dict) -> dict:
-    """Only reason codes and digests cross the verifier boundary; native records stay private."""
-    return {key: result[key] for key in ('schema_version', 'status', 'launch_allowed', 'is_suite_sample',
-                                         'reason_codes', 'binding_sha256', 'proof_sha256', 'reused_refusal')}
-
-
-def suite_environment_preflight(command: list[str], *, arm_root: Path, arm_revision: str,
-                                config_identity: str, output_root: Path, timeout_s: float,
-                                environment: dict[str, str] | None = None,
-                                required_imports: list[str] | None = None,
-                                cache_paths: list[Path] | None = None, previous: dict | None = None) -> dict:
-    """Bounded setup only, under the actual launch identity; never run the suite or uv sync."""
-    import os
-    import shutil
-    import shlex
-    import stat
-    import math
-    env = dict(os.environ if environment is None else environment)
-    if not command or any(not isinstance(item, str) or not item for item in command):
-        raise ValueError('setup requires an exact non-empty argv')
-    if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
-        raise ValueError('setup uses the existing positive configured helper timeout')
-    arm_root, output_root = Path(arm_root).resolve(), Path(output_root).resolve()
-    selected = list(command)
-    launcher = _suite_executable(selected[0], arm_root, env)
-    reasons = []
-    if os.name != 'posix':
-        reasons.append('platform_capability_unavailable')
-    if not isinstance(arm_revision, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', arm_revision):
-        reasons.append('arm_revision_unavailable')
-    if launcher is None:
-        reasons.append('executable_unavailable')
-    # A simple shell wrapper preserves its actual child argv; shell expressions are unavailable.
-    if Path(selected[0]).name in ('sh', 'bash') and len(selected) == 3 and selected[1] == '-c':
-        expression = selected[2]
-        try:
-            lexer = shlex.shlex(expression, posix=True, punctuation_chars=';&|<>()')
-            lexer.whitespace_split = True
-            lexer.commenters = ''
-            tokens = list(lexer)
-            selected = shlex.split(expression)
-        except ValueError:
-            selected, tokens = [], []
-        if (not selected or any(token and set(token) <= set(';&|<>()') for token in tokens)
-                or any(character in expression for character in ('$','`','\n'))):
-            selected = []
-            reasons.append('runtime_unresolved')
-    executable = _suite_executable(selected[0], arm_root, env) if selected else None
-    if selected and executable is None:
-        reasons.append('executable_unavailable')
-    caches = [Path(path).resolve() for path in (cache_paths or [])]
-    runtime = executable
-    runtime_kind, scripts, interpreters = 'python', [], []
-    imports = list(required_imports or [])
-    if selected and Path(selected[0]).name == 'uv':
-        # --with can build an ephemeral environment. A read-only setup check must not invoke it.
-        if env.get('UV_CACHE_DIR'):
-            caches.append(Path(env['UV_CACHE_DIR']).resolve())
-        uv_flags = selected[2:]
-        supported_flags = {'--active', '--no-sync', '--offline', '--no-project'}
-        unknown_flags = any(item.startswith('-') and item not in supported_flags for item in uv_flags[:next((i for i,v in enumerate(uv_flags) if not v.startswith('-')), len(uv_flags))])
-        if (len(selected) < 2 or selected[1] != 'run' or unknown_flags or '--no-sync' not in selected or '--with' in selected or '--with-requirements' in selected
-                or not env.get('VIRTUAL_ENV') or '--active' not in selected):
-            reasons.append('uv_runtime_unresolved')
-            runtime = None
-        else:
-            runtime_path = Path(env['VIRTUAL_ENV']) / 'bin/python'
-            runtime = str(runtime_path) if runtime_path.is_file() else None
-            if not runtime:
-                reasons.append('runtime_unavailable')
-        imports = imports or ['fastapi', 'httpx', 'playwright', 'pytest', 'uvicorn', 'xdist', 'yaml']
-    elif runtime and not Path(runtime).name.startswith('python'):
-        try:
-            runtime, runtime_kind, scripts, interpreters, runtime_failures = _suite_native_runtime(executable, selected, arm_root, env)
-            reasons.extend(runtime_failures)
-        except OSError:
-            runtime, runtime_kind = None, 'native'
-            reasons.append('runtime_unavailable')
-    if selected and (Path(selected[0]).name == 'pytest' or any(selected[index:index + 2] == ['-m', 'pytest'] for index in range(len(selected)))):
-        imports = sorted(set(imports + ['pytest'] + (['xdist'] if any(item == '-n' or item.startswith('-n') and item[2:] in {'auto', 'logical', '2', '3', '4'} for item in selected) else [])))
-    if runtime_kind == 'native':
-        imports = []
-    if runtime and not os.access(runtime, os.X_OK):
-        reasons.append('runtime_unavailable')
-    if any(not isinstance(name, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) for name in imports):
-        raise ValueError('setup imports must be explicit top-level runtime modules')
-    def path_identity(path):
-        try:
-            info = Path(path).stat()
-            return {'path_sha256': hashlib.sha256(str(path).encode()).hexdigest(), 'mode': stat.S_IMODE(info.st_mode),
-                    'uid': info.st_uid, 'gid': info.st_gid, 'device': info.st_dev, 'inode': info.st_ino,
-                    'read': os.access(path, os.R_OK), 'write': os.access(path, os.W_OK), 'search': os.access(path, os.X_OK)}
-        except OSError:
-            return {'path_sha256': hashlib.sha256(str(path).encode()).hexdigest(), 'missing': True}
-    for cache in caches:
-        identity = path_identity(cache)
-        if (not cache.is_dir() or not all(identity.get(key) for key in ('read', 'write', 'search'))
-                or not identity.get('mode', 0) & 0o444 or not identity.get('mode', 0) & 0o222 or not identity.get('mode', 0) & 0o111):
-            reasons.insert(0, 'cache_access')
-        if runtime_kind == 'native':
-            try:
-                with os.scandir(cache) as entries:
-                    next(entries, None)
-            except OSError:
-                reasons.insert(0, 'cache_access')
-    if (not output_root.is_dir() or runtime_kind == 'native' and
-            (not path_identity(output_root).get('mode', 0) & 0o222 or not os.access(output_root, os.W_OK | os.X_OK))):
-        reasons.append('output_access')
-    runtime_sha = None
-    if runtime:
-        try:
-            runtime_sha = hashlib.sha256(Path(runtime).read_bytes()).hexdigest()
-        except OSError:
-            reasons.append('runtime_unavailable')
-    relevant = {key: value for key, value in env.items() if key.startswith(('UV_', 'PYTHON', 'PYTEST_')) or key in
-                ('PATH', 'VIRTUAL_ENV', 'TMPDIR', 'TEMP', 'TMP', 'HOME', 'LANG', 'LC_ALL')}
-    if runtime_kind == 'native':
-        relevant = env
-    probe = _SUITE_NATIVE_ENVIRONMENT_PROBE if runtime_kind == 'native' else _SUITE_ENVIRONMENT_PROBE
-    probe_runtime = runtime
-    if runtime_kind == 'native' and (not runtime or Path(runtime).name not in ('sh', 'bash')):
-        probe_runtime = _suite_executable('/bin/sh', arm_root, env)
-    if runtime_kind == 'native' and not probe_runtime:
-        reasons.append('probe_launch_unavailable')
-    def identity_sha(path, failure):
-        if path is None:
-            return None
-        try:
-            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-        except OSError:
-            reasons.append(failure)
-            return None
-    launcher_sha = identity_sha(launcher, 'runtime_unavailable')
-    probe_runtime_sha = identity_sha(probe_runtime, 'probe_launch_unavailable')
-    binding = {'arm_revision': arm_revision, 'arm_root_sha256': hashlib.sha256(str(arm_root).encode()).hexdigest(),
-               'command_sha256': hashlib.sha256(json.dumps(command).encode()).hexdigest(), 'config_identity': config_identity,
-               'environment_sha256': hashlib.sha256(json.dumps(relevant, sort_keys=True).encode()).hexdigest(),
-               'runtime_sha256': runtime_sha, 'runtime_path_sha256': hashlib.sha256(str(runtime).encode()).hexdigest(),
-               'launcher_sha256': launcher_sha,
-               'caches': [path_identity(path) for path in caches], 'output': path_identity(output_root),
-               'imports': imports, 'probe_sha256': hashlib.sha256(probe.encode()).hexdigest(), 'timeout_s': timeout_s,
-               'runtime_kind': runtime_kind, 'scripts': scripts, 'interpreters': interpreters,
-               'probe_runtime_sha256': probe_runtime_sha}
-    key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
-    if (isinstance(previous, dict) and previous.get('binding_sha256') == key
-            and previous.get('launch_allowed') is False and previous.get('status') == 'unavailable'):
-        return {**previous, 'reused_refusal': True}
-    import time
-    import uuid
-    started = datetime.now(timezone.utc).isoformat()
-    moment = time.monotonic()
-    native = {'invocation_identity': uuid.uuid4().hex, 'started_at': started,
-              'exit_code': None, 'timed_out': False, 'launched': False}
-    observed = {}
-    stdout, stderr = '', ''
-    if not reasons and runtime:
-        try:
-            probe_env = {**env, 'PYTHONDONTWRITEBYTECODE': '1'}
-            native['launched'] = True
-            import signal
-            probe_argv = [runtime, '-I', '-B', '-c', probe]
-            if runtime_kind == 'native':
-                probe_argv = [probe_runtime, '-c', probe, 'nightshift-setup', str(output_root),
-                              '.nightshift-setup-' + native['invocation_identity'], *[str(path) for path in caches]]
-            process = subprocess.Popen(probe_argv, cwd=arm_root, env=probe_env,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-            native['process_group_id'] = process.pid
-            try:
-                stdout, stderr = process.communicate(json.dumps({'imports': imports, 'caches': [str(path) for path in caches],
-                                                    'output': str(output_root)}), timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                native['timed_out'] = True
-                os.killpg(process.pid, signal.SIGKILL)
-                stdout, stderr = process.communicate()
-                reasons.append('probe_timeout')
-            native['exit_code'] = process.returncode
-            try:
-                observed = json.loads(stdout)
-                reasons.extend(observed['failures'])
-                if selected and Path(selected[0]).name == 'uv' and Path(observed.get('prefix', '')).resolve() != Path(env['VIRTUAL_ENV']).resolve():
-                    reasons.append('runtime_binding_mismatch')
-            except (ValueError, KeyError, TypeError):
-                if not native['timed_out']:
-                    reasons.append('probe_result_unavailable')
-            if process.returncode and not reasons:
-                reasons.append('probe_failed')
-        except subprocess.TimeoutExpired as error:
-            native['timed_out'] = True
-            stdout = error.stdout.decode(errors='replace') if isinstance(error.stdout, bytes) else error.stdout or ''
-            stderr = error.stderr.decode(errors='replace') if isinstance(error.stderr, bytes) else error.stderr or ''
-            reasons.append('probe_timeout')
-        except OSError:
-            reasons.append('probe_launch_unavailable')
-    elif not reasons:
-        reasons.append('runtime_unresolved')
-    native.update(ended_at=datetime.now(timezone.utc).isoformat(), duration_s=round(time.monotonic() - moment, 6))
-    native.update(stdout_sha256=hashlib.sha256(stdout.encode()).hexdigest(), stderr_sha256=hashlib.sha256(stderr.encode()).hexdigest())
-    result = {'schema_version': 1, 'status': 'unavailable' if reasons else 'pass', 'launch_allowed': not reasons,
-              'is_suite_sample': False, 'reason_codes': sorted(set(reasons)), 'binding_sha256': key,
-              'binding': binding, 'native': native, 'reused_refusal': False,
-              'dependency_runtime_sha256': hashlib.sha256(json.dumps(observed, sort_keys=True).encode()).hexdigest(),
-              'native_stdout': stdout, 'native_stderr': stderr}
-    result['proof_sha256'] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
-    return result

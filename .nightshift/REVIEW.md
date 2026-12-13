@@ -14,6 +14,54 @@ Post-implementation review produces or consumes `.nightshift/reports/<spec-id>/v
 
 Every issue must include evidence and a concrete recommendation. Heuristic review must be labelled as heuristic; deterministic tests, drift checks, and validators remain the primary proof.
 
+### Stable finding identities and dispositions
+
+Give every new review issue a stable `finding_id`. Every new persona issue
+requires a supplied nonempty `finding_class`; `unclassified` is invalid there.
+Verifier issues may still record `unclassified` when no class is supplied, and
+historical rows retain what they actually recorded. Keep the same ID
+when the same finding returns in a later round. Never synthesize identity from a
+changed summary, silently drop an unclassified finding, or use a new head to hide
+an unanswered finding. Existing severity, evidence and rationale/follow-up rules
+above remain binding; a disposition alone is not a passing verdict or a fix.
+
+The controller records the report through
+`verification_report.py findings --ledger metrics/findings-ledger.jsonl record-review`.
+Supply `--report`, `--spec`, the actual candidate `--head`, positive `--round`,
+`--source` (`verifier` or `persona:<name>`), the recorded `--source-identity`,
+controller `--actor`, and literal round `--result` (`pass|fail|invalid|dispute`).
+This imports each explicitly identified finding as `open` and records the round;
+it never invents IDs, classifications, dispositions or parent acceptance. Identical
+replays do not append again. Invalid later rows refuse the import before any
+schema-error prefix is appended. OS crash/torn-write recovery is separate.
+
+After answering a finding, append a new record using the same module's
+`append --record` command. Preserve its ID, source/raiser, spec and relevant
+head/round, provide the supplied class and severity, and choose one of
+`fixed|wrong|intentional|immaterial|open`. The disposition actor must differ from
+the recorded raiser, including normalized case/space aliases. The reviewer raises
+the finding; its controller records the initial open snapshot. Do not edit old
+rows or downgrade severity to escape the gate. Retain rationale/follow-up in the
+review evidence rather than copying prose into metrics.
+
+New terminal decisions/checkpoints and terminal metrics publication require all
+CRITICAL/WARNING findings to have non-open dispositions; SUGGESTION may remain
+open. Required findings in the current verification report must also be represented
+in the ledger at equal-or-higher severity, so omitting an import cannot hide them.
+Legacy required report findings without IDs need explicit IDs and recording.
+The owner holds the ledger lock through the actual SQLite or metrics write.
+Terminal trailer assembly checks before staging, without holding that lock over
+Git's post-commit metrics hook. Already recorded decisions replay immutably;
+later observations do not rewrite the old choice or authorize a new one.
+
+Use the module's `report` command for latest-finding precision, explicit open/
+unclassified counts and recorded verifier/per-persona rounds-to-pass. Missing
+denominators and incomplete round histories are unknown. Record owner-signoff,
+escalation and post-Done-reopen observations with distinct stable event IDs;
+reopen observations require a retained `prior_done_ref` and grant no lifecycle
+authority. Counts describe recorded events, not inferred human activity. No
+historical backfill, risk-tier change or automatic source-fix proposal is implied.
+
 ---
 
 ## The 6 Personas
@@ -315,8 +363,12 @@ click multiple times. Consider adding a spinner or "submitting..." text.
 1. Each persona reads the **actual code diff**
 2. Persona checks: does the code violate standards? Are there gaps?
 3. Persona produces feedback (blocking/warning/note)
-4. If any **blocking** issue: agent fixes code, re-validates, re-reviews
-5. Continue until all personas approve or have only non-blocking notes
+4. Record each persona round through the controller below. Only its `patch`
+   action authorizes another patch/re-validation round; after two failures it
+   returns the existing fresh-specialist rethink route before round3.
+5. All personas need full final clearance; diff-only intermediate observations
+   cannot approve the change. Other structural and independent verifier gates
+   remain unchanged.
 
 ---
 
@@ -375,3 +427,93 @@ In `config.yaml`, you can:
 ---
 
 > Each persona is independent. None has authority over another. They all must approve (or raise only non-blocking notes) before the loop proceeds.
+
+### Newly proposed blocking oracles
+
+Before adding a delivery blocker, map the assertion to the actual R/AC source
+text, state its observation boundary and justify why that contract requires it.
+Record `oracle_claims` and `oracle_reviews` with `spec_file` in the existing
+`ac_review` proposal/verdict. `review()` labels a refused mapping
+`proposed_change`; `validate()` and its CLI reject it. Launch admission consumes
+the same validation when these claims are supplied.
+
+A claim records `id`, `requirement_ids`, exact normalized `requirement_quotes`,
+`boundary`, `assertion`, `justification`, `proposer_run_id`, and `evidence`
+(`path`, `sha256`, `boundary`). Paths are relative to the install. Boundaries are
+`native_role`, `metadata`, `visible_state`, `direct_action`, and
+`command_dispatch`. Evidence must observe the claimed boundary: metadata alone
+cannot establish visible rendering or actual command dispatch. A visible control
+does not imply an `AXButton` native-role requirement.
+
+An independent review records `claim_id`, `claim_sha256` (SHA256 of sorted-key,
+compact JSON), `reviewer_run_id`, `verdict: approve`, `requirement_analysis` and
+`boundary_analysis`. The reviewer must inspect the actual requirement and
+observation sources and explain entailment. Source/hash binding and nonempty
+analysis fields establish auditability, not semantic correctness; independent
+source review remains required. Unsupported strengthening remains a proposed
+contract change until removed or explicitly authorized. Preserve legitimate
+failures and required tests.
+
+
+## Source-bound persona convergence (SPEC-NS-KIT-287)
+
+Post-implementation persona review uses the existing finding ledger through:
+
+```bash
+python3 .nightshift/persona_review.py --repo <worker-checkout> \
+  --ledger .nightshift/metrics/findings-ledger.jsonl --report <private-report.json> \
+  --spec <ID> --run-id <actual-run> --baseline <base-sha> --head <reviewed-sha> \
+  --persona quality --source-identity <reviewer-id> --actor <controller-id> \
+  --round 1 --review-mode full
+```
+
+Checkpoint the reviewed implementation under the normal Git policy first; this
+helper reads immutable objects, so uncommitted edits cannot be claimed to belong
+to the reviewed SHA. It never stages/commits or changes lifecycle itself. The
+report is `{spec_id,final_assessment,issues}`. Each issue supplies `finding_id`,
+`finding_class`, `severity` and `location:{path,line}`. Source digests are derived
+from that exact commit. Controller identity must differ from the raiser. Labels
+and digests bind custody/equality; they do not authenticate a process or reviewer.
+
+An unchanged earlier persona/class/location with the same containing blob is
+suppressed and counted, while its original open finding remains open. Any change
+to that blob conservatively permits review again. A changed summary/new head does
+not erase unanswered findings. Replays must match the same request exactly.
+
+For a fix, pass `--fixes <private-fixes.json>` with a list of
+`{finding_class,review_head,instances}`. `instances` must equal the controller's
+complete `capture_class_instances` inventory for that old review head: each entry
+holds `path,line,column,code_sha256,instance_digest`. The current head must contain
+no remaining occurrences. Neither a worker count nor a Boolean `all_fixed` is
+accepted. All required findings retain the existing disposition/terminal rules.
+
+The rules are project-owned `review.finding_class_rules` in committed main
+(default branch `main`, configurable by `--main-branch`), never report-supplied
+patterns or dirty/candidate config. Each rule is `{literal: <nonempty text>}`.
+Unknown classes or rules that cannot demonstrate the claimed instances cannot
+claim complete fixing: define a sufficient reproducible rule before clearing.
+This is deterministic coverage of the declared literal, not a general semantic
+proof of every possible instance of an arbitrary class. Bounds:256 changed
+regular UTF-8 paths,4096 instances,2MiB per blob and8MiB aggregate. Unavailable,
+symlinked/binary or over-budget source refuses rather than claiming completeness.
+
+After round2 without clearance, the returned rethink brief routes through the
+existing `FRESH_SPECIALIST` route and preserves work. It does not reset an
+independent verifier allowance or authorize repeated specialist dispatches; the
+parent's existing keyed effects/budget own that execution. The greater-than5
+stall remains a backstop. Only intermediate rounds after round1 may be diff-only.
+A clean diff observation returns `full_clearance`; the final full observation
+must use that same head/logical round and can still discover blocking findings.
+
+The ledger's `persona_round` event records mode/result/action, suppression count,
+source hashes, coverage/request digests and actual run identity. Only
+`full/pass/accept` supplies `persona_rounds_to_pass`, keyed per persona/run and
+separate from verifier rounds. New Done publication requires full persona
+clearance; blocked/closed/superseded outcomes keep their existing reason/finding
+requirements. Historical rows and terminal choices are not rewritten.
+
+The independent verifier never accepts diff-only review. Its shared API/CLI/pair
+preparation guard rejects every mode except `full` with
+`persona_verifier_diff_only_refused` before source/native preparation. Persona
+convergence never removes an independent verifier, red proof, evidence, scope,
+integrity or fresh-main gate.

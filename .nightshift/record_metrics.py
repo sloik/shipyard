@@ -63,6 +63,7 @@ except ImportError:  # pragma: no cover - environment guard
     sys.exit(2)
 
 import spec_id as spec_id_grammar
+import findings_ledger
 from loop_events import PHASE_IDS, PHASE_MEASUREMENT_STATES, load_events
 from token_usage import apply_token_measurements, derive_token_measurements
 
@@ -116,7 +117,7 @@ BLOCKER_SCOPE_ENUM = {"none", "in_scope", "out_of_scope", "mixed", "unknown"}
 # was unavailable at the install (R9) -- distinct from `absent` because it
 # still reflects a real terminal commit's trailer, just one that could not run
 # the check rather than one written before the check existed.
-SCOPE_CHECK_ENUM = {"clean", "amended", "violated", "not_run", "absent"}
+SCOPE_CHECK_ENUM = {"clean", "amended", "violated", "refused", "not_run", "absent"}  # refused: BUG-NS-KIT-328
 ORDINARY_WAIT_CATEGORY_ENUM = {"test_runtime", "api_runtime"}
 MISSING_CAPABILITY_ENUM = {"browser_runtime", "api_runtime", "test_runtime"}
 
@@ -214,11 +215,7 @@ WEIGHTS = {
 }
 
 
-def _parse_timestamp(value: str) -> datetime | None:
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except (AttributeError, ValueError):
-        return None
+from nightshift_verification.native_timing import _parse_timestamp as _parse_timestamp
 
 
 def derive_phase_measurements(events, run_id: str, spec_id: str) -> dict:
@@ -555,139 +552,30 @@ def build_metrics(args, git: dict, cfg: dict) -> dict:
 # phases; this block follows the same rule).
 # ---------------------------------------------------------------------------
 
-REDISPATCH_REASON_ENUM = {
-    "defect_fail", "unauditable_verdict", "contamination", "surface_env_gap",
-    "stale_head", "budget_expiry", "other",
-}
-DISPATCH_OUTCOME_ENUM = {"pass", "fail", "no_verdict", "rejected", "other"}
-STAGE_ENUM = (
-    "worker_implementation", "surface_preparation", "verifier", "post_verdict_gates",
-    "post_verdict_scope", "post_verdict_terminal_integrity", "post_verdict_fresh_main",
-    "merge_cleanup", "coordination_gate_wait", "cleanup_diagnostic",
-)
-IOS_PHASE_KEYS = ("simulator_create_s", "simulator_boot_s", "build_for_testing_s", "test_execution_s")
-UNAVAILABLE = "unavailable"
-_ARM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+from nightshift_verification.native_timing import REDISPATCH_REASON_ENUM as REDISPATCH_REASON_ENUM
+from nightshift_verification.native_timing import DISPATCH_OUTCOME_ENUM as DISPATCH_OUTCOME_ENUM
+from nightshift_verification.native_timing import STAGE_ENUM as STAGE_ENUM
+from nightshift_verification.native_timing import IOS_PHASE_KEYS as IOS_PHASE_KEYS
+from nightshift_verification.native_timing import UNAVAILABLE as UNAVAILABLE
+from nightshift_verification.native_timing import _ARM_RE as _ARM_RE
 TRAILER_DISPATCH = "Nightshift-Verifier-Dispatch"
 TRAILER_STAGE = "Nightshift-Stage-Timing"
 TRAILER_VERIFIER_S = "Nightshift-Verification-Duration-S"
 
 
-def timing_sidecar_path(metrics_dir: Path, spec_id: str) -> Path:
-    return metrics_dir / f"{spec_id}.verification.json"
+from nightshift_verification.native_timing import timing_sidecar_path as timing_sidecar_path
 
 
-def _num_or_unavailable(payload: dict, key: str, *, integer: bool = False, field: str = "") -> object:
-    value = payload.get(key, UNAVAILABLE)
-    if value is None or value == UNAVAILABLE:
-        return UNAVAILABLE
-    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
-    if ok and integer and int(value) != value:
-        ok = False
-    if not ok:
-        raise ValueError(f"{field or key} must be a non-negative {'integer' if integer else 'number'} or 'unavailable'")
-    return int(value) if integer else (round(float(value), 3) if isinstance(value, float) else value)
+from nightshift_verification.native_timing import _num_or_unavailable as _num_or_unavailable
 
 
-def validate_timing_record(kind: str, payload: dict) -> dict:
-    """Validate and normalise one dispatch/stage/sample record; raise ValueError."""
-    if not isinstance(payload, dict):
-        raise ValueError(f"{kind} record must be an object")
-    if kind == "dispatch":
-        number = payload.get("dispatch")
-        if not isinstance(number, int) or isinstance(number, bool) or number < 1:
-            raise ValueError("dispatch must be an integer >= 1")
-        start, end = _parse_timestamp(payload.get("started_at")), _parse_timestamp(payload.get("ended_at"))
-        if start is None:
-            raise ValueError("started_at must be an ISO-8601 timestamp")
-        if end is None or end < start:
-            raise ValueError("ended_at must be an ISO-8601 timestamp not before started_at")
-        outcome = payload.get("outcome")
-        if outcome not in DISPATCH_OUTCOME_ENUM:
-            raise ValueError(f"outcome must be one of {sorted(DISPATCH_OUTCOME_ENUM)}")
-        reason = payload.get("redispatch_reason")
-        if number == 1 and reason is not None:
-            raise ValueError("redispatch_reason must be null for dispatch 1")
-        if number > 1 and reason not in REDISPATCH_REASON_ENUM:
-            raise ValueError(
-                f"redispatch_reason must be one of {sorted(REDISPATCH_REASON_ENUM)} for dispatch {number}"
-            )
-        return {
-            "dispatch": number, "started_at": payload["started_at"], "ended_at": payload["ended_at"],
-            "duration_s": round((end - start).total_seconds(), 3),
-            "outcome": outcome, "redispatch_reason": reason,
-        }
-    if kind == "stage":
-        stage = payload.get("stage")
-        if stage not in STAGE_ENUM:
-            raise ValueError(f"stage must be one of {list(STAGE_ENUM)}")
-        return {"stage": stage, "seconds": _num_or_unavailable(payload, "seconds", field="seconds")}
-    if kind == "sample":
-        number = payload.get("sample")
-        if not isinstance(number, int) or isinstance(number, bool) or number < 1:
-            raise ValueError("sample must be an integer >= 1")
-        suite, arm = payload.get("suite"), payload.get("arm")
-        if not isinstance(suite, str) or not _ARM_RE.fullmatch(suite):
-            raise ValueError("suite must be a short identifier")
-        if not isinstance(arm, str) or not _ARM_RE.fullmatch(arm):
-            raise ValueError("arm must be a short identifier")
-        wall = _num_or_unavailable(payload, "wall_s", field="wall_s")
-        record = {
-            "suite": suite, "arm": arm, "sample": number, "wall_s": wall,
-            "executed_tests": _num_or_unavailable(payload, "executed_tests", integer=True),
-            "skipped_tests": _num_or_unavailable(payload, "skipped_tests", integer=True),
-            "load_start": _num_or_unavailable(payload, "load_start"),
-            "load_end": _num_or_unavailable(payload, "load_end"),
-        }
-        if payload.get("ios_phases") is not None:
-            ios = payload["ios_phases"]
-            if not isinstance(ios, dict) or set(ios) - set(IOS_PHASE_KEYS):
-                raise ValueError(f"ios_phases keys must be within {list(IOS_PHASE_KEYS)}")
-            record["ios_phases"] = {k: _num_or_unavailable(ios, k, field=k) for k in IOS_PHASE_KEYS}
-        return record
-    raise ValueError(f"unknown timing record kind {kind!r}")
+from nightshift_verification.native_timing import validate_timing_record as validate_timing_record
 
 
-def load_timing_sidecar(path: Path) -> dict:
-    """Read a sidecar; absent or unreadable yields an empty (uninstrumented) record."""
-    empty = {"schema_version": 1, "dispatches": [], "stages": {}, "samples": []}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return empty
-    if not isinstance(data, dict):
-        return empty
-    return {
-        "schema_version": 1,
-        "dispatches": [d for d in data.get("dispatches", []) if isinstance(d, dict)],
-        "stages": data.get("stages") if isinstance(data.get("stages"), dict) else {},
-        "samples": [s for s in data.get("samples", []) if isinstance(s, dict)],
-    }
+from nightshift_verification.native_timing import load_timing_sidecar as load_timing_sidecar
 
 
-def append_timing_record(metrics_dir: Path, spec_id: str, kind: str, payload: dict) -> Path:
-    """Validate then upsert one record into the spec's sidecar (atomic, locked)."""
-    record = validate_timing_record(kind, payload)
-    path = timing_sidecar_path(metrics_dir, spec_id)
-    with metrics_write_lock(metrics_dir):
-        data = load_timing_sidecar(path)
-        if kind == "dispatch":
-            data["dispatches"] = sorted(
-                [d for d in data["dispatches"] if d.get("dispatch") != record["dispatch"]] + [record],
-                key=lambda d: d["dispatch"],
-            )
-        elif kind == "stage":
-            data["stages"][record["stage"]] = record["seconds"]
-        else:
-            key = (record["suite"], record["arm"], record["sample"])
-            data["samples"] = [
-                s for s in data["samples"] if (s.get("suite"), s.get("arm"), s.get("sample")) != key
-            ] + [record]
-        data["spec_id"] = spec_id
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    return path
+from nightshift_verification.native_timing import append_timing_record as append_timing_record
 
 
 def render_timing_trailers(timing: dict) -> list[str]:
@@ -702,8 +590,9 @@ def render_timing_trailers(timing: dict) -> list[str]:
         if stage in timing.get("stages", {}):
             lines.append(f"{TRAILER_STAGE}: {stage}={timing['stages'][stage]}")
     if timing.get("dispatches"):
-        total = round(sum(d["duration_s"] for d in timing["dispatches"]), 3)
-        lines.append(f"{TRAILER_VERIFIER_S}: {total:g}")
+        from timing_observations import interval_union
+        total = interval_union(timing["dispatches"])
+        lines.append(f"{TRAILER_VERIFIER_S}: {total:g}" if type(total) in {int, float} else f"{TRAILER_VERIFIER_S}: {total}")
     return lines
 
 
@@ -760,11 +649,15 @@ def apply_verification_instrumentation(metrics: dict, timing: dict, project: str
         return
     block: dict = {"dispatch_count": len(dispatches), "dispatches": dispatches}
     if dispatches:
-        total = round(sum(d["duration_s"] for d in dispatches), 3)
+        from timing_observations import interval_union
+        total = interval_union(dispatches)
         block["duration_s"] = total
-        block["measurement_state"] = "measured"
+        block["measurement_state"] = "measured" if total != UNAVAILABLE else UNAVAILABLE
+        block["measurement_method"] = "derived" if total != UNAVAILABLE else UNAVAILABLE
         cv = metrics["phases"]["completion_verification"]
-        cv["duration_s"], cv["measurement_state"] = total, "measured"
+        if cv.get('measurement_state') in {None, 'unavailable'} and cv.get('duration_s') in {None, 0, UNAVAILABLE} and total != UNAVAILABLE:
+            cv.update(duration_s=total, measurement_state='measured', measurement_method='derived',
+                      measurement_sources=[{'dispatch': row['dispatch']} for row in dispatches])
     else:
         block["duration_s"], block["measurement_state"] = UNAVAILABLE, UNAVAILABLE
     block["stages"] = {stage: stages.get(stage, UNAVAILABLE) for stage in STAGE_ENUM}
@@ -780,11 +673,14 @@ def main_record_timing(argv) -> int:
     p = argparse.ArgumentParser(description="Record one verification timing record (SPEC-NS-KIT-002-001).")
     p.add_argument("--record-timing", required=True, choices=["dispatch", "stage", "sample"])
     p.add_argument("--timing-json", required=True)
+    p.add_argument("--run-id", default="")
     p.add_argument("--spec-id", required=True)
     p.add_argument("--metrics-dir", default=".nightshift/metrics")
     args = p.parse_args(argv)
     try:
         payload = json.loads(args.timing_json)
+        if args.run_id:
+            payload["run_id"] = args.run_id
         path = append_timing_record(Path(args.metrics_dir), args.spec_id, args.record_timing, payload)
     except (ValueError, OSError, TimeoutError) as exc:
         print(f"Error: cannot record {args.record_timing} timing: {exc}", file=sys.stderr)
@@ -798,9 +694,12 @@ def main_render_timing_trailers(argv) -> int:
     p.add_argument("--render-timing-trailers", action="store_true")
     p.add_argument("--spec-id", required=True)
     p.add_argument("--metrics-dir", default=".nightshift/metrics")
+    p.add_argument("--run-id", default=None)
     args = p.parse_args(argv)
+    from timing_observations import infer_run_id
+    run_id = args.run_id or infer_run_id(Path(args.metrics_dir).parent, args.spec_id)
     for line in render_timing_trailers(
-        load_timing_sidecar(timing_sidecar_path(Path(args.metrics_dir), args.spec_id))
+        load_timing_sidecar(timing_sidecar_path(Path(args.metrics_dir), args.spec_id), run_id=run_id)
     ):
         print(line)
     return 0
@@ -809,6 +708,8 @@ def main_render_timing_trailers(argv) -> int:
 # BUG-NS-KIT-139: the terminal lifecycle trailer block is built here, never hand-written.
 # The names mirror REQUIRED_LIFECYCLE_TRAILERS in hooks/commit-msg (a test pins them equal).
 TERMINAL_LIFECYCLE_TRAILERS = (
+    "Nightshift-Evidence-Schema",
+    "Nightshift-Evidence-Attested",
     "Nightshift-Evidence-Report",
     "Nightshift-Evidence-Tests",
     "Nightshift-Evidence-Code",
@@ -822,6 +723,70 @@ TERMINAL_LIFECYCLE_TRAILERS = (
     "Nightshift-Resolution-Kind",
 )
 _VERDICT_VERIFIER_VALUES = ("pass", "fail", "disputes_premise")
+TERMINAL_EVIDENCE_SCHEMA = 'attested-v1'
+
+
+def verdict_attested_acs(data) -> str:
+    """Derive the disclosure from verdict rows, never from a CLI override.
+
+    This does not validate clause approval or independent pass semantics; those
+    belong to the parent verdict gate. Malformed claims cannot become `none`.
+    Older verdicts without clause metadata disclose no attested clauses.
+    """
+    if not isinstance(data, dict):
+        raise ValueError('attestation_declaration_invalid: verdict object required')
+    rows = data.get('acs', [])
+    if not isinstance(rows, list):
+        raise ValueError('attestation_declaration_invalid: verdict AC rows must be a list')
+    claimed = []
+    identifiers = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError('attestation_declaration_invalid: malformed verdict AC row')
+        clauses = row.get('attested_clauses', [])
+        if (not isinstance(clauses, list) or any(not isinstance(clause, str) or not clause.strip()
+                or '\x00' in clause for clause in clauses) or len(set(clauses)) != len(clauses)):
+            raise ValueError('attestation_declaration_invalid: malformed attested clauses')
+        identifiers.append(row.get('id'))
+        if clauses:
+            claimed.append(row.get('id'))
+    if not claimed:
+        return 'none'
+    if (any(not isinstance(ac, str) or not re.fullmatch(r'AC[0-9]+', ac) for ac in identifiers)
+            or len(set(identifiers)) != len(identifiers)):
+        raise ValueError('attestation_declaration_invalid: attested verdict AC identities must be unique')
+    return ','.join(sorted(claimed, key=lambda ac: (int(ac[2:]), ac)))
+
+
+def _unique_terminal_verdict_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('attestation_declaration_invalid: duplicate verdict key')
+        result[key] = value
+    return result
+
+
+def terminal_disclosure_matches(expected: str, message: str) -> bool:
+    """Match the two disclosure fields to the parent-rendered receipt exactly.
+
+    Legacy receipts require both fields absent. A current receipt requires the
+    unique current schema and its exact disclosure; extra lines cannot override
+    or upgrade a retained message contract.
+    """
+    fields = {}
+    for name in ('Nightshift-Evidence-Schema', 'Nightshift-Evidence-Attested'):
+        required = [line for line in expected.splitlines() if line.startswith(name + ':')]
+        actual = [line for line in message.splitlines() if line.startswith(name + ':')]
+        if len(required) > 1 or required != actual:
+            return False
+        fields[name] = required
+    schema, attested = fields.values()
+    if not schema and not attested:
+        return True
+    return (schema == ['Nightshift-Evidence-Schema: ' + TERMINAL_EVIDENCE_SCHEMA]
+        and len(attested) == 1
+        and re.fullmatch(r'Nightshift-Evidence-Attested: (?:none|AC[0-9]+(?:,AC[0-9]+)*)', attested[0]) is not None)
 
 
 def verdict_evidence(data) -> tuple[str, str]:
@@ -864,10 +829,18 @@ def render_terminal_trailers(
     merged_revision: str = "",
     experimental_sample_for: str = "",
     model: str = "",
+    attested: str = "none",
+    evidence_schema: str = TERMINAL_EVIDENCE_SCHEMA,
 ) -> list[str]:
     """Terminal-commit trailer lines in the order the run guides prescribe (one block)."""
+    if not isinstance(attested, str) or not re.fullmatch(r'none|AC[0-9]+(?:,AC[0-9]+)*', attested):
+        raise ValueError('attestation_declaration_invalid: invalid terminal disclosure')
+    if evidence_schema not in (TERMINAL_EVIDENCE_SCHEMA, 'legacy') or (evidence_schema == 'legacy' and attested != 'none'):
+        raise ValueError('attestation_declaration_invalid: unsupported terminal evidence schema')
     optional = lambda key, value: [f"{key}: {value}"] if str(value) != "" else []  # noqa: E731
     return [
+        *([f"Nightshift-Evidence-Schema: {TERMINAL_EVIDENCE_SCHEMA}",
+           f"Nightshift-Evidence-Attested: {attested}"] if evidence_schema != 'legacy' else []),
         f"Nightshift-Evidence-Report: {report}",
         f"Nightshift-Evidence-Tests: {tests}",
         f"Nightshift-Evidence-Code: {code}",
@@ -921,9 +894,29 @@ def _terminal_parser(commit: bool) -> argparse.ArgumentParser:
     p.add_argument("--model", default="")
     p.add_argument("--body-file", default="")
     p.add_argument("--path", action="append", default=[])
+    from timing_observations import wall_argument
+    p.add_argument("--worker-wall-s", default="unavailable", type=wall_argument)
+    p.add_argument("--verifier-wall-s", default="unavailable", type=wall_argument)
+    p.add_argument("--telemetry-path", action="append", default=[], help="install-relative pre-terminal run telemetry")
+    p.add_argument("--install-dir", type=Path)
+    p.add_argument("--run-id", default="")
     p.add_argument("--attribution", action="append", default=[])
     p.add_argument("--repo", default=".")
     return p
+
+
+def _terminal_findings_path(args):
+    """Resolve this explicit repo/spec owner without a caller-supplied opt-out."""
+    from spec_frontmatter import parse_spec_file
+    findings_ledger._spec(args.spec_id)
+    root = Path(args.repo).resolve()
+    matches = []
+    for directory in (root / "specs", root / ".nightshift/specs", root / "canonical/specs"):
+        candidates = {*directory.glob(f"{args.spec_id}.md"), *directory.glob(f"{args.spec_id}-*.md")}
+        matches.extend(path for path in candidates if parse_spec_file(path).frontmatter.get("id") == args.spec_id)
+    if len(matches) > 1:
+        raise ValueError("finding gate: ambiguous terminal spec owner")
+    return matches[0].parent.parent / "metrics" / findings_ledger.FILENAME if matches else None
 
 
 def build_terminal_trailers(args) -> list[str]:
@@ -946,6 +939,12 @@ def build_terminal_trailers(args) -> list[str]:
         raise ValueError("missing required input(s): " + ", ".join(missing))
     if not (args.parent_tool_calls == "unavailable" or args.parent_tool_calls.isdigit()):
         raise ValueError("--parent-tool-calls must be a count or 'unavailable'")
+    finding_path = _terminal_findings_path(args)
+    if finding_path is not None:
+        try:
+            findings_ledger.require_terminal_clear(finding_path, args.spec_id, terminal_status=args.outcome)
+        except OSError as exc:
+            raise ValueError("finding ledger unavailable for terminal trailers") from exc
     if args.resolution_kind == "implementer-assessed-blocked":
         from verifier_feedback import feedback_state_from_dict, implementer_assessment_terminal_evidence
         import hashlib
@@ -970,7 +969,7 @@ def build_terminal_trailers(args) -> list[str]:
     if not args.verdict:
         raise ValueError("missing required input(s): --verdict")
     try:
-        data = json.loads(Path(args.verdict).read_text())
+        data = json.loads(Path(args.verdict).read_text(), object_pairs_hook=_unique_terminal_verdict_object)
     except (OSError, ValueError) as exc:
         raise ValueError(f"cannot read verdict file {args.verdict}: {exc}") from exc
     if not isinstance(data, dict) or data.get("spec_id") != args.spec_id:
@@ -989,6 +988,7 @@ def build_terminal_trailers(args) -> list[str]:
         scope_check=args.scope_check, unblock_rung=args.unblock_rung,
         merged_revision=args.merged_revision,
         experimental_sample_for=args.experimental_sample_for, model=args.model,
+        attested=verdict_attested_acs(data),
     )
 
 
@@ -1003,25 +1003,157 @@ def main_render_terminal_trailers(argv) -> int:
     return 0
 
 
+def prepare_terminal_telemetry(args) -> tuple[list[str], list[str]]:
+    """Freeze observed telemetry before terminal Git mutation; never predict commit time."""
+    from telemetry_state import telemetry_path, terminal_paths, is_run_telemetry, settings
+    from status_store import StatusStore
+    install = args.install_dir
+    if install is None:
+        for raw in args.path:
+            candidate = Path(args.repo).resolve() / raw
+            if candidate.parent.name == "specs" and candidate.suffix == ".md":
+                install = candidate.parent.parent
+                break
+    if install is None:
+        if args.telemetry_path:
+            raise ValueError("--telemetry-path requires --install-dir or an explicit spec path")
+        return list(args.path), []
+    install = Path(install).resolve()
+    args.install_dir = install
+    selected = list(args.telemetry_path)
+    for raw in args.path:
+        path = (Path(args.repo).resolve() / raw).resolve()
+        if path.is_relative_to(install):
+            relative = path.relative_to(install)
+            if settings(install)["telemetry"] == "state-dir" and is_run_telemetry(relative):
+                raise ValueError("state-dir run telemetry must never be staged")
+    trailers = []
+    if args.run_id:
+        trailers.append("Nightshift-Run-ID: " + args.run_id)
+        store = StatusStore.for_specs_dir(install / "specs")
+        for row in store.get_run_history(args.spec_id, args.run_id):
+            trailers.append("Nightshift-Transition: " + json.dumps({
+                "status": row["status"], "at": row["created_at"], "actor":
+                (row.get("payload") or {}).get("actor", row.get("source", "unknown")),
+                "run_id": row.get("run_id"), "checkpoint_id": row["checkpoint_id"]},
+                separators=(",", ":"), sort_keys=True))
+        from loop_events import open_run_log
+        log = open_run_log(install, args.run_id)
+        # This is a preparation boundary, deliberately not a completion event.
+        from timing_observations import observe_lane
+        reported = {field: getattr(args, field, UNAVAILABLE)
+                    for field in ('worker_wall_s', 'verifier_wall_s')
+                    if getattr(args, field, UNAVAILABLE) != UNAVAILABLE}
+        log.emit('lane_timing_recorded', args.spec_id, **observe_lane(install, args.run_id, args.spec_id, **reported))
+        log.emit("terminal_prepared", args.spec_id, outcome=args.outcome)
+        selected.append(str(Path("runs") / args.run_id / "events.jsonl"))
+        close = telemetry_path(install, Path("runs") / args.run_id / "close.json")
+        close.parent.mkdir(parents=True, exist_ok=True)
+        close.write_text(json.dumps({"spec": args.spec_id, "run": args.run_id,
+            "outcome": args.outcome, "terminal_commit": "unknown", "terminal_time": "unknown"},
+            sort_keys=True) + "\n")
+        selected.append(str(Path("runs") / args.run_id / "close.json"))
+    # Fold only this close's generated telemetry. Finding/ledger/report authority
+    # is staged only through the existing explicit --path contract.
+    for path in _metrics_candidate_paths(install / "metrics", f"*_{args.spec_id}.yaml"):
+        if path.is_relative_to(install):
+            selected.append(str(path.relative_to(install)))
+    validation = telemetry_path(install, Path("metrics") / f"{args.spec_id}.validation.json")
+    if validation.is_file():
+        selected.append(str(Path("metrics") / validation.name))
+    if args.run_id:
+        economics = telemetry_path(install, Path("metrics") / "economics" / args.run_id / (args.spec_id + ".json"))
+        if economics.is_file():
+            selected.append(str(Path("metrics") / "economics" / args.run_id / economics.name))
+    timing = timing_sidecar_path(install / "metrics", args.spec_id)
+    if timing.is_file():
+        selected.append(str(Path("metrics") / timing.name))
+        trailers.extend(render_timing_trailers(load_timing_sidecar(timing, run_id=args.run_id or None)))
+    paths = [*args.path, *[str(path) for path in terminal_paths(install, selected)]]
+    return list(dict.fromkeys(paths)), trailers
+
+
+# One authority for terminal CLI outcomes (BUG-NS-KIT-313). Argparse also uses 2.
+# Input/build/telemetry-preparation refusals use 2 before assembly.
+# Assembled disclosure/missing-trailer/staging/Git failures retain 1.
+TERMINAL_EXIT_OK = 0
+TERMINAL_EXIT_FAILURE = 1
+TERMINAL_EXIT_PREASSEMBLY = 2
+
+
+def validate_terminal_body(body: str, subject: str) -> None:
+    """Refuse a repeated subject or a final paragraph shaped as Git trailers.
+
+    The body is prose; generated and attribution trailers belong to the one
+    final block. Folded trailer continuations count as part of that paragraph.
+    """
+    if not body:
+        return
+    if body.splitlines()[0].strip() == subject:
+        raise ValueError("body first line repeats the generated subject")
+    paragraph = re.split(r"\n[ \t]*\n", body)[-1].splitlines()
+    seen = False
+    for line in paragraph:
+        if re.fullmatch(r"[A-Za-z0-9-]+[ \t]*:[ \t]*.*", line):
+            seen = True
+        elif not (seen and line[:1] in {" ", "\t"}):
+            return
+    if seen:
+        raise ValueError("body last paragraph is trailer-shaped; body must not override the generated trailer block")
+
+
 def main_commit_terminal(argv) -> int:
     """Assemble `chore: mark <ID> <outcome>` + body + one trailer block and commit explicit paths."""
     args = _terminal_parser(True).parse_args(argv)
     try:
         if not args.path:
             raise ValueError("missing required input(s): --path")
-        lines = build_terminal_trailers(args)
+        subject = f"chore: mark {args.spec_id} {args.outcome}"
         body = Path(args.body_file).read_text().strip() if args.body_file else ""
+        validate_terminal_body(body, subject)
+        lines = build_terminal_trailers(args)
     except (ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 2
-    message = f"chore: mark {args.spec_id} {args.outcome}\n\n"
+        return TERMINAL_EXIT_PREASSEMBLY
+    message = subject + "\n\n"
     if body:
         message += body + "\n\n"
     message += "\n".join([*lines, *[a.strip() for a in args.attribution if a.strip()]]) + "\n"
+    if not terminal_disclosure_matches('\n'.join(lines), message):
+        print('Error: terminal disclosure is derived; body and attribution must not override it', file=sys.stderr)
+        return TERMINAL_EXIT_FAILURE
     absent = missing_terminal_trailers(message)
     if absent:
         print("Error: assembled message is missing required trailer(s): " + ", ".join(absent), file=sys.stderr)
-        return 1
+        return TERMINAL_EXIT_FAILURE
+    # BUG313 input/body/trailer refusals above retain their original precedence
+    # and exit codes. Qualification is the next gate, before telemetry or staging.
+    try:
+        from nightshift_verification.completion_policy import resolve_completion_spec, require_completion_qualification
+        if args.outcome == 'done':
+            completion_spec = resolve_completion_spec(Path(args.repo), args.spec_id)
+            if completion_spec is not None:
+                # SPEC-NS-KIT-343-002: the Done of a durable formal_only admission of this same
+                # candidate HEAD is accepted; every other refusal is NS-RELEASE-QUALIFICATION as before.
+                require_completion_qualification(completion_spec, args.outcome, formal_only='record')
+        args.path, telemetry_trailers = prepare_terminal_telemetry(args)
+        lines.extend(telemetry_trailers)
+    except (ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return TERMINAL_EXIT_PREASSEMBLY
+    # Rebuild the final block with the genuine observed telemetry, in the same
+    # position as before; attribution can never override a derived disclosure.
+    message = subject + "\n\n"
+    if body:
+        message += body + "\n\n"
+    message += "\n".join([*lines, *[a.strip() for a in args.attribution if a.strip()]]) + "\n"
+    if not terminal_disclosure_matches('\n'.join(lines), message):
+        print('Error: terminal disclosure is derived; body and attribution must not override it', file=sys.stderr)
+        return TERMINAL_EXIT_FAILURE
+    absent = missing_terminal_trailers(message)
+    if absent:
+        print("Error: assembled message is missing required trailer(s): " + ", ".join(absent), file=sys.stderr)
+        return TERMINAL_EXIT_FAILURE
     import tempfile
 
     with tempfile.NamedTemporaryFile("w", suffix=".msg", delete=False) as handle:
@@ -1036,7 +1168,7 @@ def main_commit_terminal(argv) -> int:
         )
         if staged.returncode != 0:
             sys.stderr.write(staged.stderr)
-            return 1
+            return TERMINAL_EXIT_FAILURE
         result = subprocess.run(
             ["git", "-C", args.repo, "commit", "-F", message_path, "--", *args.path],
             capture_output=True, text=True, check=False,
@@ -1046,8 +1178,11 @@ def main_commit_terminal(argv) -> int:
     sys.stdout.write(result.stdout)
     if result.returncode != 0:
         sys.stderr.write(result.stderr)
-        return 1
-    return 0
+        return TERMINAL_EXIT_FAILURE
+    if args.run_id and args.install_dir:
+        from telemetry_state import record_observed_terminal
+        record_observed_terminal(Path(args.repo), args.install_dir, args.spec_id, args.run_id)
+    return TERMINAL_EXIT_OK
 
 
 
@@ -1069,6 +1204,9 @@ def append_failure_ledger(ledger_path: Path, args, now: str, dry_run: bool) -> N
             file=sys.stderr,
         )
         return
+    from telemetry_state import telemetry_path
+    if Path(ledger_path).parent.name == "metrics":
+        ledger_path = telemetry_path(Path(ledger_path).parent.parent, Path("metrics") / Path(ledger_path).name)
     existing = []
     if ledger_path.is_file():
         try:
@@ -1095,31 +1233,28 @@ def next_sequence(metrics_dir: Path, date: str) -> str:
     return f"{max(occupied, default=0) + 1:03d}"
 
 
-@contextmanager
-def metrics_write_lock(metrics_dir: Path):
-    """Serialize all emitters on the directory itself, without a stray lockfile."""
-    metrics_dir.mkdir(parents=True, exist_ok=True)
-    fd = os.open(metrics_dir, os.O_RDONLY)
-    locked = False
-    try:
-        deadline = time.monotonic() + 10
-        while not locked:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("metrics directory writer lock timed out")
-                time.sleep(0.05)
-        yield
-    finally:
-        if locked:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+from nightshift_verification.native_timing import metrics_write_lock as metrics_write_lock
 
 
-def write_new_metrics_row(metrics_dir: Path, date: str, spec_id: str, metrics: dict) -> Path:
+def write_new_metrics_row(metrics_dir: Path, date: str, spec_id: str, metrics: dict, *, output_dir: Path | None = None) -> Path:
     """Publish a new row without ever opening an existing row for writing."""
+    from telemetry_state import resolve_telemetry_directory
+    path = Path(metrics_dir) / findings_ledger.FILENAME
+    destination = output_dir if output_dir is not None else resolve_telemetry_directory(Path(metrics_dir))
+    destination.mkdir(parents=True, exist_ok=True)
+    if metrics.get("outcome") in {"done", "blocked"} or metrics.get("status") in {"completed", "blocked"}:
+        # The same lock serializes new finding observations and actual terminal
+        # metrics publication; no check-then-write window or nested ledger read.
+        with findings_ledger.terminal_guard(path, spec_id, terminal_status=(
+                "blocked" if metrics.get("outcome") == "blocked" or metrics.get("status") == "blocked" else "done")) as rows:
+            projected = {**metrics, **findings_ledger.projection_from_rows(rows, spec_id)}
+            return _publish_new_metrics_row(destination, date, spec_id, projected)
+    projected = {**metrics, **findings_ledger.metrics_projection(path, spec_id)}
+    return _publish_new_metrics_row(destination, date, spec_id, projected)
+
+
+def _publish_new_metrics_row(metrics_dir: Path, date: str, spec_id: str, metrics: dict) -> Path:
+    """Caller holds any required terminal finding guard and metrics writer lock."""
     contents = yaml.safe_dump(metrics, sort_keys=False)
     for _ in range(16):
         path = metrics_dir / f"{date}_{next_sequence(metrics_dir, date)}_{spec_id}.yaml"
@@ -1530,13 +1665,18 @@ def parse_report_tests(reports_dir: Path, spec_id: str) -> tuple[int, int]:
     return (0, 0)
 
 
+def _metrics_candidate_paths(metrics_dir: Path, pattern: str) -> list[Path]:
+    from telemetry_state import telemetry_roots
+    directory = Path(metrics_dir)
+    roots = telemetry_roots(directory.parent, "metrics") if directory.name == "metrics" else [directory]
+    return sorted({path for root in roots for path in root.glob(pattern)})
+
+
 def existing_metrics_for_commit(metrics_dir: Path, spec_id: str, commit_hash: str) -> bool:
     """Idempotency guard: True if a metrics file for this spec already records this
     commit hash — so a re-fired hook (or an agent that already emitted richly) is
     not clobbered/duplicated."""
-    if not metrics_dir.is_dir():
-        return False
-    for f in metrics_dir.glob(f"*_{spec_id}.yaml"):
+    for f in _metrics_candidate_paths(metrics_dir, f"*_{spec_id}.yaml"):
         try:
             data = yaml.safe_load(f.read_text())
         except (OSError, yaml.YAMLError):
@@ -1548,9 +1688,7 @@ def existing_metrics_for_commit(metrics_dir: Path, spec_id: str, commit_hash: st
 
 def existing_metrics_for_run_id(metrics_dir: Path, spec_id: str, run_id: str) -> bool:
     """An explicit stable run identity is written only once for a spec."""
-    if not metrics_dir.is_dir():
-        return False
-    for path in metrics_dir.glob(f"*_{spec_id}.yaml"):
+    for path in _metrics_candidate_paths(metrics_dir, f"*_{spec_id}.yaml"):
         try:
             data = yaml.safe_load(path.read_text())
         except (OSError, yaml.YAMLError):
@@ -1562,10 +1700,8 @@ def existing_metrics_for_run_id(metrics_dir: Path, spec_id: str, run_id: str) ->
 
 def metrics_paths_for_commit(metrics_dir: Path, spec_id: str, commit_hash: str) -> list[Path]:
     """Return every metrics row bound to one terminal commit identity."""
-    if not metrics_dir.is_dir():
-        return []
     paths = []
-    for path in metrics_dir.glob(f"*_{spec_id}.yaml"):
+    for path in _metrics_candidate_paths(metrics_dir, f"*_{spec_id}.yaml"):
         try:
             data = yaml.safe_load(path.read_text())
         except (OSError, yaml.YAMLError):
@@ -1646,6 +1782,8 @@ def main_mark_commit(argv) -> int:
     spec_path = Path(repo_root) / spec_rel
     install_dir = spec_path.parent.parent          # <install>/specs/X.md -> <install>
     metrics_dir = install_dir / "metrics"
+    from telemetry_state import state_root
+    postcommit_metrics = state_root(install_dir) / "metrics"
     config_path = install_dir / "config.yaml"
     reports_dir = install_dir / "reports"
 
@@ -1657,6 +1795,13 @@ def main_mark_commit(argv) -> int:
     in_progress_sha = find_in_progress_sha(repo, spec_id, args.mark_commit)
     started_at = commit_iso(repo, in_progress_sha) if in_progress_sha else commit_iso(repo, args.mark_commit)
     completed_at = commit_iso(repo, args.mark_commit)
+    observed_run = args.run_id or commit_trailer(repo, args.mark_commit, "Nightshift-Run-ID")
+    if observed_run:
+        from status_store import StatusStore
+        history = StatusStore.for_specs_dir(install_dir / "specs").get_run_history(spec_id, observed_run)
+        started = next((row for row in history if row['status'] == 'in_progress'), None)
+        if started is not None:
+            started_at = started['created_at']
     # Prefer authoritative validation.json (SPEC-092) over best-effort report-parsing.
     vjson = metrics_dir / f"{spec_id}.validation.json"
     lint_errors = type_errors = 0
@@ -1741,17 +1886,35 @@ def main_mark_commit(argv) -> int:
 
     metrics = build_metrics(ns, git, cfg)
     metrics["resolution"] = resolution
+    if observed_run:
+        metrics["run_id"] = observed_run
+        from loop_events import open_run_log
+        actual_events = open_run_log(install_dir, observed_run).read_all()
+        apply_phase_measurements(metrics, derive_phase_measurements(actual_events, observed_run, spec_id), observed_run)
+        apply_token_measurements(metrics, derive_token_measurements(actual_events, observed_run, spec_id))
     apply_verification_instrumentation(
         metrics,
         merge_timing(
-            load_timing_sidecar(timing_sidecar_path(metrics_dir, spec_id)),
+            load_timing_sidecar(timing_sidecar_path(metrics_dir, spec_id), run_id=observed_run or None),
             parse_timing_trailers(repo, args.mark_commit),
         ),
         derive_project(install_dir.parent),
     )
+    if observed_run:
+        from timing_observations import observe_lane, apply_lane_fallback
+        lane = next((row for row in reversed(actual_events) if row.get('event') in {'lane_recorded', 'lane_timing_recorded'} and row.get('spec_id') == spec_id), {})
+        apply_lane_fallback(metrics, observe_lane(install_dir, observed_run, spec_id,
+            worker_wall_s=lane.get('worker_wall_s', UNAVAILABLE) if lane.get('worker_wall_s_measurement_state') != 'derived' else UNAVAILABLE,
+            verifier_wall_s=lane.get('verifier_wall_s', UNAVAILABLE) if lane.get('verifier_wall_s_measurement_state') != 'derived' else UNAVAILABLE))
     date = completed_at[:10] if len(completed_at) >= 10 else "0000-00-00"
 
     if args.dry_run:
+        try:
+            findings_ledger.require_terminal_clear(metrics_dir / findings_ledger.FILENAME, spec_id, terminal_status=outcome)
+            metrics.update(findings_ledger.metrics_projection(metrics_dir / findings_ledger.FILENAME, spec_id))
+        except (OSError, findings_ledger.FindingsError) as exc:
+            print(f"[mark-commit] ERROR: {exc}", file=sys.stderr)
+            return 2
         print(yaml.safe_dump(metrics, sort_keys=False))
         if status != "completed":
             print(f"[dry-run] would append failure-ledger entry for {spec_id}", file=sys.stderr)
@@ -1762,11 +1925,11 @@ def main_mark_commit(argv) -> int:
             if existing_metrics_for_commit(metrics_dir, spec_id, commit_hash):
                 print(f"[mark-commit] metrics already recorded for {spec_id} @ {commit_hash[:8]}")
                 return 0
-            out_path = write_new_metrics_row(metrics_dir, date, spec_id, metrics)
+            out_path = write_new_metrics_row(metrics_dir, date, spec_id, metrics, output_dir=postcommit_metrics)
             if status != "completed":
                 now = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                append_failure_ledger(metrics_dir / "failure-ledger.json", ns, now, dry_run=False)
-    except (OSError, TimeoutError) as exc:
+                append_failure_ledger(postcommit_metrics / "failure-ledger.json", ns, now, dry_run=False)
+    except (OSError, TimeoutError, findings_ledger.FindingsError) as exc:
         print(f"[mark-commit] ERROR: metrics emission failed: {exc}", file=sys.stderr)
         return 2
     print(f"[mark-commit] wrote {out_path}")
@@ -2004,10 +2167,20 @@ def main(argv=None) -> int:
     metrics_dir = Path(args.metrics_dir)
     apply_verification_instrumentation(
         metrics,
-        load_timing_sidecar(timing_sidecar_path(metrics_dir, args.spec_id)),
+        load_timing_sidecar(timing_sidecar_path(metrics_dir, args.spec_id), run_id=args.run_id or None),
         derive_project(Path(args.repo)),
     )
+    if args.run_id:
+        from timing_observations import observe_lane, apply_lane_fallback
+        apply_lane_fallback(metrics, observe_lane(Path(args.metrics_dir).parent, args.run_id, args.spec_id))
     if args.dry_run:
+        try:
+            if args.outcome in {"done", "blocked"} or args.status in {"completed", "blocked"}:
+                findings_ledger.require_terminal_clear(metrics_dir / findings_ledger.FILENAME, args.spec_id, terminal_status=args.outcome)
+            metrics.update(findings_ledger.metrics_projection(metrics_dir / findings_ledger.FILENAME, args.spec_id))
+        except (OSError, findings_ledger.FindingsError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         print(yaml.safe_dump(metrics, sort_keys=False))
         if args.status != "completed":
             append_failure_ledger(metrics_dir / "failure-ledger.json", args, now, True)
@@ -2020,7 +2193,7 @@ def main(argv=None) -> int:
                 out_path = write_new_metrics_row(metrics_dir, date, args.spec_id, metrics)
                 if args.status != "completed":
                     append_failure_ledger(metrics_dir / "failure-ledger.json", args, now, False)
-        except (OSError, TimeoutError) as exc:
+        except (OSError, TimeoutError, findings_ledger.FindingsError) as exc:
             print(f"Error: metrics emission failed: {exc}", file=sys.stderr)
             return 2
         print(f"Wrote {out_path}")

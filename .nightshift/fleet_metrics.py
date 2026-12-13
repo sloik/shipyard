@@ -44,6 +44,8 @@ SAFE_BLOCKER_CLASSES = {
     "scope_violation",
     "unknown",
 }
+# Release files that make a registered root itself a kit folder (BUG-NS-KIT-345).
+KIT_ROOT_MARKERS = ("release-marker.json", "release-manifest.json")
 EXPERIMENT_STATES = {"registered", "collecting", "review_due", "resolved", "retired"}
 EXPERIMENT_SAMPLE_STATES = {
     "no_samples", "insufficient_samples", "sampled", "censored", "incomplete",
@@ -58,8 +60,29 @@ def _hash(path: Path) -> str:
 
 
 def _iso(value: Any) -> str | None:
-    value = str(value or "").strip()
-    return value if value.endswith("Z") and "T" in value else None
+    """Return one canonical UTC ``...Z`` time, or None when it cannot be placed.
+
+    Accepts an ISO-8601 date-time with ``Z`` or a numeric offset, or a
+    timezone-aware ``datetime`` (``yaml.safe_load`` yields one for an unquoted
+    timestamp).  Already-``Z`` strings are returned byte-identical; naive,
+    date-only and unparseable values stay undated (BUG-NS-KIT-346).  One UTC
+    form keeps string-ordered first/last seen and the event clock correct.
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value or "").strip()
+        if "T" not in text:
+            return None
+        if text.endswith("Z"):
+            return text
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    if parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _valid_test_pass_rate(value: Any) -> float | None:
@@ -175,6 +198,36 @@ def experiment_projection_rows(value: Any) -> list[dict[str, Any]]:
     return sorted(rows, key=lambda row: (row["experiment_id"], row["hypothesis_revision"]))
 
 
+def _record_files(metrics: Path) -> list[Path]:
+    return sorted(metrics.glob("*.yaml")) + sorted(metrics.glob("*.yml"))
+
+
+def _kit_metric_root(root: Path) -> tuple[Path | None, str | None]:
+    """Return (kit folder, None) or (None, missing-evidence reason) (BUG-NS-KIT-345).
+
+    The install folder .nightshift/ is a kit folder when it has metrics/.
+    The registered root itself is one only when it also carries a kit release
+    file (the flat canonical kit, or a registry path naming an install folder).
+    A bare root metrics/ is project-owned and never chosen.  When both kit
+    folders hold record files the layout is ambiguous and nothing is read;
+    otherwise the one holding records wins, then the flat kit (its nested
+    managed payload holds no records).
+    """
+    candidates = [
+        folder for folder, marked in (
+            (root, any((root / name).is_file() for name in KIT_ROOT_MARKERS)),
+            (root / ".nightshift", True),
+        )
+        if marked and (folder / "metrics").is_dir()
+    ]
+    if not candidates:
+        return None, "unmarked_metrics_folder" if (root / "metrics").is_dir() else "unreachable"
+    holding = [folder for folder in candidates if _record_files(folder / "metrics")]
+    if len(holding) > 1:
+        return None, "ambiguous_metrics_layout"
+    return (holding or candidates)[0], None
+
+
 def _read_project(project: dict[str, Any]) -> dict[str, Any]:
     project_id, raw_path = project.get("id"), project.get("path")
     if not isinstance(project_id, str) or not isinstance(raw_path, str):
@@ -182,19 +235,20 @@ def _read_project(project: dict[str, Any]) -> dict[str, Any]:
     if project.get("_resolution_error"):
         return {"error": "unresolvable_path", "project": project_id, "path": raw_path}
     root = Path(str(project.get("_resolved_path") or raw_path)).expanduser()
-    metric_root = root if (root / "metrics").is_dir() else root / ".nightshift"
-    metrics = metric_root / "metrics"
-    if not metrics.is_dir():
-        return {"error": "unreachable", "project": project_id, "path": raw_path}
-    files = sorted(metrics.glob("*.yaml")) + sorted(metrics.glob("*.yml"))
+    metric_root, reason = _kit_metric_root(root)
+    if metric_root is None:
+        return {"error": reason, "project": project_id, "path": raw_path}
     rows = []
-    for path in files:
+    unreadable = 0
+    for path in _record_files(metric_root / "metrics"):
         try:
             data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
-            continue
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            data = None
         if isinstance(data, dict):
             rows.append({"source_hash": _hash(path), **_metric_summary(data)})
+        else:  # Unparseable, undecodable, empty or non-mapping: missing evidence (BUG-NS-KIT-345).
+            unreadable += 1
     experiment_rows: list[dict[str, Any]] = []
     experiment_path = metric_root / "reports" / "_wip" / "experiment-status.json"
     if experiment_path.is_file() and not experiment_path.is_symlink():
@@ -208,6 +262,9 @@ def _read_project(project: dict[str, Any]) -> dict[str, Any]:
         "path": raw_path,
         "metric_files": len(rows),
         "metric_hashes": sorted(row["source_hash"] for row in rows),
+        # Records with no placeable time cannot enter any window (BUG-NS-KIT-346).
+        "undated_records": sum(row["started_at"] is None and row["completed_at"] is None for row in rows),
+        "unreadable_records": unreadable,
     }
     if isinstance(project.get("expected_release_fingerprint"), str):
         provenance["expected_release_fingerprint"] = project["expected_release_fingerprint"]
@@ -240,7 +297,8 @@ def _read_project(project: dict[str, Any]) -> dict[str, Any]:
                         provenance[key] = value
             except (OSError, json.JSONDecodeError):
                 pass
-    return {"project": provenance, "rows": rows, "experiments": experiment_rows}
+    from insight_harvest import fine_project_sources
+    return {"project": provenance, "rows": rows, "experiments": experiment_rows,"fine_sources":fine_project_sources(project)}
 
 
 def _scope(rows: list[dict[str, Any]]) -> str:
@@ -313,10 +371,12 @@ def normalize_project_results(results: list[dict[str, Any]], registered: int, *,
 
     return {
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
+        "fine_sources": {"schema_version":1,"rows":[row for item in reachable for row in item.get("fine_sources",{}).get("rows",[])],
+            "skips":[skip for item in reachable for skip in item.get("fine_sources",{}).get("skips",[])]},
         # A supplied collection timestamp is retained for auditability.  The
         # default derives from source windows so identical inputs stay identical.
         "collected_at": collected_at or max((row.get("completed_at") or row.get("started_at") or "" for item in reachable for row in item["rows"]), default=None),
-        "denominators": {"registered_projects": registered, "reachable_projects": len(reachable), "missing_projects": len(missing), "eligible_runs": sum(project["metric_files"] for project in projects)},
+        "denominators": {"registered_projects": registered, "reachable_projects": len(reachable), "missing_projects": len(missing), "eligible_runs": sum(project["metric_files"] for project in projects), "undated_records": sum(project.get("undated_records", 0) for project in projects), "unreadable_records": sum(project.get("unreadable_records", 0) for project in projects)},
         "missing_projects": missing,
         "projects": sorted(projects, key=lambda item: item["project"]),
         "observations": evidence,
@@ -354,7 +414,8 @@ def write_snapshot(snapshot: dict[str, Any], output: Path) -> Path:
     return output
 
 
-def collect_fleet_metrics(registry: Path, output: Path, *, workers: int = MAX_WORKERS) -> dict[str, Any]:
+def prepare_registry_projects(registry: Path) -> list[dict[str, Any]]:
+    """Existing registry parsing/identity/path preparation, shared with filename-only readers."""
     data = json.loads(registry.read_text(encoding="utf-8"))
     projects = data.get("projects") if isinstance(data, dict) else None
     if not isinstance(projects, list): raise ValueError("registry must contain a projects list")
@@ -379,9 +440,14 @@ def collect_fleet_metrics(registry: Path, output: Path, *, workers: int = MAX_WO
             except ResolutionError:
                 item["_resolution_error"] = True
         prepared.append(item)
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, MAX_WORKERS, len(projects) or 1))) as pool:
+    return prepared
+
+
+def collect_fleet_metrics(registry: Path, output: Path, *, workers: int = MAX_WORKERS) -> dict[str, Any]:
+    prepared = prepare_registry_projects(registry)
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, MAX_WORKERS, len(prepared) or 1))) as pool:
         results = list(pool.map(_read_project, prepared))
-    snapshot = normalize_project_results(results, len(projects))
+    snapshot = normalize_project_results(results, len(prepared))
     write_snapshot(snapshot, output)
     return snapshot
 

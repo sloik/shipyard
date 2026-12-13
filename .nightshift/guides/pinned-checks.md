@@ -92,16 +92,49 @@ HITS
 # NIGHTSHIFT-BRIEF-CHECK-END
 ```
 
+**Scope inventory (manual/generated, suite/no-suite).** Before dispatch the parent
+assigns a trusted main kit and compatible interpreter outside both arms. Retain
+them unchanged and available until verification ends. If needed use the existing
+`trusted-kit --materialize <durable-private-directory>` preparation route; do not
+embed a temporary re-execution directory in a later verifier command.
+
+Every brief supplies the exact quoted command and this instruction:
+`scope.checked must equal exactly the output of <assigned command>`.
+The command is `<assigned-interpreter> -B <trusted-kit>/verification_report.py
+scope-inventory --surface <assigned-standalone-repository> --`, quoted as argv
+(e.g. with `shlex.join`), never an inline Python/shell evaluator. It accepts no
+path filters. Manual briefs retain the same exact-tool read/execute exception as
+generated briefs: this invocation and its trusted sibling Python modules only,
+not other parent/source/history/evidence files. Existing neutral-plan access is
+unchanged. Never select tooling from candidate arms.
+
+The reader pins the two assigned refs once and returns the sorted union of their
+fixed name-only diff and committed intake `source_changed_paths`, excluding the
+generated intake path. It performs no scope filtering or native validation and
+authorizes no verdict. A malformed inventory, missing ref or unrepresentable
+line-break name refuses with no partial stdout. An empty valid inventory emits
+no names. Identical schema-valid metadata alone cannot authenticate original
+provenance: assigned-plan/candidate/footprint and private binding checks remain
+mandatory. This command changes no exposure policy or content withholding.
+
 **Scope gate (Step 6 check 6).**
 
    ```python
    # NIGHTSHIFT-SCOPE-GATE-BEGIN
    # usage: python3 scope_gate.py <project-root> <spec-relpath> <main-branch> <baseline> <branch>
    #   -> one "ALLOW|AMENDED|DENY <reason> <path>" line per changed path, then:
-   #        SCOPE-CHECK: clean | amended | violated | not_run
+   #        SCOPE-CHECK: clean | amended | violated | refused | not_run
    #        REASON: <path> (<reason>), <path> (<reason>), ...   (omitted when clean)
    #      exit 0 unless violated; not_run also exits 0 (R9 — a missing resolver
    #      never blocks the run, it only forces the recorded trailer).
+   #      refused (BUG-NS-KIT-328): the branch holds main history the baseline
+   #      lacks (merge, rebase or fast-forward), or the pair cannot be decided;
+   #      no path is classified,
+   #      REASON is the shared comparison_context_* reason, exit its shared class.
+   #   -> then one 'AMENDMENT-CELL: row <n> <multi_entry|ambiguous> "<cell>": <why>'
+   #      line per Scope Amendments row naming several entries (BUG-NS-KIT-329);
+   #      an explanation only, it never changes a line above or the exit code.
+   import json
    import re
    import subprocess
    import sys
@@ -120,16 +153,24 @@ HITS
    if Path(getattr(scope_guard, "__file__", "") or "").resolve() != resolver_path.resolve():
        raise ImportError("scope resolver imported outside the intended kit")
 
+   context = scope_guard.classify_comparison_context(
+       project_root, baseline=baseline, head=branch, main_branch=main_branch)
+   if scope_guard.refuses(context, "scope"):
+       print(context.render())
+       print("SCOPE-CHECK: refused")
+       print(f"REASON: {context.reason}")
+       sys.exit(scope_guard.COMPARISON_CONTEXT_EXIT)
+
    scope = scope_guard.scope_from_main(project_root, spec_relpath, main_branch)
    spec_text_main = subprocess.run(
        ["git", "show", f"{main_branch}:{spec_relpath}"],
        cwd=project_root, capture_output=True, text=True,
    ).stdout
    diff = subprocess.run(
-       ["git", "diff", "--name-only", "--diff-filter=ACDMR", f"{baseline}..{branch}"],
-       cwd=project_root, capture_output=True, text=True,
+       ["git", "diff", "--no-ext-diff", "--no-textconv", "-z", "--name-only", "--diff-filter=ACDMR", f"{baseline}..{branch}"],
+       cwd=project_root, capture_output=True,
    )
-   paths = [p for p in diff.stdout.splitlines() if p.strip()]
+   paths = [p for p in diff.stdout.decode("utf-8","surrogateescape").split("\0") if p]
 
    amend_globs = []
    heading = re.search(r"^## Scope Amendments\s*$([\s\S]*?)(?=^## |\Z)", spec_text_main, re.MULTILINE)
@@ -141,7 +182,10 @@ HITS
            cells = [c.strip() for c in s.strip("|").split("|")]
            if not any(cells) or cells[0] == "Date" or len(cells) < 5 or not cells[1]:
                continue
-           amend_globs.append(cells[1])
+           try:
+               amend_globs.append(scope_guard.normalize_scope_amendment_path(cells[1]))
+           except ValueError:
+               continue  # malformed Markdown cells grant no amendment
 
    # AC3 — a worker branch that edits its own spec's `scope:` on the branch is
    # classified against MAIN's scope regardless (the scope resolution above
@@ -176,6 +220,19 @@ HITS
        and scope_guard.resolve_scope(spec_text_branch) != scope_guard.resolve_scope(spec_text_baseline)
    )
 
+   # BUG-NS-KIT-329: explain a Path or glob cell that names several entries (or is
+   # ambiguous), classified by scope_guard's shared rule against main's declared
+   # scope.write. A literal path exists when it is on disk or changed on the branch.
+   # Explanation only: amend_globs and every decision below are unchanged.
+   cell_notes = []
+   explain_cells = getattr(scope_guard, "scope_amendment_cell_diagnostics", None)
+   if explain_cells is not None:
+       on_disk = scope_guard.scope_amendment_path_exists(project_root)
+       for note in explain_cells(spec_text_main, scope_guard.resolve_scope(spec_text_main).write,
+                                 lambda p: p in paths or on_disk(p)):
+           cell_notes.append(f"AMENDMENT-CELL: row {note.row} {note.kind} {json.dumps(note.cell)}: {note.explanation}")
+   # BUG-NS-KIT-329-END
+
    out_of_scope, amended = [], []
    for path in paths:
        if path == spec_relpath and scope_self_edit:
@@ -183,21 +240,25 @@ HITS
        else:
            decision = scope_guard.classify_write(path, scope, project_root, kit_dir, spec_relpath)
            decision_allowed, decision_reason = decision.allowed, decision.reason
+       display_path = json.dumps(path)[1:-1]
+       display_reason = json.dumps(decision_reason)[1:-1]
        if decision_allowed:
-           print(f"ALLOW {decision_reason} {path}")
+           print(f"ALLOW {display_reason} {display_path}")
            continue
        if any(scope_guard._glob_match(g, path) for g in amend_globs):
-           print(f"AMENDED {decision_reason} {path}")
+           print(f"AMENDED {display_reason} {display_path}")
            amended.append((path, decision_reason))
        else:
-           print(f"DENY {decision_reason} {path}")
+           print(f"DENY {display_reason} {display_path}")
            out_of_scope.append((path, decision_reason))
 
    status = "violated" if out_of_scope else ("amended" if amended else "clean")
    print(f"SCOPE-CHECK: {status}")
    if status != "clean":
        offenders = out_of_scope if status == "violated" else amended
-       print("REASON: " + ", ".join(f"{p} ({r})" for p, r in offenders))
+       print("REASON: " + ", ".join(f"{json.dumps(p)[1:-1]} ({json.dumps(r)[1:-1]})" for p, r in offenders))
+   for note in cell_notes:
+       print(note)
    sys.exit(1 if status == "violated" else 0)
    # NIGHTSHIFT-SCOPE-GATE-END
    ```

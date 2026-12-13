@@ -1,0 +1,148 @@
+# Prospective definition only. All-zero start fingerprint is inactive; release must preregister an exact actual fingerprint before real use.
+{
+  "schema_version": 1,
+  "experiment_id": "EXP-NS-KIT-250-RELEASE-01",
+  "source_spec_id": "SPEC-NS-KIT-250-009",
+  "owner": "nightshift",
+  "event_contract": "release_observation.v1",
+  "analyzer": "release-effectiveness-summary-v1",
+  "outcome_class": "effectiveness",
+  "observation": {
+    "start_release_fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
+    "started_at": "2026-11-07T00:00:00Z",
+    "minimum_eligible_observations": 20,
+    "maximum_window_days": 30,
+    "review_trigger": "first_of_minimum_or_deadline"
+  },
+  "privacy": "private-local",
+  "event_schemas": {
+    "release_qualification.started": {
+      "stage": "identifier",
+      "reason_code": "identifier",
+      "qualified": "boolean",
+      "attempt_number": "nonnegative_integer",
+      "first_attempt": "boolean",
+      "proof_present": "boolean",
+      "capture_complete": "boolean",
+      "disposition": "identifier"
+    },
+    "release_qualification.finished": {
+      "stage": "identifier",
+      "reason_code": "identifier",
+      "qualified": "boolean",
+      "attempt_number": "nonnegative_integer",
+      "first_attempt": "boolean",
+      "proof_present": "boolean",
+      "capture_complete": "boolean",
+      "disposition": "identifier"
+    },
+    "release_completion.checked": {
+      "stage": "identifier",
+      "reason_code": "identifier",
+      "qualified": "boolean",
+      "attempt_number": "nonnegative_integer",
+      "first_attempt": "boolean",
+      "proof_present": "boolean",
+      "capture_complete": "boolean",
+      "disposition": "identifier"
+    },
+    "release_attempt.started": {
+      "stage": "identifier",
+      "reason_code": "identifier",
+      "qualified": "boolean",
+      "attempt_number": "nonnegative_integer",
+      "first_attempt": "boolean",
+      "proof_present": "boolean",
+      "capture_complete": "boolean",
+      "disposition": "identifier"
+    },
+    "release_attempt.qualified": {
+      "stage": "identifier",
+      "reason_code": "identifier",
+      "qualified": "boolean",
+      "attempt_number": "nonnegative_integer",
+      "first_attempt": "boolean",
+      "proof_present": "boolean",
+      "capture_complete": "boolean",
+      "disposition": "identifier"
+    },
+    "release_attempt.finished": {
+      "stage": "identifier",
+      "reason_code": "identifier",
+      "qualified": "boolean",
+      "attempt_number": "nonnegative_integer",
+      "first_attempt": "boolean",
+      "proof_present": "boolean",
+      "capture_complete": "boolean",
+      "disposition": "identifier"
+    },
+    "release_diagnostic.disposition": {
+      "stage": "identifier",
+      "reason_code": "identifier",
+      "qualified": "boolean",
+      "attempt_number": "nonnegative_integer",
+      "first_attempt": "boolean",
+      "proof_present": "boolean",
+      "capture_complete": "boolean",
+      "disposition": "identifier"
+    }
+  },
+  "hypotheses": [
+    {
+      "id": "H1",
+      "live_execution_ids": [
+        "LE1"
+      ],
+      "claim": "Eligible passive release intents complete their first supported qualified attempt at the preregistered rate.",
+      "counterevidence": "A first eligible attempt fails, is interrupted, lacks a terminal event or has incomplete capture; refusal counts alone do not establish prevention.",
+      "eligible_events": [
+        "release_qualification.started",
+        "release_qualification.finished",
+        "release_completion.checked",
+        "release_attempt.started",
+        "release_attempt.qualified",
+        "release_attempt.finished",
+        "release_diagnostic.disposition"
+      ],
+      "required_chain": [
+        "release_attempt.started",
+        "release_attempt.qualified",
+        "release_attempt.finished"
+      ],
+      "denominator_event": "release_attempt.started",
+      "numerator_event": "release_attempt.finished",
+      "unit_of_analysis": "release_intent",
+      "deduplication_keys": [
+        "subject_digest"
+      ],
+      "evidence_class": "passive",
+      "exclusions": [
+        "controlled_population",
+        "foreign_release_fingerprint",
+        "before_observation_window"
+      ],
+      "supported_at_or_above": 0.95,
+      "not_supported_below": 0.95,
+      "no_sample_behavior": "no_samples",
+      "consequences": {
+        "supported": "retain_protocol",
+        "not_supported": "linked_remediation_review",
+        "inconclusive": "retain_pending_review"
+      }
+    }
+  ],
+  "guardrails": [
+    "read_only_summary",
+    "no_workflow_authority",
+    "original_failed_evidence_retained",
+    "no_refusal_prevention_claim",
+    "zero_fingerprint_not_activated"
+  ],
+  "invalidating_assumptions": [
+    "capture_gap",
+    "missing_terminal_event",
+    "diagnostic_binding_mismatch",
+    "missing_valid_qualification"
+  ],
+  "hypothesis_revision": "4d8c719f6bfeca88a86e6d695878e4d2aca5d3591ff651bf847f39d0fe324a3a"
+}

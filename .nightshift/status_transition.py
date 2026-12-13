@@ -158,7 +158,8 @@ class CompletionValidationError(ValueError):
 
 def gate_status_write(
     frontmatter: Mapping[str, Any], status: str, *, reason: str | None, specs_dir: Path,
-    canonical_dir: Path, record_refusal: Callable[[str], None] | None = None, warnings: list[str] | None = None,
+    canonical_dir: Path, store=None, delivery_run_id=None, status_only_authority=None,
+    delivery_metadata: dict | None = None, record_refusal: Callable[[str], None] | None = None, warnings: list[str] | None = None,
 ) -> str:
     """Run the board's write gates in the board's order; return the reason text to record.
 
@@ -184,6 +185,15 @@ def gate_status_write(
     refusal = promotion_transition_error(frontmatter, status, specs_dir=specs_dir)
     if refusal:
         refuse(refusal)
+    if status == 'done':
+        # Refuse missing qualification before legacy release diagnostics can
+        # stamp a transfer refusal, or delivery can retain an authority receipt.
+        # Earlier status/schema/promotion input checks keep their precedence.
+        from nightshift_verification.completion_policy import require_completion_qualification
+        completion_id = str(frontmatter.get('id') or '')
+        completion_matches = sorted(Path(specs_dir).glob(f'{completion_id}-*.md')) or sorted(Path(specs_dir).glob(f'{completion_id}.md'))
+        qualification_spec = completion_matches[0] if completion_matches else Path(canonical_dir) / 'specs' / f'{completion_id}.md'
+        require_completion_qualification(qualification_spec, status)
     if status in {"ready", "in_progress", "done"}:
         # BUG-337: release-manifest.json is canonical-only release bookkeeping, never
         # distributed to installs; an install with no manifest skips this check.
@@ -208,6 +218,26 @@ def gate_status_write(
                     record_refusal(message)
                 raise CompletionValidationError(errors, advisory)
     if status == "done":
+        spec_id = str(frontmatter.get("id") or "")
+        matches = sorted(Path(specs_dir).glob(f"{spec_id}-*.md")) or sorted(Path(specs_dir).glob(f"{spec_id}.md"))
+        if matches:
+            if delivery_run_id is None and store is not None:
+                current = store.get_state(spec_id)
+                decisions = store.list_terminal_decisions(spec_id, source="integration_queue")
+                if current and current.get("run_id"):
+                    current_run = current["run_id"]
+                    matching = [item for item in decisions if item["run_id"] == current_run
+                                or ((item.get("payload") or {}).get("completion_evidence") or {}).get("integrity_run_id") == current_run]
+                    delivery_run_id = matching[-1]["run_id"] if matching else current_run
+                elif decisions:
+                    delivery_run_id = decisions[-1]["run_id"]
+            try:
+                delivery = lifecycle.validate_delivery_closeout(matches[0], store=store,
+                    delivery_run_id=delivery_run_id, status_only_authority=status_only_authority)
+            except ValueError as exc:
+                refuse(str(exc))
+            if delivery_metadata is not None:
+                delivery_metadata.update(delivery)
         # BUG-NS-KIT-127 R2: referenced files outside the done commit must already be in git.
         spec_id = str(frontmatter.get("id") or "")
         matches = sorted(Path(specs_dir).glob(f"{spec_id}-*.md")) or sorted(Path(specs_dir).glob(f"{spec_id}.md"))
@@ -225,6 +255,8 @@ def gate_status_write(
                 )
     current_status = str(frontmatter.get("status") or "")
     reason_text = reason.strip() if isinstance(reason, str) else ""
+    if current_status == status == "done" and matches and delivery.get("delivered") is True:
+        return reason_text or f"replay accepted delivery decision {delivery['terminal_decision_id']}"
     if lifecycle.is_judgment_transition(current_status, status) and not reason_text:
         refuse(f"status transition {current_status} -> {status} requires a non-empty reason")
     return reason_text or f"mechanical board transition to {status}"

@@ -134,6 +134,13 @@ def _refs(packet: Mapping[str, Any], result: Mapping[str, Any]) -> list[str]:
 def _emit(root: Path, packet: Mapping[str, Any], rung: int, outcome: str,
           refs: list[str]) -> dict[str, Any]:
     record = {"rung": rung, "outcome": outcome, "evidence_refs": refs}
+    from insight_harvest import capture_run_signal
+    if outcome not in {'skipped','unavailable','authorization_required'}:
+        capture_run_signal(root,spec_id=packet['spec_id'],run_id=str(packet['run_id']),
+            kind='unblock_rung',ordinal=rung,event_key='unblock:'+str(rung))
+    if outcome == 'veto':
+        capture_run_signal(root,spec_id=packet['spec_id'],run_id=str(packet['run_id']),
+            kind='ac_veto',event_key='ac-veto:'+str(rung))
     open_run_log(root, str(packet["run_id"])).emit(
         "unblock_rung", packet["spec_id"], **record,
     )

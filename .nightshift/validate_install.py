@@ -53,6 +53,9 @@ if str(CANONICAL_DIR) not in sys.path:
     sys.path.insert(0, str(CANONICAL_DIR))
 
 import release  # noqa: E402
+from nightshift_contracts.payload_validation import (
+    REQUIRED_RUNTIME_ENTRYPOINTS, RUNTIME_RESOURCE_DECLARATIONS, runtime_closure_gaps,
+)
 import managed_payload_provenance as provenance  # noqa: E402
 import config_migrations  # noqa: E402
 
@@ -113,13 +116,6 @@ def entrypoint_inventory_gaps(
     inventoried = {entry.get("path") for entry in inventory}
     return sorted(path for path in supported if path not in inventoried)
 
-# Managed entrypoints/runtime resources that KIT.CLOSURE proves are declared,
-# present, and probe-able from the selected install root.
-REQUIRED_RUNTIME_ENTRYPOINTS = ("validate_install.py", "preflight.py", "board.py", "board.sh")
-RUNTIME_RESOURCE_DECLARATIONS = (
-    ("nightshift-instructions.py", "PROTOCOL_FILES"),
-    ("nightshift-instructions.py", "VALIDATION_FILES"),
-)
 
 PLACEHOLDER_PROJECT_NAMES = {
     "", "my-app", "tram-tracker", "multi-stack-example", "change_me", "todo",
@@ -134,7 +130,10 @@ KIT_BOOTSTRAP_FIXTURE_MARKERS = ("_eval-project", "eval-project", "kit bootstrap
 REQUIRED_CONFIG_SECTIONS = config_migrations.REQUIRED_CONFIG_SECTIONS
 CFG_RUNNER_POLICY_SECTIONS = config_migrations.CFG_RUNNER_POLICY_SECTIONS
 RUNNER_MODES = {"inline", "orchestrator"}
-SUPPORTED_SCHEMA_VERSIONS = {"3.0.0", "3.1.0", "3.2.0"}  # SPEC-327: registers 3.2.0 (required CFG.RUNNER_POLICY sections)
+# SPEC-NS-KIT-347: runner kinds the ledger head run parses per test; mirrors
+# nightshift_verification.native_context.LEDGER_RUNNER_KINDS (a test pins the parity).
+TEST_RUNNER_KINDS = ("pytest", "swift", "xcodebuild")
+SUPPORTED_SCHEMA_VERSIONS = config_migrations.SUPPORTED_SCHEMA_VERSIONS
 EFFECTIVE_DOMAINS = {"code", "research", "analysis"}
 REVIEW_MODES = {"self", "subagent", "hybrid"}
 REVIEW_PERSONAS = {"architect", "security", "performance", "domain", "quality", "user"}
@@ -142,7 +141,7 @@ KNOWN_TOP_LEVEL_KEYS = {
     "schema_version", "kit_version", "project", "release_policy", "nightshift_state",
     "observability", "commands", "conventions", "review", "knowledge", "devkb", "metrics",
     "circuit_breaker", "git", "runner", "comparison", "watcher", "checkpointing", "stacks",
-    "parallel_admission", "domain", "handlers", "outcomes", "outcome_routing",
+    "parallel_admission", "domain", "handlers", "outcomes", "outcome_routing", "verification",
     # SPEC-266/SPEC-259/SPEC-260 config blocks; schema-documented as of SPEC-269 (3.1.0).
     "resilience", "unblock", "parallel_integration", "run_token_ceiling",
 }
@@ -156,9 +155,6 @@ DuplicateKeyLoader = config_migrations.DuplicateKeyLoader
 
 def _construct_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict:
     return config_migrations._construct_mapping(loader, node)
-
-
-
 
 
 ConfigParseError = config_migrations.ConfigParseError
@@ -410,59 +406,6 @@ def _canonical_names() -> list[str]:
     return list(module.CANONICAL_PROTOCOL_FILES)
 
 
-def runtime_closure_gaps(install: Path, names: list[str]) -> list[str]:
-    """Derive entrypoint/import/shell/resource gaps from production sources.
-
-    ``names`` remains the sole release inventory.  Resource requirements are
-    read from the owning module's literal declarations rather than copied into
-    a second release list.
-    """
-    import ast
-
-    managed = set(names)
-    gaps = [f"runtime entrypoint missing from release set: {name}"
-            for name in REQUIRED_RUNTIME_ENTRYPOINTS if name not in managed]
-    gaps.extend(release.managed_import_gaps(install, names))
-
-    shell = install / "board.sh"
-    if "board.sh" in managed:
-        try:
-            shell_text = shell.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            shell_text = ""
-        if "board.py" in shell_text and "board.py" not in managed:
-            gaps.append("managed shell launcher board.sh invokes undeclared board.py")
-
-    for owner, variable in RUNTIME_RESOURCE_DECLARATIONS:
-        if owner not in managed:
-            continue
-        try:
-            tree = ast.parse((install / owner).read_text(encoding="utf-8"), filename=owner)
-        except (OSError, UnicodeError, SyntaxError):
-            gaps.append(f"runtime resource owner cannot be parsed: {owner}")
-            continue
-        values: list[str] | None = None
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == variable for target in node.targets):
-                try:
-                    literal = ast.literal_eval(node.value)
-                except (ValueError, TypeError):
-                    literal = None
-                if isinstance(literal, (list, tuple)) and all(isinstance(item, str) for item in literal):
-                    values = list(literal)
-                break
-        if values is None:
-            # Retained prior releases and minimal test installs may carry an
-            # older owner that never declared this resource family.  Closure is
-            # forward-looking: once the declaration exists, every literal is
-            # required; absence is not retroactively interpreted as a list.
-            continue
-        for resource in values:
-            if resource not in managed:
-                gaps.append(f"runtime resource missing from release set: {owner} opens {resource}")
-    return sorted(set(gaps))
-
-
 def check_kit_marker_and_payload_canonical(ctx: ValidationContext) -> None:
     marker_inv = Invariant("KIT.MARKER", "payload", required=True)
     payload_inv = Invariant("KIT.PAYLOAD", "payload", required=True)
@@ -545,7 +488,8 @@ def check_kit_marker_and_payload_installed(ctx: ValidationContext) -> None:
     except (OSError, ValueError):
         current_version = retained_version = ()
     supported = (
-        retained.get("schema_version") in SUPPORTED_SCHEMA_VERSIONS
+        isinstance(retained.get("schema_version"), str)
+        and retained.get("schema_version") in SUPPORTED_SCHEMA_VERSIONS
         and len(retained_version) == 3
         and len(current_version) == 3
         and retained_version <= current_version
@@ -674,6 +618,32 @@ class ConfigFinding:
     action: str
 
 
+def _test_suites_findings(commands: dict, stacks: dict) -> list[tuple[str, str, str, str]]:
+    """SPEC-NS-KIT-348: list-form commands.test is checked at load; a string form adds nothing.
+
+    An invalid list, a misplaced test_build or a list-form stack test denies
+    admission; commands.test_timeout_s beside a list is ignored, with a warning.
+    """
+    found = [(f"stacks.{name}.commands.test", "error", "NS-CFG-TEST-SUITES-INVALID",
+              "list-form suites are top-level commands.test only")
+             for name, profile in sorted(stacks.items())
+             if isinstance(profile, dict) and isinstance(profile.get("commands"), dict)
+             and (isinstance(profile["commands"].get("test"), list) or profile["commands"].get("test_build") is not None)]
+    if not isinstance(commands.get("test"), list) and commands.get("test_build") is None:
+        return found  # a string commands.test keeps its existing checks only
+    try:
+        import run_validation
+        run_validation.plan_for(commands)
+    except ImportError:
+        found.append(("commands.test", "error", "NS-CFG-TEST-SUITES-INVALID", "run_validation.py is unavailable"))
+    except ValueError as error:  # run_validation.TestSuitesError
+        found.append(("commands.test", "error", "NS-CFG-TEST-SUITES-INVALID", str(error)))
+    if isinstance(commands.get("test"), list) and "test_timeout_s" in commands:
+        found.append(("commands.test_timeout_s", "warning", "NS-CFG-TEST-TIMEOUT-IGNORED",
+                      "ignored for list-form commands.test: each suite's timeout_s applies"))
+    return found
+
+
 def classify_config_findings(findings: list[ConfigFinding]) -> tuple[str, str, int]:
     """Return the config contract's highest result, admission, and exit code."""
     statuses = {finding.status for finding in findings}
@@ -717,6 +687,40 @@ def evaluate_config(ctx: ValidationContext) -> tuple[list[ConfigFinding], dict[s
     except ConfigParseError as exc:
         findings.append(ConfigFinding("<root>", "error", "NS-CFG-PARSE", "operator", str(exc)))
         return findings, None, config_sha
+
+    # BUG308: one declaration/collision policy shared with actual projection.
+    from verification_report import projected_section_declarations, ProjectedSectionsError
+    try:
+        projected_section_declarations(config)
+    except ProjectedSectionsError as error:
+        rule = ("NS-CFG-PROJECTED-SECTIONS-WITHHELD" if error.reason == "projected_sections_withheld"
+                else "NS-CFG-PROJECTED-SECTIONS-INVALID")
+        findings.append(ConfigFinding("verification.projected_sections", "error", rule, "operator", str(error)))
+
+    from suite_lanes import configuration_warnings, resolve_catalog_configuration, read_catalog_in_root
+    # The catalog path and the tracked-path inventory are repository-relative
+    # (the same convention as the git-object capture). For the canonical profile
+    # ctx.root is the kit directory, so resolving against it read
+    # <kit>/canonical/domain-dependencies.json and reported the valid catalog as
+    # suite_domain_catalog_invalid. Resolve both against the repository root;
+    # read_catalog_in_root still refuses any path escaping it.
+    repository_root = ctx.root
+    try:
+        toplevel = subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=ctx.root,
+            capture_output=True, text=True, check=False)
+        if toplevel.returncode == 0 and toplevel.stdout.strip():
+            repository_root = Path(toplevel.stdout.strip())
+    except OSError:
+        pass
+    suite_config = resolve_catalog_configuration(config, lambda path: read_catalog_in_root(repository_root, path))
+    try:
+        tracked_result = subprocess.run(['git', 'ls-files', '-z'], cwd=repository_root,
+            capture_output=True, text=True, check=False)
+        tracked = tracked_result.stdout.rstrip('\0').split('\0') if tracked_result.returncode == 0 else []
+    except OSError:
+        tracked = []
+    for rule, message in configuration_warnings(suite_config, tracked):
+        findings.append(ConfigFinding('commands.suites', 'warning', rule, 'project-maintainer', message))
 
     schema_version = config.get("schema_version")
     if (
@@ -776,6 +780,8 @@ def evaluate_config(ctx: ValidationContext) -> tuple[list[ConfigFinding], dict[s
 
     if ctx.profile == "installed" and effective_domain == "code":
         flat_test = str(commands.get("test", "") or "").strip()
+        for key, status, code, action in _test_suites_findings(commands, stacks):  # SPEC-NS-KIT-348
+            findings.append(ConfigFinding(key, status, code, "operator" if status == "error" else "project-maintainer", action))
         stack_tests_ok = bool(stacks) and all(
             isinstance(v, dict) and str(v.get("commands", {}).get("test", "") or "").strip()
             for v in stacks.values()
@@ -815,6 +821,20 @@ def evaluate_config(ctx: ValidationContext) -> tuple[list[ConfigFinding], dict[s
                 findings.append(ConfigFinding(f"commands.{key}", "not_applicable", "NS-CFG-OK",
                                                "validator", ""))
 
+    if "test_runner" in commands and commands["test_runner"] not in TEST_RUNNER_KINDS:
+        findings.append(ConfigFinding("commands.test_runner", "error", "NS-CFG-TEST-RUNNER", "operator",
+                                       "unsupported_runner_kind: set commands.test_runner to one of "
+                                       + ", ".join(TEST_RUNNER_KINDS)
+                                       + " (unittest and cargo have no per-test ledger parser)"))
+    ledger_settings = config.get("test_status_ledger") if isinstance(config.get("test_status_ledger"), dict) else {}
+    ledger_identity = ledger_settings.get("identity") if isinstance(ledger_settings.get("identity"), dict) else {}
+    if "runner_kind" in ledger_identity and (
+            ledger_identity["runner_kind"] not in TEST_RUNNER_KINDS
+            or ("test_runner" in commands and commands["test_runner"] != ledger_identity["runner_kind"])):
+        findings.append(ConfigFinding("test_status_ledger.identity.runner_kind", "error", "NS-CFG-TEST-RUNNER", "operator",
+                                       "unsupported_runner_kind: test_status_ledger.identity.runner_kind must be one of "
+                                       + ", ".join(TEST_RUNNER_KINDS) + " and agree with commands.test_runner"))
+
     mode = runner.get("mode")
     if mode is not None and mode not in RUNNER_MODES:
         findings.append(ConfigFinding("runner.mode", "error", "NS-CFG-RUNNER-MODE", "operator",
@@ -835,7 +855,23 @@ def evaluate_config(ctx: ValidationContext) -> tuple[list[ConfigFinding], dict[s
         findings.append(ConfigFinding("review.enabled", "error", "NS-CFG-REVIEW-PERSONAS", "operator",
                                        "use only documented review personas"))
 
+    if 'persona_rethink_after_round' in review or 'finding_class_rules' in review:
+        try:
+            from persona_review import validate_persona_policy
+            validate_persona_policy(rethink_after_round=review.get('persona_rethink_after_round', 2),
+                                    class_rules=review.get('finding_class_rules', {}))
+        except (ImportError, ValueError, TypeError):
+            findings.append(ConfigFinding('review.persona_rethink_after_round', 'error',
+                'NS-CFG-PERSONA-CONVERGENCE', 'operator',
+                'use the fixed two-round persona limit and bounded literal finding_class_rules; install the whole managed helper'))
+
     state = config.get("nightshift_state") if isinstance(config.get("nightshift_state"), dict) else {}
+    for state_key, permitted in (("telemetry", {"tracked", "state-dir"}),
+                                 ("in_progress_publication", {"commit", "status-store"})):
+        option = state.get(state_key, "tracked" if state_key == "telemetry" else "commit")
+        if not isinstance(option, str) or option not in permitted:
+            findings.append(ConfigFinding("nightshift_state." + state_key, "error", "NS-CFG-STATE-MODE",
+                                           "operator", "use " + " or ".join(sorted(permitted))))
     state_policy = state.get("policy", "commit-backed")
     if state_policy not in {"commit-backed", "private-local"}:
         findings.append(ConfigFinding("nightshift_state.policy", "error", "NS-CFG-STATE-POLICY",

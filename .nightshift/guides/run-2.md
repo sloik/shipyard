@@ -59,6 +59,13 @@ error (R7: most specs have no artifact history yet).
   become its own reconciliation baseline, and a commit that both narrows and
   widens the *same* field no longer un-drops the narrowed-out item as a side
   effect of blocking the uncovered widening.
+- After you merge, rebase onto or fast-forward to `main`, your start baseline is obsolete
+  (BUG-NS-KIT-328): check 6 and verifier preparation refuse the old pair before
+  any work, with `SCOPE-CHECK: refused` and one `comparison_context_*` reason
+  (`scope_guard.py context --root . --baseline <base> --head <branch>` shows
+  it). Hand off the named candidate as a new baseline; never rewrite the old
+  pair or drop inherited paths. After a rebase or fast-forward the correction
+  names the main commit you now sit on; use it only if that is what you did.
 - Commit your changes — the parent will review and merge the worktree branch.
 - **Every `git commit` in this run MUST be prefixed with `NIGHTSHIFT_ACTIVE_SPEC={spec-id}`
   in the exact same shell invocation**, e.g.
@@ -106,6 +113,11 @@ error (R7: most specs have no artifact history yet).
 
 You were launched by a parent kickoff agent. The parent agent is monitoring this
 run and will not implement the spec directly.
+
+First action: run `python3 .nightshift/harness_sessions.py record --self
+--role orchestrator --spec-id {spec-id}` against the actual shared project root.
+Capture uses observed identity only and is best-effort; keep real lineage solely
+in the local DB, never this progress/report text. See `guides/harness-sessions.md`.
 
 You are the run/orchestrator agent. You own Nightshift startup, instruction
 packet generation, context loading, implementation, validation, metrics, reports,
@@ -232,3 +244,13 @@ Three specific things must never be done in response to this refusal:
 
 Print the scaffolded brief to the user (as FYI context), then proceed immediately to Step 5. Do NOT ask for confirmation — the user already stated intent by invoking `/nightshift run` or `/nightshift kickoff`. Only stop and ask if something is genuinely unclear or missing (e.g. ambiguous spec body, unresolved dependency drift from Step 1, missing required config values).
 
+
+## Retain the ordinary handoff map (SPEC318)
+
+Retain the single committed `nightshift-handoff-map` block in the existing report;
+see [worker schema](worker-small.md#candidate-handoff-coverage-spec318). The parent
+resolves all current R/AC-to-check identities and records candidate/contract/check
+source hashes in existing containment evidence. Do not create another coverage
+store, edit historical receipts, infer correctness from mapping completeness or
+let worker claims become owner approval. Existing accepted historical evidence
+retains its original identity; every new handoff/completion uses the current gate.

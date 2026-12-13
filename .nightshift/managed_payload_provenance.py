@@ -25,10 +25,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Sequence
 
 try:
-    from release import is_ignored_python_cache_path
+    from nightshift_contracts.payload_validation import is_ignored_python_cache_path
 except ImportError:
-    # Narrow scanner/provenance deployments may intentionally omit the release
-    # module. Keep the canonical policy exact in that supported standalone shape.
+    # Narrow scanner/provenance deployments may intentionally omit the contracts
+    # package. Keep the canonical policy exact in that supported standalone shape.
     def is_ignored_python_cache_path(path: str | os.PathLike[str]) -> bool:
         candidate = PurePosixPath(str(path).replace("\\", "/"))
         return "__pycache__" in candidate.parts or candidate.suffix in {".pyc", ".pyo"}
@@ -237,7 +237,40 @@ def _abandonment_blob(repo: Path, revision: str, path: str) -> bytes:
     return result.stdout
 
 
+# SPEC-NS-KIT-335: one process proves a pinned marker against its commit once.
+# ``revision`` is a full Git object id (``_abandonment_blob`` refuses anything
+# else), so the commit, its tree and every blob it names are immutable. The key
+# also carries the repository directory's device and inode, so another
+# repository later placed at the same path is read afresh. Only a marker that
+# passed every check is remembered; every refusal is recomputed. A hit decodes
+# the retained bytes again, so callers never share one manifest object.
+_PROVEN_MARKERS_MAX = 8
+_proven_markers: dict[tuple, bytes] = {}
+
+
+def _proven_marker_key(repo: Path, prefix: str, revision: str) -> tuple | None:
+    try:
+        observed = os.stat(repo)
+    except OSError:
+        return None
+    return (str(repo), observed.st_dev, observed.st_ino, prefix, revision)
+
+
 def _abandonment_marker(repo: Path, prefix: str, revision: str) -> tuple[dict, bytes]:
+    key = _proven_marker_key(repo, prefix, revision)
+    proven = _proven_markers.pop(key, None) if key is not None else None
+    if proven is not None:
+        _proven_markers[key] = proven
+        return json.loads(proven)["release_manifest"], proven
+    manifest, body = _prove_abandonment_marker(repo, prefix, revision)
+    if key is not None:
+        _proven_markers[key] = body
+        while len(_proven_markers) > _PROVEN_MARKERS_MAX:
+            del _proven_markers[next(iter(_proven_markers))]
+    return manifest, body
+
+
+def _prove_abandonment_marker(repo: Path, prefix: str, revision: str) -> tuple[dict, bytes]:
     body = _abandonment_blob(repo, revision, f"{prefix}/{MARKER}")
     marker = json.loads(body)
     if not isinstance(marker, dict) or not isinstance(marker.get("release_manifest"), dict):
@@ -326,7 +359,7 @@ def _abandonment_record(install: Path, spec_id: str, provider: AbandonmentProvid
 
 def _abandonment_rollout(install: Path, repo: Path, prefix: str, old: dict, active: dict,
                         record: dict, anchor: AbandonmentAnchor) -> None:
-    import release
+    from nightshift_contracts import payload_validation
 
     binding = record["active_release"]
     rollout = binding["rollout"]
@@ -345,8 +378,8 @@ def _abandonment_rollout(install: Path, repo: Path, prefix: str, old: dict, acti
     if manifest != active or _authoring_git(source_repo, "rev-parse", f"{rollout['source_commit']}^{{tree}}") != rollout["source_tree"]:
         raise MetadataError("source release does not reconstruct the exact installed successor")
     _authoring_committed_inventory(source_repo, source_relative, rollout["source_commit"], _authoring_inventory(manifest))
-    retained = release.resolve_retained_manifest(manifest, version=old["kit_version"], fingerprint=old["fingerprint"])
-    if retained is None or retained != release.flatten_retained(old):
+    retained = payload_validation.resolve_retained_manifest(manifest, version=old["kit_version"], fingerprint=old["fingerprint"])
+    if retained is None or retained != payload_validation.flatten_retained(old):
         raise MetadataError("successor does not retain the complete original release")
     if rollout["lineage"] != {"predecessor": old["fingerprint"], "successor": active["fingerprint"],
                               "authorization_sha256": record["user_authorization_sha256"]}:
@@ -431,11 +464,12 @@ def verify_invalid_run_abandonment(install: Path, *, spec_id: str,
         controls = record["control_paths"]
         if not isinstance(controls, list) or not controls or len(controls) > MAX_REPORTED_PATHS or len(set(controls)) != len(controls):
             raise MetadataError("bounded enumerated report/control paths required")
+        old_managed = {f"{prefix}/{p}" for p in _authoring_inventory(old)}
         for path in controls:
             _abandonment_path(path)
             if path != spec_path and not path.startswith(f"{prefix}/reports/"):
                 raise MetadataError("old candidate may contain only enumerated report/control edits")
-            if path in {f"{prefix}/{p}" for p in _authoring_inventory(old)} or path == f"{prefix}/{MARKER}":
+            if path in old_managed or path == f"{prefix}/{MARKER}":
                 raise MetadataError("report/control authorization cannot include managed bytes")
         candidate = Path(anchor.candidate_checkout).resolve()
         if (_git_root(candidate) != candidate or record["candidate_binding"] != _git_binding(candidate / prefix)
@@ -1185,8 +1219,8 @@ def _authoring_committed_inventory(repo: Path, source: str, revision: str, inven
 
 def _compare_authoring_payload(install: Path, repo: Path, record: dict, receipt: dict) -> tuple[list[str], str]:
     import scope_guard
-    import release
-    from validate_install import runtime_closure_gaps
+    from nightshift_contracts import payload_validation
+    from nightshift_contracts.payload_validation import runtime_closure_gaps
 
     baseline = _authoring_manifest_at(repo, record, record["baseline_revision"])
     if (baseline["fingerprint"] != record["baseline_manifest_fingerprint"]
@@ -1239,7 +1273,7 @@ def _compare_authoring_payload(install: Path, repo: Path, record: dict, receipt:
             raise MetadataError("managed payload is not the pinned committed blob")
     names = sorted(new)
     if (_release_owned_aliases(install, candidate) or runtime_closure_gaps(install, names)
-            or release.managed_local_resource_gaps(install, names) or terminal_entrypoint_gaps(install)):
+            or payload_validation.managed_local_resource_gaps(install, names) or terminal_entrypoint_gaps(install)):
         raise MetadataError("candidate runtime-resource closure is incomplete")
     return changed, observed_sha
 
@@ -1534,7 +1568,11 @@ def verify_terminal_integrity(
             if stored is not None:
                 mode = "readback"
             elif os.path.lexists(dest):
-                mode = "legacy"  # pre-fix non-allow slot (or foreign allow): first write wins
+                # A competing writer can publish its atomic allow after the
+                # first lookup saw absence. Classify that newly visible slot
+                # with the same receipt/run checks before calling it legacy.
+                stored = _stored_allow(dest, receipt_result_hash, invocation_id)
+                mode = "readback" if stored is not None else "legacy"
             else:
                 mode = "allow" if outcome == ALLOW else "attempt"
             if mode == "allow":

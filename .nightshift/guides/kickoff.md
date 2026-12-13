@@ -5,6 +5,55 @@ Requires: `.nightshift/guides/run.md`; the parent's retained installation admiss
 
 # Kickoff guide
 
+## Shared kickoff preflights and owner status (SPEC-NS-KIT-310)
+
+Before installation admission, lifecycle writes, cleanup or worktree creation,
+run `python3 .nightshift/kickoff_preflight.py admission --repo <project-root>
+--spec-file <spec-path>`. Tracked/staged changes on the registered main checkout
+refuse and name paths; untracked paths are reported only. Scope overlap with
+another in_progress spec always refuses, including unselected active peers.
+Legacy `--allow-overlap` is diagnostic only; retain the refusal JSON in the run log.
+The coordinator rechecks scope/touches before publication and actual launch.
+Absent/coarse touches with an active peer are incompatible. Repeat admission
+immediately before a manual worker launch; no preview authorizes overlap.
+
+After creating and proving worktree ownership, call
+`python3 .nightshift/kickoff_preflight.py permissions --repo <project-root>
+--worktree <worker-root>` before composing its brief. Record `permissions:
+copied|absent|refused` and the actual copy records. Absent warns about approval
+prompts; any refused/failed copy stops before briefing, including when the old
+local-config `required` option was false. No broad permission grant is added.
+After the in_progress transition, use `kickoff_preflight.py readback --spec-file
+<spec-path>` and log `board: in_progress` or `board: stale <seen-status>`.
+A stale read-back is a recorded observation, never acceptance or a new owner.
+
+Seed the existing shared heartbeat with the permission result and UTC clock.
+The actual dispatcher calls `seed_heartbeat`; manual parents use that same API
+with the selected spec/run and the observed copied/absent result. The worker
+must publish `waiting_on: owner_approval`, `waiting_command` and `waiting_since`
+before an approval-expected call and after any denial, clearing them on resolution.
+An unconfigured coordinator implementation hook refuses; a fabricated worker
+success or commit is not a supported fallback. Use a real isolated harness.
+
+On every long worker/verifier/fresh-main wait, post
+`python3 .nightshift/nightshift.py status --spec <ID> --project-root <project-root>
+--alarm-after 20` at the normal heartbeat monitoring interval. Exit3 means a
+stale heartbeat or an owner approval wait; the latter keeps its distinct blocker
+and age. Status launches no poller and writes no state. Defaults are20 minutes
+and3 complete earlier same-lane lineages (`--min-samples` overrides the latter).
+ETA is labelled `measured-history (n=N)` or unknown; no known lane/start, clock
+gap or insufficient samples yields unknown. Elapsed uses the original lineage
+start across run IDs; overlapping stage durations are never summed. A pending
+SQLite WAL is explicitly unavailable to this no-sidecar-write reader.
+
+Record each real phase boundary in the existing RunEventLog (`phase_started`,
+actual spec/run/UTC clock): worker, handoff, verifier-baseline, verifier-head,
+gate, close or integration. When SPEC-306 supplies it, copy its actual selected
+`verification_lane` into that event. A prepared plan alone does not prove an arm
+is running. The board-client equivalent is `board_ctl.py run-status`; existing
+`board_ctl.py status` still reports board-service health.
+
+
 **The retained receipt is only valid for `MAX_RECEIPT_AGE` (24 h) after
 admission (SPEC-387).** A kickoff run that outlives 24 h will have its
 terminal-integrity check reject the retained receipt as stale — reported as
@@ -29,6 +78,8 @@ The kickoff takes two receipts, both retained by the parent and neither replacea
   terminal, never against the main checkout, so another session's sealed release on main cannot hit it.
   `python3 .nightshift/run_validation.py ... --integrity-install <worktree>/.nightshift
   --integrity-receipt <ref> --integrity-receipt-sha256 <sha> --run-id <run>` passes that same worker install.
+  `handoff`/`prepare-dispatch`: keep result receipts at `<worktree>/.nightshift`; no main fallback.
+  `handoff` selects that worker install; manual `prepare-dispatch` does not replace its retained terminal-integrity check.
 - **Control-plane receipt**, admitted against the parent's own install (`.nightshift`, no spec id) at launch.
 
 Resolve a terminal check in this order, control plane first:
@@ -153,3 +204,88 @@ report "owner needed". Do not kill, restart or retry the worker because of this
 wait; ask the worker and the owner before any stall action. Terminal states still
 win. Without a valid wait declaration, the existing phase/20/40-minute ladder
 and silent-worker stall behavior remain unchanged.
+
+
+### Current launch reconciliation (SPEC-NS-KIT-298)
+
+Follow [the task-lineage admission contract](pinned-baselines.md#opt-in-verification-economics-at-parent-boundaries-spec-ns-kit-298)
+before preparation and every sample. Current owner concerns invalidate prior
+automatic authority. Preserve exact completed manual observations and required
+candidate-suite debt; use candidate-first conditional baseline plans. Pass the
+current parent binding through wrappers and keep every output/metrics/temp sink
+outside both arms. Report opt-out as unprotected. Reuse exact indexed owner/read
+authority when current; completed authorized procedures need no second approval.
+
+
+### Done and accepted integration
+
+For an economics-enabled install, `PUT /api/spec/{id}/status` with `status: done`
+requires an existing accepted parent integration decision on actual main. The
+board reuses its original delivery run and terminal decision, including a retry
+following interrupted metadata projection. The direct API and offline
+`board_ctl transition` do not manufacture a new delivery record or verifier pass.
+An unmerged candidate is refused even if current HEAD contains it on another
+branch. A later main metadata commit is permitted by ancestry.
+
+An explicitly authorized status-only API update may include
+`status_only_authority: {spec_id: ..., action: status_only_done,
+acknowledge_unmerged: true, owner_instruction: ..., authority_ref: ...}`.
+It remains `delivered: false, unmerged: true` in retained metadata. The exact
+owner instruction must authorize the status-only operation; requesting Done
+alone does not authorize suite or distribution waivers. With no status store,
+protected Done requires this explicit exception. Opt-out is unprotected and does
+not assert verified delivery.
+
+
+### Completion warnings and release delivery
+
+Only `WARNING: ` is advisory. Valid pending re-pin permits Done, not delivery.
+API warnings reach drag/dropdown; 400: detail/errors/warnings.
+Invalid manifest/handoff blocks checkpoint. Whole-kit release
+re-pins/delivers; BUG-337 exempts installs without bookkeeping. Board/CLI share
+gate; `in_progress` remains kickoff-owned. Raw or unsupported Done writes refuse;
+the guarded offline `board_ctl transition` supports Done replay of the existing
+accepted original delivery.
+Persistence failure: reconcile recovery artifact/file, retry supported writer;
+never edit state manually.
+
+
+<a id="parent-tool-call-tally"></a>
+
+**Parent tool-call tally (mandatory — R1/R2, SPEC-ARGO-059).** Every completed kickoff resolution
+records the parent coordinator's own tool-call count for this pass in a git-tracked artifact — not
+optional, not left to discretion. **Counted:** every tool call the parent itself makes, starting
+immediately after launching the run agent (Step 5) and ending at this pass's terminal resolution
+(the `done` or `blocked` lifecycle commit below) — monitoring, the Step 5c verifier dispatch and
+audit, the evidence gate, and the resolution commit itself all count. **Not counted:** anything the
+launched run worker or the Step 5c verifier did inside their own agent invocations — the worker's
+count is already captured separately (the Agent completion notification's `tool_uses` field).
+There is no API-level ground truth to check this against: it is necessarily a self-tally the parent
+keeps and reports as it goes, not an independently audited number — state it as counted, never
+rounded or estimated. Record it in the terminal lifecycle commit (`done` or `blocked`, both below,
+`commit-backed` policy only — see note there for `private-local`) as two trailers, never only in the
+report or the gitignored progress artifact:
+
+```
+Nightshift-Parent-Tool-Calls: <N>
+Nightshift-Resolution-Kind: <verifier-dispatched|self-verified|self-verified-experimental>
+```
+
+The optional [standalone static guard](run-4.md#optional-standalone-static-guard-spec-ns-kit-317)
+runs through the same dispatch boundary for kickoff, normal and no-suite handoffs.
+It does not replace the independent full suite. Hosted native source checks are ineligible.
+
+
+### Owned controller containers
+
+A main controller runs declared children; it is not another delegated worker.
+Only the actual coordinator's live owner/run context, pinned parent/child tree,
+and entered ancestor stack can establish that distinction. No type label,
+legacy flag, worker JSON or ignored-ID list does so. Siblings, unrelated main
+specs and real workers still undergo strict current overlap checks.
+Initial clean admission checks index and worktree independently. Later owner
+status/event writes need exact produced-byte receipts; only original protected
+integration/projection receipts can advance product source. Foreign code,
+config, contract, alias, staged bytes or modes refuse. Context closes on every
+completion/error; completed child captures cannot be reused. This is not a
+cross-process atomicity or whole-NFR proof; final native qualification remains.

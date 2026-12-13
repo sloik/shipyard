@@ -262,6 +262,9 @@ def analyze_experiment(
 ) -> dict[str, Any]:
     """Derive a privacy-safe projection; absence is never interpreted as success."""
     descriptor = validate_descriptor(descriptor)
+    if descriptor["analyzer"] == "release-effectiveness-summary-v1":
+        from release_effectiveness import analyze_events
+        return analyze_events(descriptor, events, now=now)
     checked = _events(
         ({"payload": {"experiment_event": event}} for event in events), descriptor
     )
@@ -576,9 +579,16 @@ def main(argv: list[str] | None = None) -> int:
                 "status": "valid",
             }, sort_keys=True))
             return 0
-        context = enroll(args.config, args.repo)
         now = _parse_time(args.now) if args.now else None
-        projection = analyze_experiment(descriptor, load_events(context, descriptor), now=now)
+        if descriptor["analyzer"] == "release-effectiveness-summary-v1":
+            from release_effectiveness import analyze_private
+            try:
+                projection = analyze_private(args.config, args.repo, descriptor, now=now)
+            except (ValueError, KeyError, TypeError):
+                raise ExperimentEvidenceError('release effectiveness summary refused') from None
+        else:
+            context = enroll(args.config, args.repo)
+            projection = analyze_experiment(descriptor, load_events(context, descriptor), now=now)
         if args.output:
             write_projection(args.output, [projection])
         display = {key: projection[key] for key in (

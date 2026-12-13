@@ -584,11 +584,13 @@ def load_metrics_files(metrics_dir_path):
     """
     metrics_dir = Path(metrics_dir_path)
 
-    if not metrics_dir.is_dir():
+    from telemetry_state import telemetry_roots
+    roots = telemetry_roots(metrics_dir.parent, "metrics") if metrics_dir.name == "metrics" else [metrics_dir]
+    if not any(root.is_dir() for root in roots):
         print(f"Error: {metrics_dir} is not a directory", file=sys.stderr)
         sys.exit(1)
 
-    yaml_files = sorted(metrics_dir.glob("*.yaml")) + sorted(metrics_dir.glob("*.yml"))
+    yaml_files = sorted({path for root in roots for pattern in ("*.yaml", "*.yml") for path in root.glob(pattern)})
 
     loaded_metrics = []
     project_root = metrics_dir.parent
@@ -689,7 +691,8 @@ def load_metrics_files(metrics_dir_path):
             continue
 
     loaded_metrics.sort(key=lambda m: _parse_iso8601(m.get("started_at")))
-    return loaded_metrics
+    from telemetry_state import coalesce_metrics
+    return coalesce_metrics(loaded_metrics)
 
 
 def load_coordinator_metrics(metrics_dir_path):
@@ -702,11 +705,10 @@ def load_coordinator_metrics(metrics_dir_path):
     Returns:
         list[dict]: Coordinator run metrics sorted by started_at.
     """
-    coordinator_dir = Path(metrics_dir_path) / "coordinator"
-    if not coordinator_dir.is_dir():
-        return []
-
-    yaml_files = sorted(coordinator_dir.glob("*.yaml")) + sorted(coordinator_dir.glob("*.yml"))
+    from telemetry_state import telemetry_roots
+    roots = telemetry_roots(Path(metrics_dir_path).parent, "metrics")
+    yaml_files = sorted({path for root in roots for pattern in ("*.yaml", "*.yml")
+                         for path in (root / "coordinator").glob(pattern)})
     loaded = []
     for yaml_file in yaml_files:
         try:
@@ -1706,8 +1708,120 @@ def write_regression_status_snapshot(alerts, reports_dir_path):
     return status_file
 
 
+CLOSE_EXPORT_COLUMNS = (
+    "spec", "run", "lane", "worker_start", "worker_end", "verifier_a_start", "verifier_a_end",
+    "verifier_b_start", "verifier_b_end", "fresh_main_mode", "fresh_main_duration_s",
+    "terminal_commit", "terminal_time", "verifier_arms",
+)
+
+
+def export_close_rows(install_dir: Path, *, read_text=None) -> list[dict]:
+    """Join observations by spec/run, preserving unobserved endpoints as unknown.
+
+    Timing durations alone cannot establish wall-clock endpoints. Postcommit rows
+    and StatusStore projection receipts keep their actual attribution and never
+    overwrite a different run merely because the spec ID matches.
+    """
+    from loop_events import load_events
+    from telemetry_state import telemetry_roots, event_files, deduplicate
+    install = Path(install_dir)
+    if read_text is not None and not callable(read_text):
+        raise ValueError('close_export_reader_invalid')
+    read = (lambda path: path.read_text()) if read_text is None else read_text
+    def observed_events(path):
+        if read_text is None:
+            return load_events(path)
+        rows = [json.loads(line) for line in read(path).splitlines() if line.strip()]
+        if any(not isinstance(row, dict) for row in rows):
+            raise ValueError('close_export_event_not_object')
+        return rows
+    grouped = {}
+    def row_for(spec, run):
+        key = (str(spec or "unknown"), str(run or "unknown"))
+        if key not in grouped:
+            grouped[key] = dict.fromkeys(CLOSE_EXPORT_COLUMNS, "unknown")
+            grouped[key].update(spec=key[0], run=key[1], verifier_arms={})
+        return grouped[key]
+    events = sorted(deduplicate([event for path in event_files(install) for event in observed_events(path)]),
+                    key=lambda event: event.get("ts", ""))
+    for event in events:
+        if not event.get("spec_id"):
+            continue
+        row = row_for(event["spec_id"], event.get("run_id"))
+        kind, ts = event.get("event"), event.get("ts") or "unknown"
+        if kind == "lane_recorded":
+            row["lane"] = event.get("lane", "unknown")
+        if kind == "suite_selection":
+            row["lane"] = event.get("verification_lane", event.get("selected", row["lane"]))
+        if kind in {"worker_started", "worker_finished"}:
+            row["worker_start" if kind.endswith("started") else "worker_end"] = ts
+        if kind in {"phase_started", "phase_finished"} and event.get("phase") == "implementation":
+            field = "worker_start" if kind.endswith("started") else "worker_end"
+            if field == "worker_end" or row[field] == "unknown":
+                row[field] = ts
+        if kind in {"verification_arm_started", "verification_arm_finished"}:
+            arm = str(event.get("arm", "unknown"))
+            endpoint = "start" if kind.endswith("started") else "end"
+            window = row["verifier_arms"].setdefault(arm, {"start": "unknown", "end": "unknown"})
+            if endpoint == "end" or window[endpoint] == "unknown":
+                window[endpoint] = ts
+            alias = {"head": "a", "baseline": "b", "a": "a", "b": "b"}.get(arm)
+            if alias:
+                row[f"verifier_{alias}_{endpoint}"] = window[endpoint]
+        if kind == "fresh_main":
+            row["fresh_main_mode"] = event.get("mode", "unknown")
+            duration = event.get("duration_s")
+            row["fresh_main_duration_s"] = duration if type(duration) in {int, float} and duration >= 0 else "unknown"
+    for root in telemetry_roots(install, "runs"):
+        for path in root.glob("*/close.json"):
+            close = json.loads(read(path))
+            row_for(close.get("spec"), close.get("run"))
+    for root in telemetry_roots(install, "runs"):
+        for path in root.glob("*/terminal-receipt.json"):
+            receipt = json.loads(read(path))
+            row = row_for(receipt.get("spec"), receipt.get("run"))
+            row["terminal_commit"] = receipt.get("terminal_commit") or "unknown"
+            row["terminal_time"] = receipt.get("terminal_time") or "unknown"
+    for root in telemetry_roots(install, "metrics"):
+        for path in root.glob("*.yaml"):
+            try:
+                metric = yaml.safe_load(read(path))
+            except (OSError, yaml.YAMLError):
+                continue
+            if not isinstance(metric, dict) or not metric.get("run_id"):
+                continue
+            spec = metric.get("task_id") or metric.get("spec_id")
+            if not spec:
+                continue
+            row = row_for(spec, metric["run_id"])
+            commit = metric.get("commit") or {}
+            if commit.get("hash") and commit.get("message") in {f"chore: mark {spec} done", f"chore: mark {spec} blocked"}:
+                row["terminal_commit"] = commit["hash"]
+                row["terminal_time"] = metric.get("completed_at") or "unknown"
+    return [grouped[key] for key in sorted(grouped)]
+
+
+def main_export(argv) -> int:
+    import argparse
+    import csv
+    parser = argparse.ArgumentParser(description="Export observed per-close telemetry")
+    parser.add_argument("--format", choices=["csv", "json"], required=True)
+    parser.add_argument("--install-dir", type=Path, default=Path(__file__).parent)
+    args = parser.parse_args(argv)
+    rows = export_close_rows(args.install_dir)
+    if args.format == "json":
+        print(json.dumps(rows, sort_keys=True))
+    else:
+        writer = csv.DictWriter(sys.stdout, fieldnames=CLOSE_EXPORT_COLUMNS)
+        writer.writeheader()
+        writer.writerows({**row, "verifier_arms": json.dumps(row["verifier_arms"], sort_keys=True)} for row in rows)
+    return 0
+
+
 def main():
     """CLI entry point."""
+    if len(sys.argv) > 1 and sys.argv[1] == "export":
+        return main_export(sys.argv[2:])
     import argparse
 
     parser = argparse.ArgumentParser(

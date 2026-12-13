@@ -50,9 +50,9 @@ CFG_RUNNER_POLICY_SECTIONS = (
 # Keep in sync with `schema_version:` in canonical/config.yaml (SPEC-269 R1/R3).
 TARGET_SCHEMA_VERSION = "3.1.0"
 
-# The schema version SPEC-327's registered migration brings an install up to.
-# `migrate()` defaults to this — the newest registered target.
-LATEST_SCHEMA_VERSION = "3.2.0"
+# Newest registered target. SPEC289 adds disabled optional verifier at3.4;
+# preserve actual SPEC285 risk3.3 and SPEC327 required-section3.2 targets.
+LATEST_SCHEMA_VERSION = "3.5.0"
 
 # Exact starter defaults from canonical/config.yaml — see its `unblock:` and
 # `resilience:` blocks. Keep byte-identical to that file's documented defaults.
@@ -143,6 +143,15 @@ def validate_config_structure(text: str) -> dict:
     for section in _ALL_REQUIRED_SECTIONS:
         if section in config and not isinstance(config[section], dict):
             raise ConfigParseError(f"config.yaml {section} must be a mapping")
+    from risk_tier import risk_configuration_findings
+    findings = risk_configuration_findings(config)
+    if findings:
+        raise ConfigParseError('; '.join(findings))
+    from verify_cli import parse_verifier, VerifyRefusal
+    try:
+        parse_verifier(config)
+    except VerifyRefusal as error:
+        raise ConfigParseError(error.code) from error
     return config
 
 
@@ -194,6 +203,31 @@ def _append_block(text: str, block: str) -> str:
     if prefix and not prefix.endswith("\n\n"):
         prefix += "\n"
     return f"{prefix}---\n\n{block}"
+
+
+def _append_in_mapping_document(text: str, block: str) -> str:
+    """Add the3.5 scalar to an existing mapping without adding a YAML document.
+
+    Preserve literal tails, comments, anchors and explicit document boundaries;
+    parser marks identify insertion points, never a whole-file dump or regex.
+    Older migration targets retain their existing stream serialization.
+    """
+    nodes = [node for node in yaml.compose_all(text, Loader=DuplicateKeyLoader)
+             if isinstance(node, yaml.MappingNode)]
+    if not nodes:
+        return text + ('' if not text or text.endswith('\n') else '\n') + block
+    node = nodes[0]
+    if node.flow_style:
+        position = node.end_mark.index - 1
+        tokens = [token for token in yaml.scan(text)
+                  if node.start_mark.index <= token.start_mark.index < position]
+        comma = ',' if node.value and not isinstance(tokens[-1], yaml.FlowEntryToken) else ''
+        insertion = comma + '\n' + block.rstrip('\n') + '\n'
+    else:
+        position = node.value[0][0].start_mark.index
+        indent = ' ' * node.start_mark.column
+        insertion = ('\n' + indent).join(block.rstrip('\n').split('\n')) + '\n' + indent
+    return text[:position] + insertion + text[position:]
 
 
 def _set_schema_version(text: str, version: str) -> str:
@@ -381,6 +415,47 @@ def add_required_config_sections(text: str) -> str:
     return _set_schema_version(migrated, "3.2.0")
 
 
+# SPEC285: schema3.3 adds a disabled optional risk policy, never owner consent/N.
+_RISK_TIERS_BLOCK = '# Change-derived risk is additive to every existing structural gate.\n# Low is disabled unless the owner explicitly enables it and supplies a positive\n# clean_runs_required count. No numeric threshold is inferred or invented.\n# Sensitive defaults always remain active; this list only adds owner paths.\nrisk_tiers:\n  enable_low: false\n  sensitive_paths: []\n  # clean_runs_required: <owner-selected positive integer; required for enable_low>\n'
+
+
+def add_risk_tiers_block(text: str) -> str:
+    """Add safe absent risk defaults at3.3; preserve every existing block verbatim.
+
+    Malformed existing policy is not repaired or silently replaced by migration;
+    normal authoring/install validation and runtime classification handle it.
+    """
+    current = _current_schema_version(text)
+    if current is not None and _version_tuple(current) >= _version_tuple('3.3.0'):
+        return text
+    migrated = text if _has_top_level_key(text, 'risk_tiers') else _append_block(text, _RISK_TIERS_BLOCK)
+    return _set_schema_version(migrated, '3.3.0')
+
+
+def add_disabled_verifier_block(text: str) -> str:
+    """Schema3.4 adds only null (disabled); never invent project commands.
+
+    Present custom or malformed blocks are preserved byte for byte. Validation
+    remains separate, so a migration never silently repairs an unsafe contract.
+    """
+    current = _current_schema_version(text)
+    if current is not None and _version_tuple(current) >= _version_tuple('3.4.0'):
+        return text
+    migrated = text if _has_top_level_key(text, 'verifier') else _append_block(
+        text, '# Optional project verification is disabled until configured by its owner.\nverifier: null\n')
+    return _set_schema_version(migrated, '3.4.0')
+
+
+def add_disabled_project_spec_rules(text: str) -> str:
+    """Schema3.5 adds only null; declarations stay project-owned and unedited."""
+    current = _current_schema_version(text)
+    if current is not None and _version_tuple(current) >= _version_tuple('3.5.0'):
+        return text
+    migrated = text if _has_top_level_key(text, 'project_spec_rules') else _append_in_mapping_document(
+        text, '# Optional bounded project rule files are disabled until declared.\nproject_spec_rules: null\n')
+    return _set_schema_version(migrated, '3.5.0')
+
+
 # Registry: target schema_version -> pure migration function. A worker (or
 # release_coordinator.default_migration_runner) looks up the manifest's
 # required `schema_version` here to find the one registered, deterministic
@@ -390,8 +465,15 @@ def add_required_config_sections(text: str) -> str:
 # receives each intermediate step in order (SPEC-327 R2).
 MIGRATIONS: dict[str, "callable[[str], str]"] = {
     TARGET_SCHEMA_VERSION: add_resilience_and_unblock_blocks,
-    LATEST_SCHEMA_VERSION: add_required_config_sections,
+    '3.2.0': add_required_config_sections,
+    '3.3.0': add_risk_tiers_block,
+    '3.4.0': add_disabled_verifier_block,
+    LATEST_SCHEMA_VERSION: add_disabled_project_spec_rules,
 }
+
+# Legacy3.0 needs no migration; every newer supported schema has a registered
+# transformation. Admission imports this finite authority, never a version range.
+SUPPORTED_SCHEMA_VERSIONS = frozenset({"3.0.0", *MIGRATIONS})
 
 
 def opt_in_spec_metadata_version(

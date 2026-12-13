@@ -153,6 +153,11 @@ def emit_feedback_outcome(log: "RunEventLog", record: Dict) -> None:
         raise ValueError("invalid feedback operator action")
     if record["delivery_phase"] not in {item.value for item in FeedbackPhase}:
         raise ValueError("invalid feedback delivery phase")
+    if isinstance(log, RunEventLog) and record['role'] == 'verifier' and record['agent_outcome'] == 'failed':
+        from insight_harvest import capture_run_signal
+        import hashlib
+        capture_run_signal(log.nightshift_dir, spec_id=record['spec_id'],run_id=record['run_id'],
+            kind='verifier_fail',event_key='verifier:'+hashlib.sha256(record['idempotency_key'].encode()).hexdigest())
     log.emit("agent_outcome", spec_id=record["spec_id"], **{
         key: value for key, value in record.items() if key != "spec_id"
     })
@@ -203,6 +208,10 @@ def emit_resilience_rung(
     refs = evidence_refs or []
     if not all(isinstance(item, str) and "/" not in item and "\\" not in item for item in refs):
         raise ValueError("resilience evidence refs must be controlled identifiers")
+    if isinstance(log, RunEventLog):
+        from insight_harvest import capture_run_signal
+        capture_run_signal(log.nightshift_dir,spec_id=spec_id,run_id=log.run_id,
+            kind='unblock_rung',ordinal=rung,event_key='resilience:'+failure_class+':'+str(rung))
     log.emit("resilience_rung", spec_id=spec_id, resilience_class=failure_class,
              rung=rung, outcome=outcome, evidence_refs=refs)
 
@@ -261,7 +270,19 @@ def normalize_delivery_observation(row):
                'head_proof_untrusted', 'ledger_error', 'ledger_module_unavailable',
                'no_supported_proof', 'contract_binding_missing_or_changed', 'recovery_boundary_mismatch',
                'not_offered', 'abandoned', 'native_failed', 'native_passed', 'input_policy_unresolved',
-               'untrusted_receipt', 'identity_changed', 'partial_coverage', 'stale_receipt'}
+               'untrusted_receipt', 'identity_changed', 'partial_coverage', 'stale_receipt',
+               'not_demanded', 'identity_file_unreadable', 'identity_command_missing',
+               'identity_command_mismatched', 'identity_policy_invalid', 'ledger_missing',
+               'ledger_unreadable', 'ledger_untrusted', 'projection_failed',
+               'identity_derivation_failed', 'promotion_refused',
+               'promotion_owner_required', 'promotion_owner_mismatch', 'promotion_owner_busy',
+               'promotion_spec_mismatch', 'promotion_decision_missing', 'promotion_decision_invalid',
+               'promotion_integration_required', 'promotion_integration_mismatch',
+               'promotion_proof_kind_invalid', 'promotion_source_untrusted', 'promotion_source_changed',
+               'promotion_candidate_mismatch', 'promotion_candidate_not_integrated',
+               'promotion_pending_invalid', 'promotion_main_required', 'promotion_main_changed',
+               'promotion_path_invalid', 'promotion_checkout_dirty', 'promotion_unowned_ledger',
+               'promotion_postcondition_failed'}
     clean['reason_code'] = row.get('reason_code') if isinstance(row.get('reason_code'), str) and row.get('reason_code') in reasons else None
     for key in ('product_outcome', 'diagnostic_outcome', 'admissibility_outcome', 'settlement_outcome'):
         clean[key] = row.get(key) if isinstance(row.get(key), str) and row.get(key) in {'passed', 'failed', 'accepted', 'refused', 'unknown'} else None
@@ -354,9 +375,26 @@ def emit_delivery_observation(log, spec_id, **fields):
         return False
 
 
+def record_suite_selection(log: "RunEventLog", spec_id: str, record: dict) -> dict:
+    """Record the actual shared decision, without paths or private capture."""
+    from suite_lanes import SCHEMA_VERSION
+    if (not isinstance(record, dict) or record.get('schema_version') != SCHEMA_VERSION
+            or not isinstance(record.get('selected'), list)
+            or record.get('verification_lane') != '+'.join(record['selected'])
+            or record.get('source') not in {'scope', 'diff'}
+            or any(type(record.get(key)) is not int or record[key] < 0
+                   for key in ('covered_path_count', 'uncovered_path_count'))):
+        raise ValueError('suite_selection_event_invalid')
+    public = {key: record[key] for key in ('selected', 'source', 'reason_code',
+              'covered_path_count', 'uncovered_path_count', 'override', 'input_sha256')}
+    log.emit('suite_selection', spec_id=spec_id, verification_lane=record['verification_lane'],
+             suite_selection=public)
+    return public
+
+
 def emit_lane_event(
-    log: "RunEventLog", spec_id: str, *, lane: str, parent_tool_calls, worker_wall_s,
-    verifier_wall_s, verifier_dispatches, redispatch_reasons=(),
+    log: "RunEventLog", spec_id: str, *, lane: str, parent_tool_calls, worker_wall_s="unavailable",
+    verifier_wall_s="unavailable", verifier_dispatches, redispatch_reasons=(),
 ) -> dict:
     """Append one `lane_recorded` event: the lane tag plus every lane counter (all required)."""
     from record_metrics import REDISPATCH_REASON_ENUM
@@ -369,6 +407,10 @@ def emit_lane_event(
         "verifier_wall_s": _lane_counter("verifier_wall_s", verifier_wall_s, integer=False),
         "verifier_dispatches": _lane_counter("verifier_dispatches", verifier_dispatches, integer=True),
     }
+    from timing_observations import observe_lane
+    observed = observe_lane(log.nightshift_dir, log.run_id, spec_id,
+        worker_wall_s=worker_wall_s, verifier_wall_s=verifier_wall_s)
+    counters.update(observed)
     reasons = list(redispatch_reasons)
     if any(item not in REDISPATCH_REASON_ENUM for item in reasons):
         raise ValueError(f"redispatch reasons must be within {sorted(REDISPATCH_REASON_ENUM)}")
@@ -478,7 +520,33 @@ def generate_run_id() -> str:
     return "run-" + datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S")
 
 
-def load_events(events_file: Path) -> List[Dict]:
+def _merge_event_streams(streams) -> List[Dict]:
+    """Collapse mirrored copies, retaining every repeated row within a stream.
+
+    A legacy row has no distinct observation identity. Its occurrence number in
+    each source keeps multiplicity while the same occurrence in another root
+    remains a mirror, not another observation.
+    """
+    merged, seen = [], set()
+    for stream in streams:
+        occurrences = {}
+        for row in stream:
+            identity = json.dumps(row, sort_keys=True, separators=(",", ":"))
+            occurrences[identity] = occurrences.get(identity, 0) + 1
+            key = (identity, occurrences[identity])
+            if key not in seen:
+                seen.add(key)
+                merged.append(row)
+    return sorted(merged, key=lambda row: row.get("ts", ""))
+
+
+def load_events(events_file: Path, *, _literal: bool = False) -> List[Dict]:
+    events_file = Path(events_file)
+    if not _literal and events_file.name == "events.jsonl" and events_file.parent.parent.name == "runs":
+        from telemetry_state import event_files
+        install = events_file.parent.parent.parent
+        return _merge_event_streams(load_events(path, _literal=True)
+                                    for path in event_files(install, events_file.parent.name))
     events: List[Dict] = []
     try:
         with open(events_file, "r", encoding="utf-8") as handle:
@@ -566,19 +634,31 @@ def tail_events(events_file: Path, last_n: int = 20) -> List[Dict]:
 
 
 class RunEventLog:
-    def __init__(self, nightshift_dir: Path, run_id: str):
+    def __init__(self, nightshift_dir: Path, run_id: str, *, economics_binding: Path | None = None, economics_provider=None, clock=None):
         self.nightshift_dir = Path(nightshift_dir)
+        self.economics_binding = economics_binding
+        self.economics_provider = economics_provider
+        self.clock = clock
+        self.last_economics_decision = None
+        import re
+        if not isinstance(run_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run_id) is None:
+            raise ValueError("run id must be a bounded path-safe identifier")
         self.run_id = run_id
-        self.events_file = self.nightshift_dir / "runs" / run_id / "events.jsonl"
+        from telemetry_state import telemetry_path
+        self.events_file = telemetry_path(self.nightshift_dir, Path("runs") / run_id / "events.jsonl")
 
     def emit(self, event_type: str, spec_id=None, **kwargs) -> None:
+        from telemetry_state import telemetry_path
+        self.events_file = telemetry_path(self.nightshift_dir, Path("runs") / self.run_id / "events.jsonl")
         event = {
-            "ts": kwargs.pop("ts", _iso_utc_now()),
+            "ts": kwargs.pop("ts", datetime.fromtimestamp(self.clock(), timezone.utc).isoformat() if self.clock else _iso_utc_now()),
             "event": event_type,
             "run_id": self.run_id,
             "spec_id": spec_id,
         }
         event.update(kwargs)
+        if spec_id and event_type in {'heartbeat', 'phase_started', 'phase_finished', 'step_completed'}:
+            self._reconcile_economics(event)
 
         try:
             self.events_file.parent.mkdir(parents=True, exist_ok=True)
@@ -588,8 +668,57 @@ class RunEventLog:
         except OSError as exc:
             _warn(f"warning: failed to write event to {self.events_file}: {exc}")
 
+    def _reconcile_economics(self, event: Dict) -> None:
+        """Reuse the scheduled boundary; no polling thread or lifecycle owner."""
+        import os
+        binding = self.economics_binding or (Path(os.environ['NIGHTSHIFT_ECONOMICS_BINDING'])
+            if os.environ.get('NIGHTSHIFT_ECONOMICS_BINDING') else None)
+        if binding is None and self.economics_provider is None:
+            return
+        import verification_economics as economics
+        transport = self.economics_provider(event['spec_id'], event['event']) if self.economics_provider else json.loads(binding.read_text())
+        if transport is None:
+            return
+        root, spec = Path(transport['root']), Path(transport['spec_file'])
+        if not economics.load_policy(root).get('enabled', False):
+            return
+        if __import__('spec_frontmatter').parse_spec_file(spec).frontmatter.get('id') != event['spec_id']:
+            return  # independent work has its own lineage
+        context = dict(transport.get('context', {}))
+        intent = context.pop('intent', {})
+        prior = next((row for row in reversed(self.read_all()) if row.get('spec_id') == event['spec_id']
+                      and row.get('event') in {'heartbeat', 'phase_started', 'phase_finished', 'step_completed'}), None)
+        def timestamp(value):
+            try:
+                return datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
+            except (ValueError, TypeError, OverflowError):
+                return None
+        phase = (prior or event).get('phase')
+        stage = 'implementation' if phase in {'implementation', 'test_writing'} else 'native' if phase == 'validation' else 'human_queue_wait' if event.get('waiting_on') else 'preparation'
+        if prior is not None:
+            identifier = hashlib.sha256(json.dumps([prior, event], sort_keys=True).encode()).hexdigest()
+            context['boundary'] = {**context.get('boundary', {}), 'interval': {'id': identifier,
+                'stage': stage, 'start': timestamp(prior.get('ts')), 'end': timestamp(event.get('ts'))}}
+        command = intent.get('command') or 'scheduled task reconciliation'
+        proposal = economics.pinned_proposal(Path(transport['repository']), spec,
+            source_ref=transport.get('source_ref', 'HEAD'), command=command,
+            action='task_boundary', action_id='scheduled-task-boundary',
+            expected_new_evidence=intent.get('expected_new_evidence', ''),
+            changed_boundary=intent.get('changed_boundary', ''))
+        self.last_economics_decision = economics.checkpoint(root, spec, run_id=self.run_id,
+            proposal=proposal, context=context)
+        # Indexed economics decisions remain tracked authority. This operational
+        # snapshot is run telemetry and follows the selected storage mode.
+        from telemetry_state import telemetry_path
+        snapshot = telemetry_path(self.nightshift_dir, Path("metrics") / "economics" / self.run_id / (event['spec_id'] + '.json'),
+            postcommit=not self.events_file.resolve().is_relative_to(self.nightshift_dir.resolve()))
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        snapshot.write_text(json.dumps(self.last_economics_decision, sort_keys=True) + "\n")
+
     def read_all(self) -> List[Dict]:
-        return load_events(self.events_file)
+        from telemetry_state import event_files
+        return _merge_event_streams(load_events(path, _literal=True)
+                                    for path in event_files(self.nightshift_dir, self.run_id))
 
     def find_last_step(self, spec_id: str) -> Optional[Dict]:
         for event in reversed(self.read_all()):
@@ -631,7 +760,8 @@ def main(argv=None) -> int:
     lane.add_argument("--spec-id", required=True)
     lane.add_argument("--lane", required=True)
     for field in LANE_COUNTER_FIELDS:
-        lane.add_argument("--" + field.replace("_", "-"), required=True, type=_count_arg,
+        lane.add_argument("--" + field.replace("_", "-"), required=field not in {"worker_wall_s", "verifier_wall_s"},
+                          default="unavailable", type=_count_arg,
                           help="a non-negative number or 'unavailable'")
     lane.add_argument("--redispatch-reason", action="append", default=[])
     args = parser.parse_args(argv)

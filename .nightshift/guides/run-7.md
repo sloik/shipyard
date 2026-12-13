@@ -5,6 +5,16 @@ Requires: a ready spec in an installed project; read the parts in order: `run.md
 
 # Run guide, part 7 of 8
 
+## Advisory merge preview before this gate (SPEC-NS-KIT-310)
+
+Run `python3 .nightshift/kickoff_preflight.py merge-preview --repo <project-root>
+--candidate <candidate-sha> --main-branch <main> --specs-dir <kit>/specs` and retain
+its branch/path conflicts in the run log. It calls actual merge-tree --write-tree
+against main and every open in_progress lane head. Unavailable preview is named;
+no clean preview grants acceptance, and conflict advice is not a new veto. The
+serialized integration owner still performs its own authoritative merge check.
+
+
 ### Step 6: Post-run resolution
 
 When the agent completes, run **Step 5c first** — dispatch the verifier and validate its
@@ -28,74 +38,43 @@ See `guides/kickoff.md`.
 
 > Because the run was launched in the background (Step 5), read the worktree `<branch>` and `<path>` used in the commands below from the **completion notification's result payload** — there is no foreground return value. Also `TaskStop` the liveness watchdog now if it is still armed.
 
-**Parent tool-call tally (mandatory — R1/R2, SPEC-ARGO-059).** Every completed kickoff resolution
-records the parent coordinator's own tool-call count for this pass in a git-tracked artifact — not
-optional, not left to discretion. **Counted:** every tool call the parent itself makes, starting
-immediately after launching the run agent (Step 5) and ending at this pass's terminal resolution
-(the `done` or `blocked` lifecycle commit below) — monitoring, the Step 5c verifier dispatch and
-audit, the evidence gate, and the resolution commit itself all count. **Not counted:** anything the
-launched run worker or the Step 5c verifier did inside their own agent invocations — the worker's
-count is already captured separately (the Agent completion notification's `tool_uses` field).
-There is no API-level ground truth to check this against: it is necessarily a self-tally the parent
-keeps and reports as it goes, not an independently audited number — state it as counted, never
-rounded or estimated. Record it in the terminal lifecycle commit (`done` or `blocked`, both below,
-`commit-backed` policy only — see note there for `private-local`) as two trailers, never only in the
-report or the gitignored progress artifact:
-
-```
-Nightshift-Parent-Tool-Calls: <N>
-Nightshift-Resolution-Kind: <verifier-dispatched|self-verified|self-verified-experimental>
-```
+Before terminal resolution, follow the mandatory [parent tool-call tally](kickoff.md#parent-tool-call-tally).
 
 `Nightshift-Resolution-Kind` has three values, and a bare guess is never acceptable — record what
 this pass actually did (SPEC-ARGO-061 R1/R3):
 
-- **`verifier-dispatched`** — Step 5c's dispatch step was actually executed for this pass: an
-  independent `nightshift-verifier` agent was launched. **The only normal path**, since Step 5c is
-  mandatory for every spec, including docs/protocol-type specs with no test suite (SPEC-ARGO-061 R1
-  decision; the (a-alt) brief in Step 5c is what makes that practical, not an excuse to skip
-  dispatch). This value covers **every** outcome of a real dispatch attempt, not only a clean
-  `pass` — a `fail` verdict, a `GATE: reject` (unauditable verdict), or an agent that launched but
-  produced no usable verdict are still `verifier-dispatched`; the *quality* of what dispatch
-  produced is recorded separately, via `Nightshift-Evidence-Verifier` and `Nightshift-Blocker-Class:
-  evidence_gap` on the resulting `blocked` commit, never by reaching for a different
-  `Resolution-Kind` value. `Resolution-Kind` answers one question only — did Step 5c's dispatch
-  mechanism run for this pass, or was it deliberately bypassed — so a legitimate `blocked`
-  resolution after a failed or unauditable verdict is `verifier-dispatched`, same as a `done` one.
-  The one case dispatch never ran at all — the verifier agent's *launch itself* was rejected
-  (SPEC-ARGO-037's `launch_failure` outcome, Step 5's launch-rejection branch) — is still recorded
-  as `verifier-dispatched` here too: the parent attempted Step 5c's mandatory dispatch as required,
-  the launch failure is what the controller-backed unblock/retry path and the SPEC-ARGO-037 outcome
-  row exist to capture, and it is not evidence of a bypassed Step 5c the way a self-verified value
-  would be.
-- **`self-verified-experimental`** — dispatch was **deliberately** not performed for this pass,
-  solely because this run was pre-designated, before it started, as a bounded comparison sample for
-  a self-verified-arm measurement. This is the **only** sanctioned use of self-verification going
-  forward — narrow, pre-declared, and never opportunistic ("this one looked easy to self-check" is
-  not a qualifying reason). A pass using this value MUST also carry a
-  `Nightshift-Experimental-Sample-For: <designating-spec-id>` trailer and a one-line reason in the
-  commit body naming which comparison pair it fills. The originating designation was
-  `SPEC-ARGO-038-001` (project-local, Argo Home); **`SPEC-ARGO-038-001` is superseded by canonical
-  `SPEC-223`** (`canonical/specs/SPEC-223-measure-verified-versus-self-verified-context-spend.md`),
-  which is itself currently blocked pending exactly this sample type. Before designating a new
-  sample, read the currently-live designating spec's own file for the exact count/status required —
-  do not assume `SPEC-ARGO-038-001` is still the live target, and do not assume `SPEC-223` will
-  remain the only legitimate designator going forward; a later spec may supersede it in turn.
-  `SPEC-ARGO-038-001` remains the historical discovery/partial-evidence record and is not deleted
-  from this text.
-- **`self-verified`** (without `-experimental`) — reserved for a pass where this convention did not
-  exist yet or was not followed. **As of SPEC-ARGO-061, a bare `self-verified` on any new commit is
-  itself a protocol violation, not a legitimate outcome** — R1's decision closed the "rare case
-  dispatch could not happen" carve-out that used to justify it. If dispatch genuinely cannot happen
-  (e.g. verifier agent launch failure), that is a `launch_failure` under the SPEC-ARGO-037 outcome
-  recording and the controller-backed unblock/retry path — it does not fall back to the parent
-  self-verifying and writing plain `self-verified`. A future reader must not confuse a bare
-  `self-verified` commit with a deliberate `self-verified-experimental` one: the trailer value is
-  the whole distinction, and the two are never interchangeable or backfillable into each other.
+- **`verifier-dispatched`** — the mandatory Step5c dispatch ran or its launch was
+  attempted. This is every normal outcome, including pass, fail, `GATE: reject`,
+  launched-without-usable-verdict and rejected launch (`launch_failure`,
+  SPEC-ARGO-037). Record quality separately in `Nightshift-Evidence-Verifier`
+  and `Nightshift-Blocker-Class: evidence_gap` on blocked commits; launch failures
+  use controller-backed unblock/retry and the SPEC-ARGO-037 outcome row. Neither
+  failed evidence nor rejected launch authorizes self-verification. This kind
+  records dispatch versus deliberate bypass, for both done and blocked.
+- **`self-verified-experimental`** — dispatch was deliberately skipped solely for
+  a bounded self-verified-arm comparison designated **before** the run. Never use
+  opportunistically. Require `Nightshift-Experimental-Sample-For: <designating-spec-id>`
+  and a one-line commit-body reason naming its comparison pair. The original
+  project-local Argo Home `SPEC-ARGO-038-001` is superseded by canonical `SPEC-223`
+  (`canonical/specs/SPEC-223-measure-verified-versus-self-verified-context-spend.md`),
+  currently blocked awaiting this sample type. Read the live designator’s file
+  for exact count/status before designating: later specs may supersede SPEC-223.
+  Keep SPEC-ARGO-038-001 as the historical discovery/partial-evidence record.
+- **`self-verified`** — historical passes before this convention or passes violating
+  it. Since SPEC-ARGO-061 this value on any new commit is a protocol violation,
+  never a legitimate fallback. R1 removed the rare-undispatchable carve-out:
+  unavailable dispatch is SPEC-ARGO-037 `launch_failure` plus controller-backed
+  unblock/retry, never parent self-check. Bare and experimental values are never
+  interchangeable or backfillable; their trailer is the distinction.
 
 **Evidence gate (all seven must pass to merge):**
 
 The parent seals complete first-projection metadata from truthful inputs before `started`. Pending projection preserves accepted `done`; retry `queue.recover_terminal_projection(handle)` without application gates, remerge or replacement admission (GIT.md).
+
+For accepted Done refused before `started` solely by unchecked completed LE IDs,
+use [unchecked LE recovery](../GIT.md#accepted-unchecked-le-bookkeeping-recovery-spec-ns-kit-265):
+original accepted evidence/worker only; `unchecked_le_recovery=request` names the
+original failure and reason. Preserve ordinary hooks, release and cleanup gates.
 
 1. **Report exists** — `reports/YYYY-MM-DD-nightshift-report-<SPEC-ID>.md` (the Step 14 path) is present in the worktree.
 2. **Tests passed** — report contains no `❌` on test-result lines.
@@ -144,6 +123,9 @@ The parent seals complete first-projection metadata from truthful inputs before 
    `unblock_spec.py`'s only parseable record of which paths still need an
    amendment (R8). `SCOPE-CHECK: not_run` satisfies check 6 mechanically (R9)
    but is still recorded verbatim, never silently folded into `clean`.
+   `SCOPE-CHECK: refused` (BUG-NS-KIT-328) fails check 6 before any path is
+   classified: the baseline is obsolete or the pair cannot be decided. Follow
+   its `correction:` line (a NEW intake), never rewrite the old pair.
 7. **Head bound** (BUG-NS-KIT-107) — the merge target is the verified revision, never a
    branch name. `<candidate-sha>` is the exact `--head` given to `prepare-dispatch` (the
    `worker_done_head` recorded at the `TERMINAL` wake). Run `python3 .nightshift/verification_report.py
@@ -164,7 +146,7 @@ git worktree remove <path>
 git branch -d <branch>
 ```
 
-After the post-merge full suite, run `python3 release_coordinator.py --record-suite-run --duration-s <seconds> --passed` (or `--failed`; kit repository: `canonical/`); it prints a WARNING at 1.6x growth and never blocks.
+For canonical release-impact Done, use `python3 canonical/release_coordinator.py --qualify` from the repository root; retain its native receipt, not a manual timing/pass record. Follow [canonical qualification](../GIT.md#canonical-native-qualification): shared completion/hook gates, named refusal recovery, eligible reuse and current-fleet limits. Preserve required fresh-main validation; do not add a duplicate FULL merely to record the same qualified cut.
 
 In `commit-backed`, first record the SPEC-291 transition artifact for the
 evidence-gated `in_progress -> done` transition about to be made — its reason
@@ -208,6 +190,7 @@ Produce this block with the command below; never type it by hand:
 ```bash
 python3 .nightshift/record_metrics.py --commit-terminal --spec-id <spec-id> --outcome done \
   --body-file <body.txt> --path <spec-file> --path <reports/<spec-id>/artifacts dir> \
+  --install-dir .nightshift --run-id <run> \
   --verdict <reports/<spec-id>/verifier-verdict.json> \
   --evidence-report pass --evidence-tests pass --evidence-code pass \
   --parent-tool-calls <N|unavailable> --resolution-kind <verifier-dispatched|self-verified|self-verified-experimental> \
@@ -216,7 +199,7 @@ python3 .nightshift/record_metrics.py --commit-terminal --spec-id <spec-id> --ou
 
 `--commit-terminal` (BUG-NS-KIT-139) builds the eleven required `Nightshift-*` trailers, refuses (exit 2, no commit) when an input or the verdict is missing, and commits only the `--path` list. The verifier and ACs values come from the verdict file; the other evidence values and the tally have no default. `--parent-tool-calls unavailable` is the explicit "not tallied" value (never drop the line). Optional: `--scope-check`, `--merged-revision`, `--unblock-rung`, `--experimental-sample-for` (only for `self-verified-experimental`, naming the live designating spec: read its file before writing it). For a raw `git commit`, paste the output of `record_metrics.py --render-terminal-trailers` with the same flags instead; never type the block by hand.
 
-**Lane event (SPEC-NS-KIT-108).** With this commit, emit the run's lane event: `python3 .nightshift/loop_events.py lane ... --lane full` (`--lane small` under the small-spec checklist); the arguments and counters are in `kickoff.md` § Lane telemetry. Same `<N>` as the trailer above.
+**Lane event (SPEC-NS-KIT-108).** Before this commit, emit the run's lane event: `python3 .nightshift/loop_events.py lane ... --lane full` (`--lane small` under the small-spec checklist); the arguments and counters are in `kickoff.md` § Lane telemetry. Same `<N>` as the trailer above.
 
 **BUG-017 — one contiguous trailer paragraph, no exceptions.** If this session's
 attribution convention also requires trailers such as `Co-Authored-By:` or
@@ -237,13 +220,20 @@ trailer — `Nightshift-*` and attribution alike — as one uninterrupted run of
 
 **Verification timing instrumentation (SPEC-NS-KIT-002-001, additive).** Observation only —
 it never relaxes any gate above. The parent records, with the controller's own clock, one
-record per verifier dispatch and one per coordination stage, then adds the printed trailers to
-the contiguous block above:
+record per verifier dispatch and one per coordination stage. Use the terminal API with
+`--install-dir .nightshift --run-id <run>` as shown above: it loads the timing sidecar
+and appends timing trailers inside its single generated block; never put trailers in
+`--body-file`. A repeated subject or trailer-shaped final body paragraph is refused
+with exit 2 before telemetry preparation or staging. Exit 0 means committed; exit 1
+means an assembled disclosure/missing-trailer, staging or Git failure; input/build/
+telemetry-preparation refusals also use exit 2. Selected telemetry is folded into
+that commit in tracked mode and stays ignored in state-dir mode. No later
+evidence commit is needed. Actual postcommit receipts retain observed times:
 
 ```bash
 python3 .nightshift/record_metrics.py --record-timing dispatch --spec-id <spec-id> \
   --metrics-dir .nightshift/metrics --timing-json \
-  '{"dispatch":1,"started_at":"<utc>","ended_at":"<utc>","outcome":"pass|fail|no_verdict|rejected|other","redispatch_reason":null}'
+  '{"run_id":"<run>","dispatch":1,"started_at":"<utc>","ended_at":"<utc>","outcome":"pass|fail|no_verdict|rejected|other","redispatch_reason":null}'
 python3 .nightshift/record_metrics.py --record-timing stage --spec-id <spec-id> \
   --metrics-dir .nightshift/metrics --timing-json '{"stage":"verifier","seconds":<n>|"unavailable"}'
 python3 .nightshift/record_metrics.py --render-timing-trailers --spec-id <spec-id> \
@@ -343,3 +333,9 @@ Native evidence, recovery and historical-count unavailability: see `run-6.md` §
 See ORCHESTRATOR.md (BUG-NS-KIT-173).
 
 Self-spec retry: GIT.md (SPEC-NS-KIT-172).
+
+
+Before preparation or any sample, follow the mandatory
+[launch reconciliation](kickoff.md#current-launch-reconciliation-spec-ns-kit-298).
+
+Before terminal publication, read [attested terminal disclosure](run-8.md#attested-terminal-disclosure-spec-ns-kit-281).

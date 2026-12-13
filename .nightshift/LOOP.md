@@ -393,12 +393,12 @@ Also verify the configured commands are present before execution:
 - `research` domain: skip build/test/lint; verify tool availability per LOOP-DOMAIN-MAP.md
 - `analysis` domain: skip build/test/lint; verify data/tool availability per LOOP-DOMAIN-MAP.md
 
-This sub-phase runs the baseline execution gate: `commands.test` is mandatory, lint/type-check are diagnostic only, and the gate allows up to 3 repair attempts before blocking. If this sub-phase blocks, write a BLOCKED report with `failure_class: "baseline_red"`.
+For legacy/opted-out plans this sub-phase runs the baseline execution gate: `commands.test` is mandatory, lint/type-check are diagnostic only, and the gate allows up to 3 repair attempts before blocking. If this sub-phase blocks, write a BLOCKED report with `failure_class: "baseline_red"`.
 
 **What to do:**
 1. Verify git working tree is clean (no uncommitted changes)
    - If dirty: follow `GIT.md` § Baseline and Dirty Tree
-2. Run the full test suite for the project (use `config.yaml` → `commands.test`)
+2. For legacy plans run the full baseline suite (`commands.test`). With enabled task-lineage admission, require a named unresolved comparison first; otherwise retain the candidate-suite obligation for candidate verification.
    - **Apply the Test Timeout Protocol** (see section below Test Gate) to wrap the command if timeout is configured
    - This is a **GATE** — see "Test Gate" below
 3. Run all static analysis tools (lint, type-check, format check)
@@ -542,6 +542,8 @@ This protocol applies whenever running `commands.test`, both in Step 1 (Pre-Flig
 4. **Record in metrics:**
    - `phases.preflight.test_hang_detected: false` (or `true` if timeout was hit in pre-flight)
    - `phases.validation.test_hang_detected: false` (or `true` if timeout was hit in validation)
+
+**Several suites (SPEC-NS-KIT-348).** `commands.test` may instead be a list of named suites, each `{name, command, timeout_s}`, with an optional shared `commands.test_build: {command, timeout_s}`. Then run the build once under its own `timeout_s` (not charged to any suite), then every suite in declared order, each wrapped with its own `timeout_s` (`commands.test_timeout_s` does not apply). A failed or timed-out build fails the step naming the build, and no suite runs. Run every suite even after one fails; any failure or timeout fails the step and names each failing suite (`commands.test suite '<name>' timed out after <N>s`). `preflight.py` and `run_validation.py` do exactly this. An invalid list (empty, duplicate or malformed name, missing command, non-positive bound, combined with `commands.suites`/`domain_*`, or used in `stacks.<x>.commands.test`) is a blocking failure, never "not configured". A string `commands.test` keeps the protocol above unchanged.
 
 ---
 
@@ -1582,17 +1584,41 @@ If the trigger condition is not met, skip silently. Do not log the skip and do n
    Issue: <what's wrong in the actual code>
    Recommendation: <how to fix it>
    ```
-4. If any **blocking** issues:
-   - Fix the code
-   - Go back to step 8 (implementation)
-   - Re-run full validation
-   - Re-review once fixed
-5. If only **warnings** or **notes**:
-   - Log them for knowledge/metrics
-   - Optionally create a TODO for future work
-   - Proceed to next step
-6. Track review cycles:
-   - Metrics log: how many full review rounds did this spec require?
+4. Record each post-implementation persona round through the source-bound
+   `.nightshift/persona_review.py` controller (SPEC-NS-KIT-287), using the actual
+   spec/run/persona, reviewer and controller identities, baseline/head SHA and
+   `full|diff` mode. Review the pinned committed implementation; checkpoint
+   uncommitted implementation/fixes under GIT.md before claiming source coverage.
+   Every finding needs a stable ID, supplied class and `{path,line}` location.
+   The controller derives blob/location digests; do not supply those as evidence.
+5. Follow the controller action, rather than an unbounded patch/re-review loop:
+   - `patch`: fix every instance of each class, go back to step8 and re-run full
+     validation. Supply the complete instance list from the old reviewed head;
+     the controller independently scans the approved class rule and candidate.
+   - `rethink`: after the second failed round, stop patching. The parent uses
+     `recovery_convergence.RepairRoute.FRESH_SPECIALIST` and the returned rethink
+     brief for round3, preserving existing work. This is not a new verifier repair
+     allowance; existing keyed parent dispatch/budget ownership remains binding.
+   - `full_clearance`: a clean diff-only observation is not approval. Run a full
+     review at the same head/logical round before proceeding. Round1 is always
+     full; only intermediate later persona checks may be diff-only.
+   - `accept`: only a full review with no required open finding proceeds. Record
+     warnings/notes, their existing dispositions/rationales and optional TODOs.
+   - `stalled`: the existing greater-than5 backstop applies even if a caller
+     bypassed the earlier rethink route. Retain the failure and diagnose it.
+6. The append-only finding ledger counts unchanged repeats without raising them
+   again or disposing the original finding. Changed containing blobs are reviewed
+   again. Metrics record `persona_rounds_to_pass` per persona/run separately from
+   verifier rounds. Unknown/incomplete histories remain unknown.
+
+The CLI contract and class-fix schema are in REVIEW.md. A missing class, incomplete
+instance list or unreadable/unclassifiable source refuses before an acceptance
+record. Full persona clearance gates new Done publication through the existing
+finding lock; blocked/closed outcomes retain their own existing requirements.
+The verifier always uses the full surface: shared prepare-dispatch refuses any
+non-full `review_mode` with `persona_verifier_diff_only_refused`, before source or
+native work. No persona result replaces the fresh independent verifier per head,
+red proof, scope, evidence, integrity or fresh-main gates.
 
 **Why:** Independent review catches blind spots. Code written in one context (implementation) is easier to review in a fresh context.
 
@@ -1902,6 +1928,8 @@ checkpoint.save_checkpoint(
 ```
 
 **Commit message format:** `GIT.md` § Commit Format is the source of truth.
+
+**Canonical release-impact completion:** Follow `GIT.md` § Canonical native qualification before new Done: `python3 canonical/release_coordinator.py --qualify` is the shared authority, with `NS-RELEASE-QUALIFICATION` recovery through the same command. Preserve normal board/store/terminal-hook and independent acceptance gates. A manual timing/pass record, focused or fast tier cannot qualify; unrelated Draft authoring adds no FULL. Eligible native reuse does not waive the original fresh-main validation or current-fleet release checks.
 
 **Merge to main:** See `GIT.md` § Merge and Post-Merge Validation.
 After all commits for the spec are done and tests pass:
@@ -2553,6 +2581,19 @@ gates remain strict.
   `verification.requested` checkpoints. It refuses if the worker head moved. The private dir holds
   only `brief.md`, `plan.json` and the surface; the result goes to
   `.nightshift/reports/<ID>/handoff.json`.
+- **Testing / Risk / How to revert (SPEC283).** For source specs created on or after
+  2026-11-08, worker JSON supplies nonempty `testing`, `risk`, `how_to_revert`; never
+  `directed_by`. Parent reads the trusted main spec date (undated new source uses
+  committed birth; invalid dates refuse), records the full worker-done head, and
+  calls `issue_parent_handoff_direction(request, directory=<parent-private>,
+  directed_by=<actual owner/parent identity>, worker_identity=<actual worker identity>)`.
+  Keep this private sealed context and its returned digest outside project/worker
+  control. Parent alone adds `--worker-handoff <worker-json> --parent-direction
+  <parent-context> --parent-direction-sha256 <parent-recorded-pin>` to the command.
+  Ordinary revert text names that exact full head and a procedure; `irreversible:`
+  requires a reason and retains the payload's head binding. Changed/foreign context,
+  worker attribution, conflicting head or missing fields refuse before handoff
+  completion. Pre-cutover handoffs without fields remain valid.
 - **Diagnostics.** `suite-sample --output-dir <private>` persists the full output (fsync) and
   prints a bounded summary: path, sha256, head/tail and `NS-EXIT=<code>`. Native exit, diagnostic
   inventory, transport and cleanup are separate fields (`run_native_observed`): an inventory
@@ -2577,3 +2618,52 @@ report "owner needed". Do not kill, restart or retry the worker because of this
 wait; ask the worker and the owner before any stall action. Terminal states still
 win. Without a valid wait declaration, the existing phase/20/40-minute ladder
 and silent-worker stall behavior remain unchanged.
+
+
+## Task-lineage admission (SPEC-NS-KIT-298)
+
+When verification economics is enabled, the current launch consumer and
+[run-3 task-lineage contract](guides/run-3.md#opt-in-verification-economics-at-parent-boundaries-spec-ns-kit-298)
+govern every supported preparation and native sample. The required candidate
+suite remains owed. Unconditional baseline execution and paired sampling clauses
+apply only to legacy/opted-out plans; enabled plans require a named unresolved
+comparison before any costly baseline preparation. Existing owner concerns hold
+mandatory launches too until exact bounded disposition. Reuse eligible evidence
+and original indexed owner/read authority without duplicate approval waits.
+Independent work can progress while another lineage holds. Only the existing
+parent queue integrates accepted code and proves main ancestry before delivered
+Done; a status-only exception explicitly records unmerged code. Raw shell and
+opted-out routes are unprotected; no separate polling/lifecycle owner is added.
+
+## Optional project verify command boundary (SPEC289)
+
+A configured project verifier uses the committed optional contract and the normal
+`verification_report.run_project_verifier` parent seam. Only explicitly allowlisted
+`doctor` and `prove` run in a fresh isolated data root; no drive, inspect or shell
+permission is granted. Unsupported host isolation refuses. Follow
+[the verify contract](guides/verify-cli.md) for head coordinates, retained state
+readback, cleanup survival and skipped-step refusal. Existing independent verdict,
+sampling, risk, repair, attestation and fresh-main suite gates remain required.
+
+### Change-derived risk and existing review gates (SPEC-NS-KIT-285)
+
+Use the committed parent-derived `risk_policy` for the exact candidate. For a
+high-tier candidate, prepare both assigned isolated full-review passes before
+launching either, retain each independent verdict, and obtain exact-head/tier
+owner sign-off with evidence-read acknowledgement. See
+[SPEC-GUIDE.md](SPEC-GUIDE.md#preparing-change-derived-risk-reviews-spec-ns-kit-285)
+for the shared preparation and merge-gate entrypoints. A changed head requires
+fresh policy/reviews/approval. Every tier retains the ordinary independent
+verifier, red-proof binding, evidence and integrity gates. Risk authorization
+cannot clear finding/persona, deployment, sampling or scored-confidence holds.
+
+## Ordinary candidate handoff coverage (SPEC318)
+
+Before verifier dispatch, retain one current R/AC-to-check/intended-behavior map in
+the existing run report, then bind its exact candidate/contract/check identities
+through normal preparation and parent completion. Use the schema in
+[worker-small](guides/worker-small.md#candidate-handoff-coverage-spec318). Missing or
+stale structure refuses; it never establishes assertion relevance or correctness.
+Independent reviewers can reject disconnected/tautological checks despite complete
+structure. Keep original receipts, owner-authorized non-test routes and all
+existing suite/independence/containment/sole-owner lifecycle gates.

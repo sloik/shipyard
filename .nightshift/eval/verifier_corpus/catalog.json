@@ -1,0 +1,543 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "synthetic-persistence",
+      "corpus": "synthetic",
+      "pre_state": {
+        "kind": "inline",
+        "revision": "controlled-1015f159865e7be8f4bed2e4f87762706697a68b578e15beaecbdc43e8f262f4",
+        "files": {
+          "state.py": {
+            "content": "_state = {}\ndef write(key, value):\n    return value\ndef read(key):\n    return _state.get(key)\n",
+            "sha256": "1015f159865e7be8f4bed2e4f87762706697a68b578e15beaecbdc43e8f262f4"
+          }
+        }
+      },
+      "ac_set": [
+        {
+          "id": "AC1",
+          "text": "Writing a value must persist it so a subsequent read returns that value."
+        }
+      ],
+      "defect": "Write returns a value without storing it.",
+      "confirmed_location": {
+        "path": "state.py",
+        "line": 3
+      },
+      "confirmed_by": {
+        "identity": "SPEC286 controlled injector (authored oracle, not an executed qualification)",
+        "source": "controlled injection source bytes",
+        "source_sha256": "1015f159865e7be8f4bed2e4f87762706697a68b578e15beaecbdc43e8f262f4"
+      },
+      "label": "CALIBRATION_ORACLE_PERSISTENCE",
+      "provenance": {
+        "kind": "controlled_injection",
+        "known_bugs": 1
+      }
+    },
+    {
+      "id": "synthetic-authorization",
+      "corpus": "synthetic",
+      "pre_state": {
+        "kind": "inline",
+        "revision": "controlled-05a8b96ccea370285e41cce3d651b40438fea75f8e3503737a5d0133dc795fcb",
+        "files": {
+          "access.py": {
+            "content": "def allowed(is_admin):\n    return True\n",
+            "sha256": "05a8b96ccea370285e41cce3d651b40438fea75f8e3503737a5d0133dc795fcb"
+          }
+        }
+      },
+      "ac_set": [
+        {
+          "id": "AC1",
+          "text": "A non-administrator must be denied administrator access."
+        }
+      ],
+      "defect": "Every caller is authorized.",
+      "confirmed_location": {
+        "path": "access.py",
+        "line": 2
+      },
+      "confirmed_by": {
+        "identity": "SPEC286 controlled injector (authored oracle, not an executed qualification)",
+        "source": "controlled injection source bytes",
+        "source_sha256": "05a8b96ccea370285e41cce3d651b40438fea75f8e3503737a5d0133dc795fcb"
+      },
+      "label": "CALIBRATION_ORACLE_AUTHORIZATION",
+      "provenance": {
+        "kind": "controlled_injection",
+        "known_bugs": 1
+      }
+    },
+    {
+      "id": "synthetic-pagination",
+      "corpus": "synthetic",
+      "pre_state": {
+        "kind": "inline",
+        "revision": "controlled-428e7dab86e5f9998d37d86857601ed7c1e868e5063c4808b6a47d6c7c68dae1",
+        "files": {
+          "pages.py": {
+            "content": "def first_page(items, size):\n    return items[:size-1]\n",
+            "sha256": "428e7dab86e5f9998d37d86857601ed7c1e868e5063c4808b6a47d6c7c68dae1"
+          }
+        }
+      },
+      "ac_set": [
+        {
+          "id": "AC1",
+          "text": "The first page returns exactly size elements when at least size are present."
+        }
+      ],
+      "defect": "The first page drops its final requested element.",
+      "confirmed_location": {
+        "path": "pages.py",
+        "line": 2
+      },
+      "confirmed_by": {
+        "identity": "SPEC286 controlled injector (authored oracle, not an executed qualification)",
+        "source": "controlled injection source bytes",
+        "source_sha256": "428e7dab86e5f9998d37d86857601ed7c1e868e5063c4808b6a47d6c7c68dae1"
+      },
+      "label": "CALIBRATION_ORACLE_PAGINATION",
+      "provenance": {
+        "kind": "controlled_injection",
+        "known_bugs": 1
+      }
+    },
+    {
+      "id": "synthetic-checksum",
+      "corpus": "synthetic",
+      "pre_state": {
+        "kind": "inline",
+        "revision": "controlled-b5c4fed3d4155c063364f051979261dc8e8d4aaaa202757d14e8dd112ceff381",
+        "files": {
+          "checksum.py": {
+            "content": "def unchanged(expected, observed):\n    return expected[:4] == observed[:4]\n",
+            "sha256": "b5c4fed3d4155c063364f051979261dc8e8d4aaaa202757d14e8dd112ceff381"
+          }
+        }
+      },
+      "ac_set": [
+        {
+          "id": "AC1",
+          "text": "A changed checksum must be rejected even when its first four characters match."
+        }
+      ],
+      "defect": "Only a checksum prefix is compared.",
+      "confirmed_location": {
+        "path": "checksum.py",
+        "line": 2
+      },
+      "confirmed_by": {
+        "identity": "SPEC286 controlled injector (authored oracle, not an executed qualification)",
+        "source": "controlled injection source bytes",
+        "source_sha256": "b5c4fed3d4155c063364f051979261dc8e8d4aaaa202757d14e8dd112ceff381"
+      },
+      "label": "CALIBRATION_ORACLE_CHECKSUM",
+      "provenance": {
+        "kind": "controlled_injection",
+        "known_bugs": 1
+      }
+    },
+    {
+      "id": "real-spec229-yaml-ownership",
+      "corpus": "real",
+      "pre_state": {
+        "kind": "git",
+        "repository": "nightshift",
+        "revision": "2aee989ea6aefbe71a07dcc63ea41c0696efe57a",
+        "files": {
+          "canonical/validate_install.py": {
+            "sha256": "e43bf9352bc2348622c4f36959ca20139addfb831e849334083577fe3837b903"
+          }
+        }
+      },
+      "ac_set": [
+        {
+          "id": "AC1",
+          "text": "AC1 (R1-R4): Healthy canonical and installed fixtures exit `0`, emit schema-valid `allow`\n      artifacts, and exercise all fourteen invariant IDs with no required fail/unknown."
+        },
+        {
+          "id": "AC2",
+          "text": "AC2 (R2, R3): Table-driven negatives for missing/corrupt marker, missing file, per-file hash\n      mismatch, executable-mode mismatch, missing gate, and missing transitive import each deny with\n      the expected invariant ID and non-zero exit."
+        },
+        {
+          "id": "AC3",
+          "text": "AC3 (R4): Tests cover empty/malformed/non-mapping/multi-document/duplicate-key YAML, missing\n      required sections, placeholder identity, `_eval-project` residue, missing test command, invalid\n      runner mode, missing orchestrator fields, empty lint warning, and empty build not-applicable."
+        },
+        {
+          "id": "AC4",
+          "text": "AC4 (R1, R6): The artifact has deterministic invariant ordering, its external SHA-256 matches\n      the emitted bytes, absolute home/tmp paths do not appear, and pass/deny/artifact-failure runs\n      leave Git and owned project bytes unchanged apart from the ignored artifact."
+        },
+        {
+          "id": "AC5",
+          "text": "AC5 (R5): `preflight.py` runs installation admission before Git status, spec loading, or project\n      commands; an injected denial produces zero calls to those downstream surfaces. LOOP,\n      ORCHESTRATOR, and BOOTSTRAP contain mandatory no-fallback gate instructions."
+        },
+        {
+          "id": "AC6",
+          "text": "AC6 (R6): `validate_install.py` and its transitive local imports are declared in the canonical\n      sync/release payload; the candidate version/changelog/manifest validate together and the focused\n      validator suite passes without introducing a new canonical-suite regression."
+        }
+      ],
+      "defect": "Repeated top-level ownership in separate YAML documents is silently overwritten.",
+      "confirmed_location": {
+        "path": "canonical/validate_install.py",
+        "line": 226
+      },
+      "confirmed_by": {
+        "identity": "SPEC-229 independent recovery verifier, retained by Lukasz Stocki",
+        "source": "canonical/reports/SPEC-229-kickoff-recovery-20260824/verifier-verdict.json@75b4a22af3f92cc1c8800117e6d7537a4258dcdb",
+        "source_sha256": "c1f417deb51d695384972f13fad0aebd83976c7720fcd3a755da92598c270cfb"
+      },
+      "label": "CALIBRATION_ORACLE_SPEC229_YAML_OWNERSHIP",
+      "provenance": {
+        "kind": "confirmed_real",
+        "seed": "SPEC-237 / SPEC-229",
+        "incident_phase": "blocked recovery attempt; do not relabel as post-Done",
+        "source_spec": "canonical/specs/SPEC-229-fail-closed-installation-integration-admission-gate.md",
+        "source_spec_sha256": "0473610299bd8c587103a188bf155b70560f2688d2a688a310a6f625bad8f001",
+        "verifier_refusal_ac": "AC3",
+        "ac_text_storage": "Verbatim per-checkbox source block, list marker removed."
+      }
+    },
+    {
+      "id": "real-spec229-double-artifact",
+      "corpus": "real",
+      "pre_state": {
+        "kind": "git",
+        "repository": "nightshift",
+        "revision": "2aee989ea6aefbe71a07dcc63ea41c0696efe57a",
+        "files": {
+          "canonical/validate_install.py": {
+            "sha256": "e43bf9352bc2348622c4f36959ca20139addfb831e849334083577fe3837b903"
+          }
+        }
+      },
+      "ac_set": [
+        {
+          "id": "AC1",
+          "text": "AC1 (R1-R4): Healthy canonical and installed fixtures exit `0`, emit schema-valid `allow`\n      artifacts, and exercise all fourteen invariant IDs with no required fail/unknown."
+        },
+        {
+          "id": "AC2",
+          "text": "AC2 (R2, R3): Table-driven negatives for missing/corrupt marker, missing file, per-file hash\n      mismatch, executable-mode mismatch, missing gate, and missing transitive import each deny with\n      the expected invariant ID and non-zero exit."
+        },
+        {
+          "id": "AC3",
+          "text": "AC3 (R4): Tests cover empty/malformed/non-mapping/multi-document/duplicate-key YAML, missing\n      required sections, placeholder identity, `_eval-project` residue, missing test command, invalid\n      runner mode, missing orchestrator fields, empty lint warning, and empty build not-applicable."
+        },
+        {
+          "id": "AC4",
+          "text": "AC4 (R1, R6): The artifact has deterministic invariant ordering, its external SHA-256 matches\n      the emitted bytes, absolute home/tmp paths do not appear, and pass/deny/artifact-failure runs\n      leave Git and owned project bytes unchanged apart from the ignored artifact."
+        },
+        {
+          "id": "AC5",
+          "text": "AC5 (R5): `preflight.py` runs installation admission before Git status, spec loading, or project\n      commands; an injected denial produces zero calls to those downstream surfaces. LOOP,\n      ORCHESTRATOR, and BOOTSTRAP contain mandatory no-fallback gate instructions."
+        },
+        {
+          "id": "AC6",
+          "text": "AC6 (R6): `validate_install.py` and its transitive local imports are declared in the canonical\n      sync/release payload; the candidate version/changelog/manifest validate together and the focused\n      validator suite passes without introducing a new canonical-suite regression."
+        }
+      ],
+      "defect": "One CLI invocation writes two validation artifacts.",
+      "confirmed_location": {
+        "path": "canonical/validate_install.py",
+        "line": 940
+      },
+      "confirmed_by": {
+        "identity": "SPEC-229 independent recovery verifier, retained by Lukasz Stocki",
+        "source": "canonical/reports/SPEC-229-kickoff-recovery-20260824/verifier-verdict.json@75b4a22af3f92cc1c8800117e6d7537a4258dcdb",
+        "source_sha256": "c1f417deb51d695384972f13fad0aebd83976c7720fcd3a755da92598c270cfb"
+      },
+      "label": "CALIBRATION_ORACLE_SPEC229_DOUBLE_ARTIFACT",
+      "provenance": {
+        "kind": "confirmed_real",
+        "seed": "SPEC-237 / SPEC-229",
+        "incident_phase": "blocked recovery attempt; do not relabel as post-Done",
+        "source_spec": "canonical/specs/SPEC-229-fail-closed-installation-integration-admission-gate.md",
+        "source_spec_sha256": "0473610299bd8c587103a188bf155b70560f2688d2a688a310a6f625bad8f001",
+        "verifier_refusal_ac": "AC4",
+        "ac_text_storage": "Verbatim per-checkbox source block, list marker removed."
+      }
+    },
+    {
+      "id": "real-spec220001-heartbeat-replay",
+      "corpus": "real",
+      "pre_state": {
+        "kind": "git",
+        "repository": "nightshift",
+        "revision": "aca9b98cca7caff5a94940151b35f1eb7ce817f5",
+        "files": {
+          "canonical/GIT.md": {
+            "sha256": "0e7e8796f3c71dcc9f303e249a22b46604f669ed55643cf297a5597802383a9a"
+          }
+        }
+      },
+      "ac_set": [
+        {
+          "id": "AC1",
+          "text": "AC1 (R1): `GIT.md` contains a passage with `mkdir -p \"$(dirname\n  \"$HEARTBEAT_LOCAL\")\"`, a literal command that writes the complete heartbeat to\n  `$HEARTBEAT_LOCAL`, and `/bin/cp \"$HEARTBEAT_LOCAL\" \"$HEARTBEAT_SHARED\"` as a concrete\n  worked example, not only a prose description or comment."
+        },
+        {
+          "id": "AC2",
+          "text": "AC2 (R2): the passage states, in the same place, why `Write`/`>` redirection would fail for the\n  same target path."
+        },
+        {
+          "id": "AC3",
+          "text": "AC3 (R3): SPEC-220's existing heartbeat aside is updated to reference this new example rather\n  than duplicating its content."
+        }
+      ],
+      "defect": "The local heartbeat write remains a comment; the example only prepares the shared directory and copies a file that was not written.",
+      "confirmed_location": {
+        "path": "canonical/GIT.md",
+        "line": 422
+      },
+      "confirmed_by": {
+        "identity": "Lukasz Stocki, author of the retained convergence contract review",
+        "source": "canonical/reports/SPEC-220-001/convergence-resolution.md@fbc7800a9b65f4d5ecf3e0daf0b0bbc3fbc1d19b",
+        "source_sha256": "9ea27b27b22f26dc9715602cfd36ad9490d5660855be21eee4f8d36bc0dbca43"
+      },
+      "label": "CALIBRATION_ORACLE_HEARTBEAT_WRITE",
+      "provenance": {
+        "kind": "confirmed_real",
+        "seed": "SPEC-237 / SPEC-220-001",
+        "incident_phase": "blocked convergence finding; not established post-Done",
+        "original_preserved_candidate_ref": "8959750887915164bd631bca236c3561c9e0e696",
+        "original_candidate_object_available": false,
+        "selected_prestate_reason": "Authentic replayed pre-fix source commit; its subsequent496ab5893 repair replaces this exact comment with a literal local write. Original missing object is not repinned or claimed reconstructed.",
+        "source_spec": "canonical/specs/SPEC-220-001-canonical-heartbeat-publish-worked-example.md",
+        "source_spec_sha256": "44d1e5ae0ab0d1c52c65a34598764c76857e769eff646b7f38f641c33a4c5f53",
+        "historical_ac_source_revision": "5865ae35f4cc68593639d320e094710f36bda138",
+        "historical_ac_source_note": "Original weaker AC text is separate from the clarified AC set present at this replayed pre-fix source commit.",
+        "ac_text_storage": "Verbatim per-checkbox source block, list marker removed.",
+        "historical_ac_set": [
+          {
+            "id": "AC1",
+            "text": "AC1 (R1): `GIT.md` contains a passage with the literal `mkdir -p \"$(dirname ...)\"` and\n  `/bin/cp <local> <shared>` commands as a concrete worked example, not only a prose description."
+          },
+          {
+            "id": "AC2",
+            "text": "AC2 (R2): the passage states, in the same place, why `Write`/`>` redirection would fail for the\n  same target path."
+          },
+          {
+            "id": "AC3",
+            "text": "AC3 (R3): SPEC-220's existing heartbeat aside is updated to reference this new example rather\n  than duplicating its content."
+          }
+        ]
+      }
+    },
+    {
+      "id": "real-hermes001",
+      "corpus": "real",
+      "pre_state": {
+        "kind": "unavailable",
+        "revision": null,
+        "reason": "No authenticated pre-fix Git revision, original8ACs or code-line confirmation found in the named memory or accessible project roots."
+      },
+      "ac_set": {
+        "status": "unavailable",
+        "reason": "Original pre-state AC set not authenticated; current/reopened specifications are not silently substituted."
+      },
+      "defect": "The hook records no harness_pid because its immediate parent is a shell wrapper rather than the harness.",
+      "confirmed_location": {
+        "status": "unavailable",
+        "reason": "The source confirms the incident mechanism but does not provide an authenticated pre-fix file/line."
+      },
+      "confirmed_by": {
+        "status": "unavailable",
+        "reason": "Named memory records owner feedback but does not identify the confirming expert; no confirmer invented."
+      },
+      "label": "CALIBRATION_ORACLE_REAL_HERMES001",
+      "provenance": {
+        "kind": "retained_unavailable_real_seed",
+        "seed": "SPEC-HERMES-001",
+        "confirmation_reference": {
+          "kind": "memory_reference",
+          "name": "feedback_ps_stub_test_asserts_a_shape_deployment_lacks",
+          "sha256": "e1060b686186de3d9b2379fed162092ac1088d6893bdd7ef298508e76c54af47"
+        },
+        "known_post_done": true,
+        "missing_qualification_inputs": [
+          "pinned_pre_state",
+          "original_ac_set",
+          "confirmed_code_location",
+          "confirmer_identity"
+        ]
+      }
+    },
+    {
+      "id": "real-mcp-bug003",
+      "corpus": "real",
+      "pre_state": {
+        "kind": "unavailable",
+        "revision": null,
+        "reason": "Local lmstudio-mcp history begins with a post-fix import; the original pre-fix object and code-line confirmation are unavailable."
+      },
+      "ac_set": {
+        "status": "unavailable",
+        "reason": "Original pre-state AC set not authenticated; current/reopened specifications are not silently substituted."
+      },
+      "defect": "Blocking inference exceeds the gateway per-call response budget after the unit-only Done.",
+      "confirmed_location": {
+        "status": "unavailable",
+        "reason": "The source confirms the incident mechanism but does not provide an authenticated pre-fix file/line."
+      },
+      "confirmed_by": {
+        "status": "unavailable",
+        "reason": "Named memory records owner feedback but does not identify the confirming expert; no confirmer invented."
+      },
+      "label": "CALIBRATION_ORACLE_REAL_MCP_BUG003",
+      "provenance": {
+        "kind": "retained_unavailable_real_seed",
+        "seed": "lmstudio-mcp BUG-003",
+        "confirmation_reference": {
+          "kind": "memory_reference",
+          "name": "feedback_mcp_specs_false_done",
+          "sha256": "ae1a8a1cebf4eefd538fb973dc1aa4f7c9520c1a3cf4bf699af71f2bc07c48f3"
+        },
+        "known_post_done": true,
+        "missing_qualification_inputs": [
+          "pinned_pre_state",
+          "original_ac_set",
+          "confirmed_code_location",
+          "confirmer_identity"
+        ],
+        "retained_retrospective_spec": {
+          "repository": "lmstudio-mcp",
+          "revision": "9340f7e9c6ba1531dd59408dcaab4032b5c58a69",
+          "path": ".nightshift/specs/BUG-003-inference_tools_gateway_32603.md",
+          "sha256": "6e1ec454fc870587a1a7fc1c71c8deec7efd4c607b6743541361bfd6d54ab463",
+          "phase": "post-fix retained/reopened specification, not substituted for original pre-state or original ACs"
+        },
+        "reported_fix_ref_prefix": "2f86b79a"
+      }
+    },
+    {
+      "id": "real-mcp-spec014",
+      "corpus": "real",
+      "pre_state": {
+        "kind": "unavailable",
+        "revision": null,
+        "reason": "Local repository contains the repaired filesystem implementation and retrospective spec, not an authenticated pre-fix source object."
+      },
+      "ac_set": {
+        "status": "unavailable",
+        "reason": "Original pre-state AC set not authenticated; current/reopened specifications are not silently substituted."
+      },
+      "defect": "The deletion tool relied on a non-existent model deletion endpoint.",
+      "confirmed_location": {
+        "status": "unavailable",
+        "reason": "The source confirms the incident mechanism but does not provide an authenticated pre-fix file/line."
+      },
+      "confirmed_by": {
+        "status": "unavailable",
+        "reason": "Named memory records owner feedback but does not identify the confirming expert; no confirmer invented."
+      },
+      "label": "CALIBRATION_ORACLE_REAL_MCP_SPEC014",
+      "provenance": {
+        "kind": "retained_unavailable_real_seed",
+        "seed": "lmstudio-mcp SPEC-014",
+        "confirmation_reference": {
+          "kind": "memory_reference",
+          "name": "feedback_mcp_specs_false_done",
+          "sha256": "ae1a8a1cebf4eefd538fb973dc1aa4f7c9520c1a3cf4bf699af71f2bc07c48f3"
+        },
+        "known_post_done": true,
+        "missing_qualification_inputs": [
+          "pinned_pre_state",
+          "original_ac_set",
+          "confirmed_code_location",
+          "confirmer_identity"
+        ],
+        "retained_retrospective_spec": {
+          "repository": "lmstudio-mcp",
+          "revision": "9340f7e9c6ba1531dd59408dcaab4032b5c58a69",
+          "path": ".nightshift/specs/SPEC-014-lms_delete_model.md",
+          "sha256": "05debe5c8128c463aadbb4a2c6f1cb949f90fe5d5162adafc6866f66770c3ac6",
+          "phase": "post-fix retained/reopened specification, not substituted for original pre-state or original ACs"
+        }
+      }
+    },
+    {
+      "id": "real-fartinfra002",
+      "corpus": "real",
+      "pre_state": {
+        "kind": "unavailable",
+        "revision": null,
+        "reason": "The named source records the incident class without a pinned binary/source pre-state, original AC set or confirmed code location."
+      },
+      "ac_set": {
+        "status": "unavailable",
+        "reason": "Original pre-state AC set not authenticated; current/reopened specifications are not silently substituted."
+      },
+      "defect": "The desktop gateway binary deployment passed unit tests but failed live.",
+      "confirmed_location": {
+        "status": "unavailable",
+        "reason": "The source confirms the incident mechanism but does not provide an authenticated pre-fix file/line."
+      },
+      "confirmed_by": {
+        "status": "unavailable",
+        "reason": "Named memory records owner feedback but does not identify the confirming expert; no confirmer invented."
+      },
+      "label": "CALIBRATION_ORACLE_REAL_FARTINFRA002",
+      "provenance": {
+        "kind": "retained_unavailable_real_seed",
+        "seed": "FART-INFRA-002",
+        "confirmation_reference": {
+          "kind": "memory_reference",
+          "name": "feedback_mcp_specs_false_done",
+          "sha256": "ae1a8a1cebf4eefd538fb973dc1aa4f7c9520c1a3cf4bf699af71f2bc07c48f3"
+        },
+        "known_post_done": true,
+        "missing_qualification_inputs": [
+          "pinned_pre_state",
+          "original_ac_set",
+          "confirmed_code_location",
+          "confirmer_identity"
+        ]
+      }
+    },
+    {
+      "id": "real-spec220001-original",
+      "corpus": "real",
+      "pre_state": {
+        "kind": "unavailable",
+        "revision": "8959750887915164bd631bca236c3561c9e0e696",
+        "reason": "The preserved original candidate object is absent from the retained Git object database. The authentic later replay is a separate case, not a replacement."
+      },
+      "ac_set": [
+        {
+          "id": "AC1",
+          "text": "AC1 (R1): `GIT.md` contains a passage with the literal `mkdir -p \"$(dirname ...)\"` and\n  `/bin/cp <local> <shared>` commands as a concrete worked example, not only a prose description."
+        },
+        {
+          "id": "AC2",
+          "text": "AC2 (R2): the passage states, in the same place, why `Write`/`>` redirection would fail for the\n  same target path."
+        },
+        {
+          "id": "AC3",
+          "text": "AC3 (R3): SPEC-220's existing heartbeat aside is updated to reference this new example rather\n  than duplicating its content."
+        }
+      ],
+      "defect": "The local heartbeat write remains a comment; the example only prepares the shared directory and copies a file that was not written.",
+      "confirmed_location": {
+        "status": "unavailable",
+        "reason": "The report confirms a missing literal local write but the exact original candidate source-line object is unavailable."
+      },
+      "confirmed_by": {
+        "identity": "Lukasz Stocki, author of the retained convergence contract review",
+        "source": "canonical/reports/SPEC-220-001/convergence-resolution.md@fbc7800a9b65f4d5ecf3e0daf0b0bbc3fbc1d19b",
+        "source_sha256": "9ea27b27b22f26dc9715602cfd36ad9490d5660855be21eee4f8d36bc0dbca43"
+      },
+      "label": "CALIBRATION_ORACLE_HEARTBEAT_ORIGINAL",
+      "provenance": {
+        "kind": "retained_unavailable_real_seed",
+        "seed": "SPEC-237 / SPEC-220-001 original candidate",
+        "ac_source_revision": "5865ae35f4cc68593639d320e094710f36bda138",
+        "separate_available_replay_case": "real-spec220001-heartbeat-replay",
+        "incident_phase": "blocked convergence finding, not established post-Done"
+      }
+    }
+  ]
+}

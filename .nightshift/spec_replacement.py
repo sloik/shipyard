@@ -58,7 +58,8 @@ def _path(root: Path, relative: str) -> Path:
 
 def _contract(path: Path) -> str:
     parsed = parse_spec_file(path)
-    fm = {k: v for k, v in parsed.frontmatter.items() if k != 'status'}
+    # SPEC-NS-KIT-352: superseded_by is written with the superseded status, so it is not contract.
+    fm = {k: v for k, v in parsed.frontmatter.items() if k not in ('status', 'superseded_by')}
     body = re.sub(r'(?ms)^## State rationale\n.*?(?=^## |\Z)', '', parsed.body)
     return digest({'frontmatter': fm, 'body': body.strip()})
 
@@ -459,6 +460,7 @@ def apply(plan: dict, *, root: Path, store: StatusStore, authorization: str,
                 reason=plan['reason'], specs_dir=path.parent, canonical_dir=path.parent.parent)
             store.transition_commit_backed(path, 'superseded', run_id=run_id, source='coordinator',
                 reason=reason, before_administrative_write=guard,
+                superseded_by=[c['id'] for c in plan['children']],
                 extra_payload={'replacement_plan': plan['digest'], 'replacements': [c['id'] for c in plan['children']],
                                'dependent_dispositions': plan['dependent_dispositions'],
                                'release_disposition': plan['release_disposition'], 'lineage': plan['lineage']})

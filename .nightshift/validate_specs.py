@@ -19,6 +19,7 @@ import hashlib
 import json
 import math
 import re
+from verify_cli import ReceiptSourceContext
 import signal
 import shutil
 import subprocess
@@ -33,7 +34,7 @@ from pathlib import Path
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
-from dependency_registry import DependencyRegistryResolver
+from dependency_registry import DependencyRegistryResolver, parse_requires_specs, reference_findings
 import spec_id as spec_id_grammar
 from deployment_tiers import deployment_block_findings, resolve_deployment_policy
 from lifecycle import migrate_legacy_planning, validate_blocked
@@ -74,7 +75,7 @@ except ImportError:
     # Fallback when run outside the canonical package (e.g. from a project's
     # .nightshift/ copy without spec_frontmatter.py on the path).
     VALID_SPEC_STATUSES = frozenset({
-        "draft", "planned", "ready", "in_progress", "blocked", "done", "superseded",
+        "draft", "planned", "ready", "in_progress", "blocked", "done", "superseded", "closed",
         "active", "retired",   # type: nfr specs only
     })
     NFR_FAMILY_STATUSES = frozenset({"active", "retired"})
@@ -253,30 +254,63 @@ _SCOPE_AMENDMENTS_HEADING = re.compile(r"^## Scope Amendments\s*$([\s\S]*?)(?=^#
 _SCOPE_AMENDMENTS_SEPARATOR = re.compile(r"^\|[\s:|-]*\|?$")
 
 
-def validate_scope_amendments(content: str) -> list[str]:
+def scope_amendment_cells(content: str) -> list[list[str]]:
+    """One raw table parser for BUG304 matching and stricter SPEC312 style."""
+    match = _SCOPE_AMENDMENTS_HEADING.search(content)
+    if not match:
+        return []
+    rows = []
+    for line in match.group(1).split('\n'):
+        stripped = line.strip()
+        if not stripped.startswith('|') or _SCOPE_AMENDMENTS_SEPARATOR.match(stripped):
+            continue
+        cells = [cell.strip() for cell in stripped.strip('|').split('|')]
+        if any(cells) and cells[0] != 'Date':
+            rows.append(cells)
+    return rows
+
+
+def validate_scope_amendments(content: str, frontmatter: dict | None = None, *, exists=None) -> list[str]:
     """Validate ``## Scope Amendments`` rows (SPEC-300-001 R7).
 
     Columns: ``Date | Path or glob | Change (old -> new) | Reason |
     Approved by``. Every non-empty row's ``Approved by`` cell must be
-    exactly ``human`` or ``human:<name>``; the table may be empty.
+    exactly ``human`` or ``human:<name>``; the table may be empty. With the
+    spec's frontmatter, report cells matching no declared write entry. Done
+    diagnostics are advisory; all other states refuse silent amendment no-ops.
+
+    BUG-NS-KIT-329: with the frontmatter, a path cell that names several
+    entries (or is ambiguous) is explained through scope_guard's shared
+    classifier, in the same path-invalid refusal class; ``exists`` is the
+    literal-file view that keeps one existing punctuated path a single path.
+    The explanation grants nothing and replaces no other check.
     """
     match = _SCOPE_AMENDMENTS_HEADING.search(content)
     if not match:
         return []
+    from scope_guard import (amendment_path_matches_write, classify_scope_amendment_cell,
+                             explain_scope_amendment_cell, normalize_scope_amendment_path)
+
     errors: list[str] = []
-    for line in match.group(1).split("\n"):
-        stripped = line.strip()
-        if not stripped.startswith("|"):
-            continue
-        if _SCOPE_AMENDMENTS_SEPARATOR.match(stripped):
-            continue
-        cells = [c.strip() for c in stripped.strip("|").split("|")]
-        if not any(cells):
-            continue
-        if cells[0] == "Date":  # header row
-            continue
+    scope = (frontmatter or {}).get("scope")
+    write = scope.get("write", []) if isinstance(scope, dict) else []
+    write = write if isinstance(write, list) else []
+    prefix = "WARNING: " if (frontmatter or {}).get("status") == "done" else ""
+    for number, cells in enumerate(scope_amendment_cells(content), start=1):
         if len(cells) < 5:
             continue  # malformed row shape is not this validator's concern
+        kind = classify_scope_amendment_cell(cells[1], write, exists) if frontmatter is not None else None
+        if kind in ("multi_entry", "ambiguous"):
+            errors.append(f"{prefix}scope_amendment_path_invalid: ## Scope Amendments row {number} Path or glob "
+                          f"{cells[1]!r}: {explain_scope_amendment_cell(kind, cells[1])}")
+        else:
+            try:
+                path = normalize_scope_amendment_path(cells[1])
+            except ValueError as error:
+                errors.append(f"{prefix}scope_amendment_path_invalid: ## Scope Amendments path {cells[1]!r}: {error}")
+            else:
+                if frontmatter is not None and not amendment_path_matches_write(path, write):
+                    errors.append(f"{prefix}scope_amendment_unmatched: ## Scope Amendments path {path!r} matches no scope.write entry")
         approved_by = cells[4]
         if not approved_by:
             continue
@@ -285,6 +319,23 @@ def validate_scope_amendments(content: str) -> list[str]:
                 f"## Scope Amendments row 'Approved by' must be 'human' or 'human:<name>', got {approved_by!r}"
             )
     return errors
+
+
+def scope_amendment_exists(spec_file: Path, git_root: Path | None = None):
+    """BUG-NS-KIT-329: the literal-file view for amendment cell classification.
+
+    Scope paths are project-relative: the project root holds the kit that holds
+    ``specs/`` (``<root>/<kit>/specs/<spec>.md``). A staged run validates an index
+    snapshot, so its real repository (``git_root``) is the view instead.
+    """
+    from scope_guard import scope_amendment_path_exists
+
+    if git_root is not None:
+        return scope_amendment_path_exists(Path(git_root))
+    resolved = Path(spec_file).resolve()
+    if resolved.parent.name == "specs" and len(resolved.parents) > 2:
+        return scope_amendment_path_exists(resolved.parents[2])
+    return None
 
 
 def ready_ac_baseline(spec_file: Path) -> dict[str, str]:
@@ -511,6 +562,87 @@ _TABLE_SEPARATOR_ROW = re.compile(r"^\|[\s:|-]+\|$")
 _REPORT_HEADINGS_MIN_DATE = "2026-09-07"
 _REPORT_FILENAME_DATE = re.compile(r"^(\d{4}-\d{2}-\d{2})-nightshift-report")
 _REQUIRED_REPORT_HEADINGS = ("## Blocked Specs", "## Open Questions")
+
+
+# SPEC283 fixed implementation cutover; never today's clock.
+_HANDOFF_FIELDS_MIN_DATE = "2026-11-08"
+_HANDOFF_FIELDS = ("testing", "risk", "how_to_revert")
+
+
+def handoff_fields_required(created, *, source_birth=None):
+    """Use parent metadata; absent dates use the committed source birth."""
+    from datetime import date
+    value = created if created is not None else source_birth
+    if value is None:
+        return False
+    if isinstance(value, datetime):
+        selected = value.date()
+    elif isinstance(value, date):
+        selected = value
+    elif isinstance(value, str):
+        try:
+            selected = (datetime.fromisoformat(value.replace('Z', '+00:00')).date()
+                        if 'T' in value else date.fromisoformat(value))
+        except ValueError as error:
+            raise ValueError('handoff created date is invalid') from error
+    else:
+        raise ValueError('handoff created date is invalid')
+    return selected.isoformat() >= _HANDOFF_FIELDS_MIN_DATE
+
+
+def validate_handoff_field_presence(payload):
+    return [f'handoff {name} must be a non-empty string' for name in _HANDOFF_FIELDS
+            if not isinstance(payload.get(name), str) or not payload[name].strip()]
+
+
+def validate_handoff_revert_concreteness(text, recorded_head):
+    if not isinstance(recorded_head, str) or not re.fullmatch('[0-9a-f]{40}', recorded_head):
+        return ['handoff head must be the recorded full commit SHA']
+    if not isinstance(text, str) or not text.strip():
+        return ['handoff how_to_revert must be a non-empty string']
+    heads = re.findall(r'(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])', text)
+    if any(head != recorded_head for head in heads):
+        return ['handoff how_to_revert names a head other than the recorded head']
+    if text.startswith('irreversible:'):
+        return [] if text[len('irreversible:'):].strip() else ['handoff how_to_revert irreversible: needs a reason']
+    procedure = r'(?:revert|restore|roll\s*back|rollback|reset|checkout)'
+    # A prohibition or an explicit absence is not an undo instruction. Keep
+    # ordinary procedures broad; irreversible changes have their explicit route.
+    unavailable = (
+        rf'\b(?:do\s+not|don[’\']t|never|cannot|can[’\']t|must\s+not|should\s+not)\s+(?:\w+\s+){{0,3}}{procedure}\b',
+        rf'\bno\s+{procedure}\b',
+        rf'\b{procedure}\b[^.\n;]{{0,100}}\b(?:unavailable|impossible|unsupported|not\s+(?:available|possible|supported|provided|defined))\b',
+        rf'\b(?:unable|not\s+able)\s+to\s+{procedure}\b',
+    )
+    if (recorded_head not in heads or not re.search(rf'\b{procedure}\b', text, re.I)
+        or any(re.search(pattern, text, re.I) for pattern in unavailable)):
+        return ['handoff how_to_revert must name the recorded head and a revert procedure']
+    return []
+
+
+def validate_handoff_revert_lines(payload, *, created, recorded_head, parent_direction=None, source_birth=None):
+    """Worker claims are not parent attribution authority."""
+    try:
+        required = handoff_fields_required(created, source_birth=source_birth)
+    except ValueError as error:
+        return [str(error)]
+    if not isinstance(payload, dict):
+        return ['handoff payload must be an object']
+    if not required and not any(name in payload for name in (*_HANDOFF_FIELDS, 'directed_by')):
+        return []
+    errors = validate_handoff_field_presence(payload)
+    errors.extend(validate_handoff_revert_concreteness(payload.get('how_to_revert'), recorded_head))
+    if payload.get('head') != recorded_head:
+        errors.append('handoff head differs from the recorded head')
+    if (not isinstance(parent_direction, dict)
+        or parent_direction.get('actor_role') not in {'owner', 'parent'}
+        or not isinstance(parent_direction.get('directed_by'), str)
+        or not parent_direction['directed_by'].strip()
+        or parent_direction.get('directed_by') == parent_direction.get('worker_identity')):
+        errors.append('handoff directed_by requires separate parent or owner authority')
+    elif payload.get('directed_by') != parent_direction['directed_by']:
+        errors.append('handoff directed_by differs from the parent-issued identity')
+    return errors
 
 
 def validate_report_headings(report_path: Path, min_date: str = _REPORT_HEADINGS_MIN_DATE) -> list[str]:
@@ -812,6 +944,28 @@ _NAMED_FINDING_FAMILIES: tuple[str, ...] = (
 # one conceptual finding into many singleton "families". Ordered; first match
 # wins, evaluated only after the named constants above.
 _AD_HOC_FINDING_FAMILIES: tuple[tuple[str, str], ...] = (
+    # SPEC-NS-KIT-352: superseded_by findings. First, so no shorter marker can shadow them; each
+    # message starts with its own code, which no older message contains.
+    ("superseded-by-missing", "superseded-by-missing:"),
+    ("superseded-by-wrong-status", "superseded-by-wrong-status:"),
+    ("superseded-by-unknown-target", "superseded-by-unknown-target:"),
+    ("superseded-by-self", "superseded-by-self:"),
+    ("superseded-by-duplicate", "superseded-by-duplicate:"),
+    ("superseded-by-cycle", "superseded-by-cycle:"),
+    ("superseded-by-closed-target", "superseded-by-closed-target:"),
+    ("superseded-by-unresolved-project", "superseded-by-unresolved-project:"),
+    ("superseded-by-dangling-chain", "superseded-by-dangling-chain:"),
+    ("superseded-by-malformed", "superseded-by-malformed:"),
+    ("superseded-by-replacement-mismatch", "superseded-by-replacement-mismatch:"),
+    ("after-names-superseded", "after-names-superseded:"),
+    ("project-spec-rule-invalid", "project-spec-rule-invalid:"),
+    ("project-spec-rule-source-changed", "project-spec-rule-source-changed:"),
+    ("project-spec-rule", "project-spec-rule:"),
+    ('ac-literal-pin-allow-invalid', 'ac-literal-pin-allow-invalid:'),
+    ('ac-literal-pin-allowed', 'ac-literal-pin-allowed:'),
+    ('ac-literal-pin', 'ac-literal-pin:'),
+    ('live-item-format', 'live-item-format:'),
+    ('scope-amendment-style', 'scope-amendment-style:'),
     ("unregistered-type", "unregistered type:"),
     ("unknown-dependency", "unknown dependency:"),
     ("spec-metadata-policy", "spec metadata:"),
@@ -839,6 +993,7 @@ _AD_HOC_FINDING_FAMILIES: tuple[tuple[str, str], ...] = (
     ("real-use-evidence-reason-required", "real_use_evidence.not_applicable requires a non-empty reason"),
     ("promotion-gap-reason-required", "requires a non-empty reason"),
     ("nfr-waivers-shape", "nfr_waivers"),
+    ("known-limitations-shape", "known_limitations"),
     ("nfr-reconciliation-required", "NFR reconciliation required"),
     ("scope-tags-shape", "scope_tags"),
     ("transfer-refusal-shape", "transfer_refusal must be a non-empty string"),
@@ -858,6 +1013,9 @@ _AD_HOC_FINDING_FAMILIES: tuple[tuple[str, str], ...] = (
     ("release-handoff-completed-spec-not-done", "release handoff completed"),
     ("status-sync-mismatch", "status-sync mismatch"),
     ("ac-amendment-undocumented", "ac_amendment_undocumented:"),
+    ("attestation-approval-mismatch", "attestation_approval_mismatch:"),
+    ("known-flaky", "known_flaky:"),
+    ("state-change-readback", "state_change_readback:"),
     # BUG-NS-KIT-119: families that predate the table but were landing in
     # ``unclassified-finding``. Owner = the spec that introduced the emitter.
     ("resolved-blocker-field-residual", "resolved blocker field(s) still present"),  # SPEC-355
@@ -865,6 +1023,7 @@ _AD_HOC_FINDING_FAMILIES: tuple[tuple[str, str], ...] = (
     ("live-item-evidence-reference-missing", "is missing a valid evidence reference"),  # real_use_evidence LE evidence rule
     ("artifact-orphan-unindexed", "orphan artifact file not listed in index.json"),  # SPEC-291
     ("artifact-index-missing", "exists with no index.json"),  # SPEC-291
+    ("artifact-index-path-invalid", "path must be a safe relative artifacts/<file> path"),
     ("ac-amendment-deleted", "ac_amendment_deleted:"),  # SPEC-260
     ("ac-amendment-unapplied", "ac_amendment_unapplied:"),  # BUG-NS-KIT-140
     ("blocker-evidence-unresolved", "blocker_evidence_unresolved:"),  # BUG-NS-KIT-142
@@ -883,6 +1042,9 @@ _AD_HOC_FINDING_FAMILIES: tuple[tuple[str, str], ...] = (
     ("staged-configuration-invalid", "staged_configuration_invalid:"),  # SPEC-397-001
     ("deploy-environment", "deploy_environment:"),
     ("board-column-defaults", "board_column_defaults"),  # SPEC-080
+    ("formal-coherence", "formal-coherence:"),  # SPEC-NS-KIT-302, advisory only
+    ("scope-amendment-path-invalid", "scope_amendment_path_invalid:"),  # BUG-NS-KIT-304
+    ("scope-amendment-unmatched", "scope_amendment_unmatched:"),  # BUG-NS-KIT-304
     # Catch-all for the remaining real_use_evidence sub-findings; deliberately last so every
     # more specific real-use marker above keeps its own family.
     ("real-use-evidence", "real_use_evidence:"),
@@ -896,7 +1058,7 @@ _UNCLASSIFIED_FINDING_FAMILY = "unclassified-finding"
 # SPEC-270: only a non-terminal spec can currently own a finding family — a
 # finished or retired spec's historical claim does not keep future findings
 # owned once the spec itself is closed.
-_TERMINAL_SPEC_STATUSES = frozenset({"done", "superseded", "retired"})
+_TERMINAL_SPEC_STATUSES = frozenset({"done", "superseded", "closed", "retired"})
 
 
 def load_spec_type_registry(guide_path: Path | None = None) -> set[str] | None:
@@ -919,7 +1081,7 @@ def load_spec_type_registry(guide_path: Path | None = None) -> set[str] | None:
 
 
 # BUG-NS-KIT-118: an unregistered type is an audit WARNING only for these finished statuses.
-UNREGISTERED_TYPE_AUDIT_STATUSES = frozenset({"done", "superseded", "retired", "blocked"})
+UNREGISTERED_TYPE_AUDIT_STATUSES = frozenset({"done", "superseded", "closed", "retired", "blocked"})
 
 
 def spec_type_registry_finding(fm: dict, registry: set[str] | None) -> str | None:
@@ -946,32 +1108,252 @@ def spec_type_registry_finding(fm: dict, registry: set[str] | None) -> str | Non
 _OPEN_DEPENDENCY_STATUSES = frozenset({"planned", "ready", "in_progress"})
 
 
-def dependency_existence_findings(fm: dict, corpus: list[dict]) -> list[str]:
-    """``after:`` and bare-id ``requires_specs`` entries naming no spec in the same directory (BUG-NS-KIT-100 R2).
+def _dependency_severity(message: str, status) -> str:
+    """Keep BUG100's existing severity matrix, including history audit wording."""
+    if status in _OPEN_DEPENDENCY_STATUSES:
+        return message
+    if status == "draft":
+        return "WARNING: " + message
+    return f"WARNING: audit: {message} (status {status}; history is not rewritten)"
 
-    Error for planned/ready/in_progress; WARNING for draft; terminal and other statuses get an
-    audit WARNING so history is not rewritten. Qualified ``{project, spec}`` entries are not
-    resolved here (cross-project resolution stays with the dependency registry).
+
+def _dependency_candidates(finding: dict | None) -> str:
+    """Render advisory253 rankings without changing existence or severity."""
+    candidates = finding["candidates"] if finding else []
+    rendered = [f"{row['project']} {row['spec']}" + (" (recommended)" if row['recommended'] else "")
+                for row in candidates[:3]]
+    suffix = "; candidates: " + (", ".join(rendered) if rendered else "none")
+    recommended = next((row for row in candidates if row['recommended']), None)
+    if recommended:
+        suffix += "; requires_specs: " + json.dumps(
+            [{"project": recommended['project'], "spec": recommended['spec']}], sort_keys=True)
+    return suffix
+
+
+def dependency_existence_findings(fm: dict, corpus: list[dict], *,
+                                  resolver: DependencyRegistryResolver, body: str = "") -> list[str]:
+    """Local dangling-after findings and one shared-parser declaration finding.
+
+    The supplied corpus alone decides after existence. The run-owned resolver
+    supplies253 hints; qualified target existence remains the start gate's job.
+    No bare requires_specs member enters the dangling-ID path (SPEC254).
     """
     known = {str(item.get("id")) for item in corpus if isinstance(item, dict)}
     after = fm.get("after")
-    requires = fm.get("requires_specs")
-    candidates = [("after", str(dep)) for dep in after] if isinstance(after, list) else []
-    if isinstance(requires, list):
-        candidates += [("requires_specs", entry) for entry in requires if isinstance(entry, str)]
+    dangling = [str(dep) for dep in after if str(dep) not in known] if isinstance(after, list) else []
+    _, malformed = parse_requires_specs(fm)
+    if not dangling and malformed is None:
+        return []
+    # One captured structural scan per validation run. Current/staged frontmatter
+    # and body are supplied explicitly, never replaced by the resolver's disk copy.
+    hints = reference_findings(resolver.specs_dir,
+        specs=[{"frontmatter": fm, "body": body}], resolver=resolver)
     status = fm.get("status") if isinstance(fm.get("status"), str) else None
     spec_id = fm.get("id", "?")
     findings = []
-    for field, dep in candidates:
-        if dep in known:
-            continue
-        message = f"unknown dependency: {spec_id} {field} names {dep!r}, which is not a spec in this specs directory"
-        if status in _OPEN_DEPENDENCY_STATUSES:
-            findings.append(message)
-        elif status == "draft":
-            findings.append("WARNING: " + message)
+    for dep in dangling:
+        hint = next((row for row in hints if row['field'] == 'after' and row['raw'] == dep), None)
+        message = f"unknown dependency: {spec_id} after names {dep!r}, which is not a spec in this specs directory"
+        findings.append(_dependency_severity(message, status) + _dependency_candidates(hint))
+    if malformed is not None:
+        hint = next(row for row in hints if row['kind'] == 'malformed' and row['field'] == 'requires_specs')
+        message = (f"unknown dependency: {spec_id} malformed requires_specs {fm.get('requires_specs')!r}: "
+                   f"{malformed}; suggested_fix: {json.dumps(hint['suggested_fix'], sort_keys=True)}")
+        findings.append(_dependency_severity(message, status))
+    return findings
+
+
+# -- SPEC-NS-KIT-352: superseded_by --------------------------------------------------------
+#
+# The pointer's findings reuse the after/requires_specs severity matrix (_dependency_severity)
+# with one extra, change-sensitive branch for terminal specs: an error when this change sets the
+# status or edits superseded_by, otherwise a history audit warning. Local target existence is
+# decided by the validated corpus alone; a qualified entry is resolved through the registry and an
+# unavailable registry or unlisted project is only a warning.
+
+def _superseded_by_severity(message: str, status, changed: bool, *, warning: bool = False) -> str:
+    if status in _OPEN_DEPENDENCY_STATUSES or status == "draft" or changed:
+        if status == "draft" or warning:
+            return "WARNING: " + message
+        return message
+    return _dependency_severity(message, status)
+
+
+def _superseded_by_baseline(spec_file: Path, base_revision: str, prove_source_context) -> tuple[dict | None, bool]:
+    """HEAD's (or the staged run's baseline) frontmatter for this spec, and whether a baseline exists.
+
+    No Git baseline at all is reported as unavailable, which the severity matrix treats as
+    unchanged history (never as a new supersession).
+    """
+    try:
+        if prove_source_context is not None:
+            revision = getattr(prove_source_context, "revision", None)
+            if not isinstance(revision, str):
+                return None, True  # first commit: everything staged is new
+            shown = subprocess.run(["git", "-C", str(prove_source_context.repository), "show",
+                                    revision + ":" + str(prove_source_context.spec_path)], capture_output=True)
+            text = shown.stdout.decode("utf-8") if shown.returncode == 0 else None
+            available = True
         else:
-            findings.append(f"WARNING: audit: {message} (status {status}; history is not rewritten)")
+            text, available = _working_baseline(spec_file, base_revision)
+    except (OSError, UnicodeError, ValueError, StagedValidationError):
+        return None, False
+    if text is None:
+        return None, available
+    base_fm = parse_frontmatter_and_body(text)[0]
+    return (base_fm if isinstance(base_fm, dict) else None), available
+
+
+def _superseded_by_suggestion(mentions, resolver) -> str:
+    rows = []
+    try:
+        owners, _error = resolver.records_for(mentions) if resolver is not None else ({}, None)
+    except Exception:  # noqa: BLE001 - a hint never decides validity
+        owners = {}
+    for spec_id in mentions:
+        records = owners.get(spec_id) or ()
+        projects = sorted({record.project.name for record in records})
+        rows.append({"project": projects[0] if len(projects) == 1 else "<PROJECT>", "spec": spec_id})
+    return "; suggested_fix: superseded_by: " + json.dumps(rows, sort_keys=True)
+
+
+def _superseded_by_own_project(resolver) -> str | None:
+    """The registered name of the project owning the validated specs, if the registry knows it."""
+    try:
+        current = resolver.current_project() if resolver is not None else None
+    except Exception:  # noqa: BLE001 - an unavailable registry only means "no own-project alias"
+        return None
+    return current.name.upper() if current is not None and current.name else None
+
+
+def _superseded_by_local(targets, own: str | None) -> list:
+    """R4: a {project, spec} entry naming this spec's own project is the local ID it names."""
+    return [(None if own is not None and project == own else project, spec) for project, spec in targets]
+
+
+def superseded_by_findings(fm: dict, corpus: list[dict], *, resolver=None, baseline_fm: dict | None = None,
+                           baseline_available: bool = False) -> list[str]:
+    """R2-R6/R8 findings for `superseded_by` and the specs that depend on a superseded spec."""
+    spec_id = str(fm.get("id", "?"))
+    status = fm.get("status") if isinstance(fm.get("status"), str) else None
+    by_id: dict[str, dict] = {}
+    for item in corpus:
+        if isinstance(item, dict) and item.get("id") is not None:
+            by_id.setdefault(str(item.get("id")), item)
+    by_id[spec_id] = fm
+    parsed = spec_frontmatter.parse_superseded_by(fm)
+    if baseline_available:
+        new = baseline_fm is None
+        status_changed = new or baseline_fm.get("status") != fm.get("status")
+        pointer_changed = new or (spec_frontmatter.parse_superseded_by(baseline_fm) != parsed)
+    else:
+        status_changed = pointer_changed = False
+    changed = status_changed or pointer_changed
+    findings: list[str] = []
+
+    def add(message: str, *, warning: bool = False, change: bool = changed) -> None:
+        findings.append(_superseded_by_severity(message, status, change, warning=warning))
+
+    if not parsed.present:
+        if status == "superseded":
+            add(f"superseded-by-missing: {spec_id} is superseded but has no superseded_by naming its successor; "
+                "add superseded_by: <ID> (or a {project, spec} entry for another project's spec), or use status "
+                "closed for a spec dropped without a replacement")
+    else:
+        if not spec_frontmatter.superseded_by_allowed(fm, status):
+            add(f"superseded-by-wrong-status: {spec_id} has superseded_by but status {status!r}; the pointer belongs "
+                "only on a superseded spec (or a retired NFR-family spec)")
+        if parsed.error is not None:
+            raw = repr(fm.get(spec_frontmatter.SUPERSEDED_BY_FIELD))
+            raw = raw if len(raw) <= 160 else raw[:157] + "..."
+            message = f"superseded-by-malformed: {spec_id} superseded_by {raw}: {parsed.error}"
+            if parsed.mentioned_ids:
+                message += _superseded_by_suggestion(parsed.mentioned_ids, resolver)
+            add(message)
+        seen: set = set()
+        graph: dict[str, list[str]] = {}
+        own = _superseded_by_own_project(resolver)
+        for item_id, item in by_id.items():
+            if spec_frontmatter.SUPERSEDED_BY_FIELD in item:
+                graph[item_id] = [spec for project, spec in _superseded_by_local(
+                    spec_frontmatter.parse_superseded_by(item).targets, own) if project is None]
+        for target in _superseded_by_local(parsed.targets, own):
+            project, target_id = target
+            shown = spec_frontmatter.superseded_by_text(target)
+            if target in seen:
+                add(f"superseded-by-duplicate: {spec_id} superseded_by names {shown} more than once")
+                continue
+            seen.add(target)
+            if project is None and target_id == spec_id:
+                add(f"superseded-by-self: {spec_id} superseded_by names the spec itself")
+                continue
+            if project is None:
+                record = by_id.get(target_id)
+                if record is None:
+                    add(f"superseded-by-unknown-target: {spec_id} superseded_by names {target_id!r}, "
+                        "which is not a spec in this specs directory")
+                    continue
+                target_status, target_fm = record.get("status"), record
+            else:
+                try:
+                    found, error = resolver.resolve_in_project(project, target_id) if resolver is not None \
+                        else (None, "no project registry")
+                except Exception as exc:  # noqa: BLE001 - an unavailable registry is never an error
+                    found, error = None, f"registry unavailable: {exc}"
+                if found is None:
+                    error = str(error or "")
+                    if error.startswith(("missing spec", "ambiguous spec")):
+                        add(f"superseded-by-unknown-target: {spec_id} superseded_by names {shown}, "
+                            f"which project {project} does not resolve: {error}")
+                    else:
+                        add(f"superseded-by-unresolved-project: {spec_id} superseded_by names {shown}; "
+                            f"project {project} cannot be resolved here ({error or 'no project registry'}), "
+                            "so the target was not checked", warning=True)
+                    continue
+                target_status, target_fm = found.status, found.frontmatter
+            if target_status == "closed":
+                add(f"superseded-by-closed-target: {spec_id} superseded_by names {shown}, which is closed "
+                    "(settled without delivery); name the spec that actually replaced it")
+            elif target_status == "superseded" and not spec_frontmatter.parse_superseded_by(target_fm).targets:
+                add(f"superseded-by-dangling-chain: {spec_id} superseded_by names {shown}, which is itself "
+                    "superseded but names no successor", warning=True)
+            if project is None:
+                path, stack, visited = None, [(target_id, [spec_id, target_id])], set()
+                while stack and path is None:
+                    node, trail = stack.pop()
+                    if node in visited:
+                        continue
+                    visited.add(node)
+                    for nxt in graph.get(node, ()):
+                        if nxt == spec_id:
+                            path = trail + [spec_id]
+                            break
+                        stack.append((nxt, trail + [nxt]))
+                if path is not None:
+                    add(f"superseded-by-cycle: {spec_id} superseded_by {target_id} closes a cycle: "
+                        + " -> ".join(path))
+
+    # R6: a dependent waits forever on a superseded spec; point it at the successor.
+    after = fm.get("after")
+    if status not in _TERMINAL_SPEC_STATUSES and isinstance(after, list):
+        for dep in after:
+            record = by_id.get(str(dep))
+            if not isinstance(record, dict) or record.get("status") != "superseded":
+                continue
+            successors = spec_frontmatter.parse_superseded_by(record).targets
+            tail = ("its successor(s): " + ", ".join(spec_frontmatter.superseded_by_text(t) for t in successors)
+                    if successors else "it names no successor in superseded_by")
+            findings.append(f"WARNING: after-names-superseded: {spec_id} after names {str(dep)!r}, which is superseded; "
+                            + tail + "; admission still waits on the after entry as written")
+    # R8: a replacement child names its source; the source should list the child.
+    source_id = fm.get("replacement_source")
+    if isinstance(source_id, str) and source_id in by_id and source_id != spec_id:
+        source = by_id[source_id]
+        if source.get("status") == "superseded" and \
+                (None, spec_id) not in spec_frontmatter.parse_superseded_by(source).targets:
+            findings.append(_superseded_by_severity(
+                f"superseded-by-replacement-mismatch: {spec_id} replacement_source names {source_id!r}, which is "
+                f"superseded but its superseded_by does not list {spec_id}", status, changed, warning=True))
     return findings
 
 
@@ -1195,7 +1577,7 @@ def all_corpus_spec_ids(frontmatters: list[dict]) -> list[str]:
 # path token, nothing else, so the reference is unambiguous and
 # machine-parseable (R1). A path with surrounding prose (e.g. an explanatory
 # aside before the closing paren) deliberately does not match.
-_EVIDENCE_REF_RE = re.compile(r"\(evidence:\s*`?([^\s`()]+)`?\s*\)")
+_EVIDENCE_REF_RE = re.compile(r"\((?:evidence|prove-receipt):\s*`?([^\s`()]+)`?\s*\)")
 
 # BUG-023: template_version at/above this threshold must back every checked LE
 # item with an `(evidence: <path>)` reference that resolves to a real file.
@@ -1205,63 +1587,14 @@ _EVIDENCE_REF_RE = re.compile(r"\(evidence:\s*`?([^\s`()]+)`?\s*\)")
 EVIDENCE_REFERENCE_TEMPLATE_VERSION = 11
 
 
-def _live_execution_items(body_lines: list[str]) -> tuple[set[str], set[str], dict[str, str | None]]:
-    """Return checked/unchecked stable LE IDs and each checked ID's evidence ref.
+def _live_execution_items(body_lines: list[str], *, historical=False) -> tuple[set[str], set[str], dict[str, str | None]]:
+    """Compatibility view of the shared rich parser (bold and unbold current IDs).
 
-    The evidence reference is the content of an inline ``(evidence: <path>)``
-    annotation -- possibly wrapped onto a continuation line, since long LE
-    entries commonly wrap (BUG-023). The format is inspired by the informal
-    ``(evidence: `<path>`)`` idiom already seen in some of SPEC-300-003's LE
-    items; it is a formal subset of that prose, not a full parse of it --
-    the parens must contain only the (optionally backtick-quoted) path, no
-    other prose, so an LE line with additional explanatory text inside the
-    parens, or a differently worded reference (e.g. "See `<path>`."), is
-    correctly treated as having no machine-parseable reference. Text
-    describing the whole LE item, across all its wrapped lines, is joined
-    before searching for the annotation, so it need not sit on the same
-    physical line as the checkbox. ``None`` means no clean annotation was
-    found anywhere in the item's text.
+    Historical mode is supplied only from actual captured Done baseline, never
+    spec metadata or a worker legacy flag. It preserves the original bold view.
     """
-    checked: set[str] = set()
-    unchecked: set[str] = set()
-    evidence: dict[str, str | None] = {}
-    in_section = False
-    current_id: str | None = None
-    buffer: list[str] = []
-
-    def flush() -> None:
-        nonlocal current_id, buffer
-        if current_id is not None:
-            text = " ".join(buffer)
-            ref_match = _EVIDENCE_REF_RE.search(text)
-            evidence[current_id] = ref_match.group(1) if ref_match else None
-        current_id = None
-        buffer = []
-
-    for line in body_lines:
-        if line.startswith("## "):
-            flush()
-            in_section = line.strip() == "## Live Execution Checklist"
-            continue
-        if not in_section:
-            continue
-        match = re.match(r"^\s*- \[([ xX])\]\s+\*\*(LE[1-9][0-9]*):\*\*(.*)$", line)
-        if match:
-            flush()
-            le_id = match.group(2)
-            if match.group(1).lower() == "x":
-                checked.add(le_id)
-                current_id = le_id
-                buffer = [match.group(3)]
-            else:
-                unchecked.add(le_id)
-        elif current_id is not None and line.strip() and line[:1].isspace():
-            # Continuation line of the current (checked) LE item's own text.
-            buffer.append(line.strip())
-        else:
-            flush()
-    flush()
-    return checked, unchecked, evidence
+    from le_contract import items_tuple
+    return items_tuple('\n'.join(body_lines), historical=historical)
 
 
 def _evidence_reference_exists(reference: str, spec_file: Path) -> bool:
@@ -1286,6 +1619,7 @@ def validate_real_use_evidence(
     body_lines: list[str],
     spec_file: Path,
     all_specs: list[dict] | None,
+    *, prove_source_context=None, historical_done=False,
 ) -> list[str]:
     """Validate explicit live-proof completion or prospective delegation."""
     declaration = fm.get("real_use_evidence")
@@ -1308,7 +1642,27 @@ def validate_real_use_evidence(
     if policy not in policies:
         errors.append("real_use_evidence.policy must be required_before_done, delegated_experiment, or not_applicable")
         return errors
-    checked, unchecked, evidence_refs = _live_execution_items(body_lines)
+    checked, unchecked, evidence_refs = _live_execution_items(body_lines, historical=historical_done)
+    # Receipt claims are checked whenever the LE item is checked, including
+    # pre-Done authoring. Ordinary evidence citations retain their prior behavior.
+    receipt_only = [line.replace('(evidence:', '(ordinary-evidence:') for line in body_lines]
+    _, _, prove_refs = _live_execution_items(receipt_only, historical=historical_done)
+    for le_id, reference in prove_refs.items():
+        if not reference:
+            continue
+        from verify_cli import validate_live_receipt, VerifyRefusal
+        candidate_head = None
+        try:
+            rationale = lifecycle.parse_state_rationale('\n'.join(body_lines))
+            record = rationale.get('record') if isinstance(rationale, dict) else None
+            if isinstance(record, str) and lifecycle.is_safe_relative_posix_path(record):
+                artifact = spec_file.parent.parent / 'reports' / str(fm.get('id')) / record
+                binding = json.loads(artifact.read_text()).get('completion_binding', {})
+                candidate_head = binding.get('candidate_revision') if isinstance(binding, dict) else None
+            validate_live_receipt(reference, spec_file, candidate_head=candidate_head, source_context=prove_source_context)
+        except (VerifyRefusal, OSError, ValueError, subprocess.SubprocessError) as error:
+            errors.append(f'real_use_evidence: {le_id} prove receipt refused: {error}')
+
     status = str(fm.get("status", ""))
     deferred = declaration.get("deferred", [])
     if policy == "not_applicable":
@@ -1330,8 +1684,9 @@ def validate_real_use_evidence(
     if policy == "required_before_done":
         if deferred:
             errors.append("required_before_done may not contain deferred mappings")
-        if status == "done" and unchecked:
-            errors.append("status is 'done' but real_use_evidence requires completed live execution: " + ", ".join(sorted(unchecked)))
+        if status == "done":
+            from le_contract import completeness
+            errors.extend(completeness(fm, '\n'.join(body_lines), historical=historical_done))
         # BUG-023: a checked LE item is proof of nothing on its own -- require an
         # evidence-artifact reference that actually exists on disk. Grandfathered
         # by template_version so no pre-existing spec is retroactively broken
@@ -2285,7 +2640,57 @@ def _blocker_evidence_warnings(fm: dict, spec_file: Path) -> list[str]:
             "install-relative file; unblock_spec prepare will refuse it"]
 
 
-def validate_file(spec_file: Path, config_path: Path | None = None, all_specs: list[dict] | None = None, *, check_adoption: bool = True, base_revision: str = "HEAD", git_root: Path | None = None) -> list:
+def validate_attested_evidence(fm: dict, body: str, spec_file: Path, *, require_approval: bool = False,
+                               previous_frontmatter: dict | None = None) -> list[str]:
+    """SPEC281 declaration/approval findings against caller-selected exact spec bytes.
+
+    Staged validation calls this on its inert captured snapshot, so neither the
+    working spec nor a working-tree approval can substitute for staged input.
+    Runtime dispatch must separately select the trusted parent approval root.
+    """
+    previous = previous_frontmatter or {}
+    changed_after_ready = (previous.get('status') not in (None, 'draft', 'planned')
+        and ('attested_evidence' in previous or 'attested_evidence' in fm)
+        and previous.get('attested_evidence', []) != fm.get('attested_evidence', []))
+    if 'attested_evidence' not in fm and not changed_after_ready:
+        return []
+    from spec_frontmatter import normalize_attested_evidence, attested_evidence_sha256, AttestedEvidenceError
+    from spec_artifacts import find_attested_evidence_approval, reports_root_for_spec_path, ArtifactError
+    try:
+        rows = normalize_attested_evidence(fm, body)
+        if not rows and not changed_after_ready:
+            return []
+        if rows:
+            from verification_report import _contained_retained_path, attested_artifact_is_test_evidence
+            kit_root = Path(spec_file).parent.parent if Path(spec_file).parent.name == 'specs' else Path(spec_file).parent
+            artifact_root = kit_root.parent if kit_root.name in ('.nightshift', 'canonical') else kit_root
+            for row in rows:
+                contained = _contained_retained_path(artifact_root, row['artifact'])
+                if contained is None:
+                    raise AttestedEvidenceError('attestation_declaration_invalid',
+                        'attested artifact must be contained and cannot traverse symlinks')
+                artifact = contained[1]
+                if not artifact.exists():
+                    continue  # declarations may precede the required capture
+                if not artifact.is_file():
+                    raise AttestedEvidenceError('attestation_declaration_invalid', 'attested artifact must be a regular file')
+                try:
+                    contents = artifact.read_bytes()
+                except OSError as error:
+                    raise AttestedEvidenceError('attestation_declaration_invalid', 'attested artifact is unreadable') from error
+                if attested_artifact_is_test_evidence(contents):
+                    raise AttestedEvidenceError('attested_test_evidence', 'test-result content cannot be attested')
+        if require_approval or changed_after_ready or fm.get('status') not in ('draft', 'planned'):
+            find_attested_evidence_approval(reports_root_for_spec_path(Path(spec_file)),
+                fm.get('id'), attested_evidence_sha256(rows))
+    except AttestedEvidenceError as error:
+        return [error.reason + ': ' + error.detail]
+    except (ArtifactError, OSError, ValueError, TypeError):
+        return ['attestation_approval_mismatch: exact indexed owner approval unavailable']
+    return []
+
+
+def validate_file(spec_file: Path, config_path: Path | None = None, all_specs: list[dict] | None = None, *, check_adoption: bool = True, base_revision: str = "HEAD", git_root: Path | None = None, prove_source_context=None, project_policy=None, dependency_resolver=None) -> list:
     """Return a list of error/warning strings for spec_file, or [] if valid.
 
     Items prefixed 'WARNING: ' are non-fatal — they appear in output but do not
@@ -2298,6 +2703,14 @@ def validate_file(spec_file: Path, config_path: Path | None = None, all_specs: l
     config.yaml``).  Pass an explicit path in tests to stay deterministic.
     """
     errors = []
+    # SPEC300 edit validation is distinct from trusted-ref waiver sourcing.
+    project = spec_file.parent.parent.parent
+    register = project / '.nightshift' / 'known-flaky.yaml'
+    if register.exists() or register.is_symlink():
+        from known_flaky import validate_worktree
+        result = validate_worktree(project)
+        errors.extend('known_flaky: ' + finding for finding in result['errors'])
+        errors.extend('WARNING: known_flaky: ' + finding for finding in result['warnings'])
 
     # Resolve config_path for the kit_version gate (R1/R3).
     if config_path is None:
@@ -2311,6 +2724,10 @@ def validate_file(spec_file: Path, config_path: Path | None = None, all_specs: l
     fm, body, parse_errors, end_idx = parse_frontmatter_and_body(content)
     if parse_errors:
         return parse_errors
+    errors.extend(spec_frontmatter.risk_tier_field_findings(fm))
+    errors.extend(validate_project_spec_rules(fm, body, spec_file, config_path=config_path,
+        policy_bundle=project_policy, source_context=prove_source_context, check_adoption=check_adoption,
+        base_revision=base_revision, current_content=content))
     lines = content.split("\n")
     fm_text = "\n".join(lines[1:end_idx])
     first_h1 = None
@@ -2336,17 +2753,39 @@ def validate_file(spec_file: Path, config_path: Path | None = None, all_specs: l
     errors.extend(validate_reuse_gate(body))
     errors.extend(validate_ac_amendments(content, spec_file))
     errors.extend(validate_ac_amendment_unapplied(content))
+    from ac_review import readback_lint_findings
+    errors.extend(readback_lint_findings(fm, body))
     from verification_report import required_external_input_findings
     errors.extend(required_external_input_findings(fm))
+    errors.extend(validate_attested_evidence(fm, body, spec_file))
     errors.extend(validate_scope(fm))
-    errors.extend(validate_scope_amendments(body))
+    errors.extend(validate_scope_amendments(body, fm, exists=scope_amendment_exists(spec_file, git_root)))
     errors.extend(validate_resolved_blocker_fields(fm))
     # BUG-NS-KIT-100 R1/R2: the type registry and dependency existence, in file and directory mode.
     type_finding = spec_type_registry_finding(fm, load_spec_type_registry())
     if type_finding:
         errors.append(type_finding)
-    errors.extend(dependency_existence_findings(
-        fm, all_specs if all_specs is not None else _load_directory_frontmatters(spec_file.parent)))
+    corpus = all_specs if all_specs is not None else _load_directory_frontmatters(spec_file.parent)
+    if dependency_resolver is None:
+        dependency_resolver = DependencyRegistryResolver(spec_file.parent, cache_seconds=math.inf)
+    errors.extend(dependency_existence_findings(fm, corpus, resolver=dependency_resolver, body=body))
+    # SPEC-NS-KIT-352: superseded_by and dependents of superseded specs. A baseline is read only
+    # for a spec that carries the pointer or is superseded (the change-sensitive severity branch).
+    if spec_frontmatter.SUPERSEDED_BY_FIELD in fm or fm.get("status") == "superseded":
+        superseded_base, superseded_base_available = _superseded_by_baseline(
+            spec_file, base_revision, prove_source_context)
+    else:
+        superseded_base, superseded_base_available = None, False
+    errors.extend(superseded_by_findings(fm, corpus, resolver=dependency_resolver, baseline_fm=superseded_base,
+                                         baseline_available=superseded_base_available))
+    # SPEC-NS-KIT-302: severity is part of the existing consumer contract.
+    # Explicit corpora (especially staged index and baseline) stay authoritative;
+    # the standalone file CLI deliberately reads its sibling corpus for W4.
+    import formal_coherence_check
+    errors.extend(formal_coherence_check.findings(
+        fm, corpus,
+        flow_types=_NFRS_REQUIRED_TYPES,
+        has_prerequisite=resolve_markdown_anchor(body, "formal-verification-prerequisite")))
     # SPEC-419: the project's spec_metadata policy (version first; tags share it), same severity convention.
     errors.extend(spec_frontmatter.spec_metadata_findings(
         fm, spec_frontmatter.load_spec_metadata_policy(config_path)))
@@ -2433,7 +2872,19 @@ def validate_file(spec_file: Path, config_path: Path | None = None, all_specs: l
                     f"{spec_file}:{_finding['line']}: status is 'done' but has an unchecked "
                     f"checkbox in {_finding['section']}: {_finding['text']}"
                 )
-    errors.extend(validate_real_use_evidence(fm, lines[end_idx + 1:], spec_file, all_specs))
+    historical_done = False
+    if fm.get('status') == 'done':
+        # Actual captured baseline, not a declaration-controlled exemption.
+        if prove_source_context is not None and isinstance(prove_source_context.revision, str):
+            prior = subprocess.run(['git', '-C', str(prove_source_context.repository), 'show',
+                prove_source_context.revision + ':' + prove_source_context.spec_path], capture_output=True, text=True)
+            old_text = prior.stdout if prior.returncode == 0 else None
+        else:
+            old_text, _ = _working_baseline(spec_file, base_revision)
+        old_fm = parse_frontmatter_and_body(old_text)[0] if old_text is not None else None
+        historical_done = isinstance(old_fm, dict) and old_fm.get('status') == 'done'
+    errors.extend(validate_real_use_evidence(fm, lines[end_idx + 1:], spec_file, all_specs,
+        prove_source_context=prove_source_context, historical_done=historical_done))
 
     # SPEC-358 R1: static state-rationale validation runs in file mode too
     # (previously only reachable indirectly through directory mode).
@@ -2442,6 +2893,13 @@ def validate_file(spec_file: Path, config_path: Path | None = None, all_specs: l
         baseline = _working_baseline(spec_file, base_revision)
         base_text, available = baseline
         base_fm, base_body, _, _ = parse_frontmatter_and_body(base_text) if base_text is not None else (None, None, [], None)
+        from ac_literal_pins import findings as ac_pin_findings
+        from le_contract import findings as format_findings
+        errors.extend(format_findings(fm, body, baseline_body=base_body, baseline_status=base_fm.get('status') if base_fm else None, baseline_frontmatter=base_fm))
+        errors.extend(ac_pin_findings(fm, body, baseline_body=base_body,
+            baseline_status=base_fm.get('status') if base_fm else None))
+        errors.extend(item for item in validate_attested_evidence(fm, body, spec_file,
+            previous_frontmatter=base_fm) if item not in errors)
         errors.extend(state_rationale_adoption_findings(
             fm, body, baseline_fm=base_fm, baseline_body=base_body,
             baseline_available=available, is_new=available and base_text is None,
@@ -2572,6 +3030,18 @@ def validate_file(spec_file: Path, config_path: Path | None = None, all_specs: l
                     errors.append(f"{prefix}.id is required and must be a non-empty string")
                 if not isinstance(waiver.get("reason"), str) or not waiver["reason"].strip():
                     errors.append(f"{prefix}.reason is required and must be a non-empty string")
+
+    # SPEC-NS-KIT-271 R5: optional planning references to accepted known
+    # limitations. Shape only; currency against the trusted catalog is the
+    # 'known_limitations_ctl.py plans' review (stale references stay visible).
+    limitation_refs = fm.get("known_limitations")
+    if limitation_refs is not None:
+        try:
+            from known_limitations import plan_reference_errors
+        except ImportError:
+            errors.append("known_limitations declared but the known_limitations module is unavailable")
+        else:
+            errors.extend(plan_reference_errors(limitation_refs))
 
     # SPEC-307 R1: optional `execution:` model-override declaration. Absent
     # means "parent default" — no error. When present, only `worker_model`/
@@ -2761,6 +3231,8 @@ def validate_config_file(config_path: Path) -> list:
     # preference, so unlike board_column_defaults its findings are errors
     # (no WARNING: prefix) -- they must not be silently non-fatal.
     findings.extend(deployment_block_findings(cfg))
+    from risk_tier import risk_configuration_findings
+    findings.extend(risk_configuration_findings(cfg))
 
     # SPEC-419: an invalid spec_metadata policy refuses promotion/dispatch, so it is an error here too.
     findings.extend(
@@ -2845,10 +3317,15 @@ def validate_directory(specs_dir: Path, status_store_path: Path | None = None, *
 
     results = {}
     all_specs = _load_directory_frontmatters(specs_dir)
+    dependency_resolver = DependencyRegistryResolver(specs_dir, cache_seconds=math.inf)
+    from project_spec_rules import capture_for_spec
+    project_policy = capture_for_spec(specs_dir / "_policy.md")
+    if project_policy.errors:
+        results["../config.yaml"] = list(project_policy.errors)
     for spec_file in sorted(specs_dir.glob("*.md")):
         if spec_file.name.startswith("_"):
             continue  # skip template files
-        results[spec_file.name] = validate_file(spec_file, all_specs=all_specs, base_revision=base_revision)
+        results[spec_file.name] = validate_file(spec_file, all_specs=all_specs, base_revision=base_revision, project_policy=project_policy, dependency_resolver=dependency_resolver)
 
     # SPEC-332 R4 / R3.
     for name, findings in delivered_but_not_closed_findings(specs_dir).items():
@@ -3147,7 +3624,7 @@ class ValidationProgress:
             if changed or completed_phase:
                 self.emit("validation_progress", heartbeat=False)
 
-    def finish(self, outcome: str, exit_code: int, *, report: dict | None = None) -> None:
+    def finish(self, outcome: str, exit_code: int, *, report: dict | None = None, extra: dict | None = None) -> None:
         self.stop.set()
         with self.lock:
             if self.finished:
@@ -3158,6 +3635,7 @@ class ValidationProgress:
                 encoded = json.dumps(report, sort_keys=True, ensure_ascii=True).encode()
                 fields["report_sha256"] = hashlib.sha256(encoded).hexdigest()
                 fields["finding_count"] = sum(len(rows) for rows in report["results"].values())
+            fields.update(extra or {})  # BUG-NS-KIT-360 R4: validated, skipped, full_pass_reason
             self.emit("validation_finished", outcome=outcome, exit_code=exit_code, **fields)
         if self.thread is not None:
             self.thread.join(timeout=1)
@@ -3234,10 +3712,66 @@ def _working_baseline(spec_file: Path, revision: str = "HEAD") -> tuple[str | No
     return (result.stdout.decode("utf-8") if result.returncode == 0 else None), True
 
 
+def validate_draft_formats(fm: dict, body: str, spec_file: Path, *, base_revision='HEAD', promotion=False) -> list[str]:
+    """SPEC312 sibling to SPEC320; same actual baseline and promotion discipline."""
+    from le_contract import findings
+    source, available = _working_baseline(spec_file, base_revision)
+    previous, old_body, _, _ = parse_frontmatter_and_body(source) if source is not None else (None,None,[],None)
+    return findings(fm, body, baseline_body=old_body,
+        baseline_status=previous.get('status') if isinstance(previous,dict) else None, baseline_frontmatter=previous, promotion=promotion)
+
+
+def validate_ac_literal_pins(fm: dict, body: str, spec_file: Path, *, base_revision: str = 'HEAD',
+                             promotion: bool = False) -> list[str]:
+    """SPEC320 preserves exact unchanged AC baselines; promotion is always strict."""
+    from ac_literal_pins import findings
+    baseline_text, available = _working_baseline(spec_file, base_revision)
+    baseline_fm, baseline_body = None, None
+    if available and baseline_text is not None:
+        baseline_fm, baseline_body, errors, _ = parse_frontmatter_and_body(baseline_text)
+        if errors:
+            baseline_fm, baseline_body = None, None
+    return findings(fm, body, baseline_body=baseline_body,
+        baseline_status=baseline_fm.get('status') if baseline_fm else None, promotion=promotion)
+
+
+def validate_project_spec_rules(fm, body, spec_file, *, config_path=None, policy_bundle=None,
+                                source_context=None, check_adoption=True, base_revision='HEAD',
+                                current_content=None, promotion=False):
+    from project_spec_rules import capture_for_spec, capture_revision, findings, same_typed_input, config_relative_to_project
+    config_path = Path(config_path) if config_path is not None else Path(spec_file).parent.parent / 'config.yaml'
+    bundle = policy_bundle if policy_bundle is not None else capture_for_spec(spec_file, config_path, source_context=source_context)
+    if policy_bundle is not None or bundle.enabled:
+        from project_spec_rules import project_root
+        expected_project = str(Path(source_context.repository).resolve()) if source_context is not None else str(project_root(config_path))
+        if expected_project != bundle.project:
+            return ['project-spec-rule-invalid: captured policy belongs to another project']
+    baseline, unchanged = None, False
+    if check_adoption and bundle.enabled and not bundle.errors and not promotion:
+        text, available = _working_baseline(Path(spec_file), base_revision)
+        if available and text is not None:
+            old_fm, old_body, errors, _ = parse_frontmatter_and_body(text)
+            try:
+                candidate_text = Path(spec_file).read_bytes().decode('utf-8') if current_content is None else current_content
+            except (OSError, UnicodeError):
+                candidate_text = None
+            unchanged = not errors and text == candidate_text and same_typed_input(old_fm, fm) and old_body == body
+            if unchanged:
+                try:
+                    relative = config_relative_to_project(config_path, bundle.project)
+                    baseline = capture_revision(bundle.project, relative, base_revision)
+                except ValueError:
+                    pass
+    return findings(bundle, fm, body, baseline_bundle=baseline, unchanged=unchanged, promotion=promotion)
+
+
 def validate_state_rationale_admission(fm: dict, body: str, spec_file: Path) -> list[str]:
     """Strict promotion/runtime gate; private-local records stay in their own root."""
-    return list(dict.fromkeys(validate_state_rationale_static(fm, body, spec_file) +
-        state_rationale_adoption_findings(fm, body, baseline_available=False, strict=True)))
+    return list(dict.fromkeys(validate_attested_evidence(fm, body, spec_file,
+        require_approval=fm.get('status') not in {'draft', 'planned'}) + validate_state_rationale_static(fm, body, spec_file) +
+        state_rationale_adoption_findings(fm, body, baseline_available=False, strict=True) +
+        validate_ac_literal_pins(fm, body, spec_file) + validate_draft_formats(fm, body, spec_file) +
+        validate_project_spec_rules(fm, body, spec_file, promotion=True)))
 
 
 def rationale_counts(results: dict) -> dict:
@@ -3319,10 +3853,104 @@ def _materialize_kit_snapshot(snapshot: Path, kit: str, entries: dict[str, dict[
             target.symlink_to(destination)
 
 
+def _json_blob(repo_root: Path, entry: dict | None):
+    if entry is None or entry.get("mode") not in {"100644", "100755"}:
+        return None
+    try:
+        return json.loads(_snapshot_blobs(repo_root, {"blob": entry})[entry["sha"]].decode("utf-8"))
+    except (KeyError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def _bound_release_manifest(base, staged) -> tuple[list[str], str | None]:
+    """A reseal: only file digests and the fingerprint differ."""
+    if not isinstance(base, dict) or not isinstance(staged, dict):
+        return [], "release-manifest.json unreadable on one side"
+    if set(base) != set(staged) or any(base[key] != staged[key] for key in base if key not in {"files", "fingerprint"}):
+        return [], "release-manifest.json changed beyond file digests and fingerprint"
+    shape = lambda rows: [(row.get("path"), row.get("executable"), sorted(set(row) - {"sha256"}))
+                          if isinstance(row, dict) else row for row in rows or []]
+    if not isinstance(base.get("files"), list) or shape(base["files"]) != shape(staged.get("files")):
+        return [], "release-manifest.json file list changed"
+    return [], None
+
+
+def _bound_domain_dependencies(base, staged, kit: str) -> tuple[list[str], str | None]:
+    """Catalog rows added or removed for report or spec files only."""
+    if not isinstance(base, dict) or not isinstance(staged, dict) or set(base) != set(staged):
+        return [], "domain-dependencies.json structure changed"
+    if any(base[key] != staged[key] for key in base if key not in {"domains", "suites"}):
+        return [], "domain-dependencies.json changed beyond domain inputs and suite test modules"
+    moved: set[str] = set()
+    for section, listed, fixed in (("domains", "inputs", ("depends_on",)), ("suites", "test_modules", ("domains", "platform"))):
+        old, new = base.get(section), staged.get(section)
+        if not isinstance(old, dict) or not isinstance(new, dict) or set(old) != set(new):
+            return [], f"domain-dependencies.json {section} added or removed"
+        for name in old:
+            a, b = old[name], new[name]
+            if (not isinstance(a, dict) or not isinstance(b, dict) or set(a) != set(b)
+                    or any(a[key] != b[key] for key in a if key != listed)
+                    or not isinstance(a.get(listed), list) or not isinstance(b.get(listed), list)):
+                return [], f"domain-dependencies.json {section}.{name} changed beyond its {listed}"
+            moved |= set(map(str, a[listed])) ^ set(map(str, b[listed]))
+    tokens = set()
+    for path in moved:
+        rest = path[len(kit) + 1:] if path.startswith(kit + "/") else ""
+        if rest.startswith("reports/") and rest.count("/") > 1:
+            tokens.add(rest.split("/")[1])
+        elif rest.startswith("specs/") and rest.endswith(".md") and rest.count("/") == 1:
+            tokens.add(rest[len("specs/"):-3])
+        else:
+            return [], f"domain-dependencies.json row for {path} (not a report or spec file)"
+    return sorted(tokens), None
+
+
+# BUG-NS-KIT-360 R1/R2: the kit files outside specs/ and reports/ whose change a staged run
+# may bound instead of forcing the exhaustive per-spec pass. Any other changed kit file
+# forces it. Established by an exhaustive staged pass under an audit hook (every open of
+# these files with its call site; reports/BUG-NS-KIT-360/evidence/file-opens-audit.json):
+SKIP_BOUNDED_KIT_FILES = {
+    "release-manifest.json": {
+        "findings": "validate_file's release-handoff check (release_handoff.validate_spec_handoff: "
+                    "validate_release_plan reads files, validate_artifact the fingerprint and retained "
+                    "manifests) opens the manifest beside this module, never the staged or baseline "
+                    "snapshot, so both sides of the SPEC-382 differential read the same bytes. The snapshot "
+                    "copy is read only for a spec citing the file, which BUG-NS-KIT-341's affected set "
+                    "never skips. The corpus stranded-handoff sweep is not part of the staged pass.",
+        "bound": "no finding of an unchanged spec, when only file digests and the fingerprint differ; "
+                 "a changed file list or any other key forces the full pass",
+    },
+    "domain-dependencies.json": {
+        "findings": "no finding path opens it (validate_specs.py, release_handoff and the modules they "
+                    "import); its snapshot copy is read only for a spec citing the file, which the "
+                    "affected set never skips",
+        "bound": "the report-directory names and spec stems of the rows added or removed; any other "
+                 "change forces the full pass",
+    },
+}
+
+
+def _bound_kit_file(repo_root: Path, kit: str, relative: str, base_entry, staged_entry) -> tuple[list[str], str | None]:
+    base, staged = _json_blob(repo_root, base_entry), _json_blob(repo_root, staged_entry)
+    if relative == "release-manifest.json":
+        return _bound_release_manifest(base, staged)
+    return _bound_domain_dependencies(base, staged, kit)
+
+
 def _untouched_spec_skip_tokens(
     repo_root: Path, kit: str, entries: dict, baseline_revision: str | None,
+    base_entries: dict | None = None,
 ) -> list[str] | None:
-    """SPEC-397-001 R1: tokens that decide which untouched specs a commit can affect.
+    """SPEC-397-001 R1: the skip tokens alone (see ``_untouched_spec_skip_plan``)."""
+    return _untouched_spec_skip_plan(repo_root, kit, entries, baseline_revision, base_entries)[0]
+
+
+def _untouched_spec_skip_plan(
+    repo_root: Path, kit: str, entries: dict, baseline_revision: str | None,
+    base_entries: dict | None = None,
+) -> tuple[list[str] | None, str | None]:
+    """SPEC-397-001 R1: tokens that decide which untouched specs a commit can affect,
+    with the reason when there are none (BUG-NS-KIT-360 R4).
 
     Returns ``None`` when the exhaustive per-spec pass must run (a baseline is
     missing, or the commit changes anything whose effect on other specs cannot be
@@ -3332,8 +3960,9 @@ def _untouched_spec_skip_tokens(
     and the SPEC-382 differential would stay silent for it anyway.
     """
     if baseline_revision is None:
-        return None
-    base_entries = _git_tree_entries(repo_root, baseline_revision, ".")
+        return None, "no baseline revision"
+    if base_entries is None:
+        base_entries = _git_tree_entries(repo_root, baseline_revision, ".")
     changed = [path for path in set(entries) | set(base_entries)
                if entries.get(path) != base_entries.get(path)]
     spec_prefix = kit + "/specs/"
@@ -3351,8 +3980,14 @@ def _untouched_spec_skip_tokens(
                 base_spec_paths[path] = base_entries[path]
         elif path.startswith(reports_prefix) and path.count("/") > reports_prefix.count("/"):
             tokens.add(path[len(reports_prefix):].split("/", 1)[0])
+        elif path[len(kit) + 1:] in SKIP_BOUNDED_KIT_FILES:
+            bounded, reason = _bound_kit_file(repo_root, kit, path[len(kit) + 1:],
+                                              base_entries.get(path), entries.get(path))
+            if reason is not None:
+                return None, reason
+            tokens.update(bounded)
         else:
-            return None
+            return None, f"kit file outside the skip table changed: {path}"
     staged_specs = {p: entries[p] for p in changed if p in entries and p.startswith(spec_prefix) and p.endswith(".md")}
     staged_blobs = _snapshot_blobs(repo_root, staged_specs) if staged_specs else {}
     base_blobs = _snapshot_blobs(repo_root, base_spec_paths) if base_spec_paths else {}
@@ -3364,34 +3999,321 @@ def _untouched_spec_skip_tokens(
         try:
             parsed = yaml.safe_load(blob_map[entry["sha"]].decode("utf-8").split("\n---", 1)[0][3:]) or {}
         except (UnicodeDecodeError, yaml.YAMLError):
-            return None
+            return None, "changed spec frontmatter unreadable"
         if not isinstance(parsed, dict):
-            return None
+            return None, "changed spec frontmatter unreadable"
         if is_nfr_family(parsed):
-            return None  # an NFR change can alter findings on any spec
+            return None, "NFR-family spec changed"  # an NFR change can alter findings on any spec
         if parsed.get("id"):
             tokens.add(str(parsed["id"]))
+        import formal_coherence_check
+        tokens.update(formal_coherence_check.overlap_tokens(parsed))
     tokens.discard("")
-    return sorted(tokens)
+    return sorted(tokens), None
 
 
-def _referenced_index_closure(repo_root: Path, entries: dict, blobs: dict, kit: str,
-                              specs_relative_dir: str) -> dict:
-    """Select only captured tracked blobs cited by checked LE items.
+# BUG-NS-KIT-341: per-commit evidence capture budget. It bounds the external
+# evidence the AFFECTED specs of one commit cite, never the project's history.
+EVIDENCE_CLOSURE_MAX_REFERENCES = 256
+EVIDENCE_CLOSURE_MAX_BYTES = 8 * 1024 * 1024
+# BUG-NS-KIT-341 R5: the separate, larger budget for a full revalidation (no
+# baseline commit, or a project policy digest change / policy error), where
+# every spec is affected and all cited evidence is materialised on both sides.
+# The same limits bound the union of both sides' citations in every run.
+# Configurable per install through the optional kit config key
+# `staged_validation: {full_revalidation_max_references: N,
+# full_revalidation_max_bytes: N}` (positive integers; bytes, not MiB),
+# validated on every staged run and read from the STAGED config, so a commit
+# can raise its own resource limit (a resource bound, not a policy gate).
+EVIDENCE_FULL_REVALIDATION_MAX_REFERENCES = 4096
+EVIDENCE_FULL_REVALIDATION_MAX_BYTES = 64 * 1024 * 1024
 
-    No working-tree path is consulted. Symlink targets are included only after
-    normalization within the repository, with a bounded chain and byte budget.
+
+import collections as _collections
+
+# BUG-NS-KIT-341: one capture budget and how a refusal describes it.
+_EvidenceBudget = _collections.namedtuple("_EvidenceBudget", "max_references max_bytes label advice")
+
+
+def _commit_evidence_budget() -> _EvidenceBudget:
+    return _EvidenceBudget(
+        EVIDENCE_CLOSURE_MAX_REFERENCES, EVIDENCE_CLOSURE_MAX_BYTES, "per-commit budget",
+        "split the commit so fewer specs or evidence files change together.")
+
+
+def _full_revalidation_budget(config_bytes: bytes | None) -> _EvidenceBudget:
+    """BUG-NS-KIT-341 R5: the full-revalidation budget, optionally raised by the staged kit config."""
+    limits = {"full_revalidation_max_references": EVIDENCE_FULL_REVALIDATION_MAX_REFERENCES,
+              "full_revalidation_max_bytes": EVIDENCE_FULL_REVALIDATION_MAX_BYTES}
+    documents: list = []
+    if config_bytes is not None:
+        try:
+            documents = list(yaml.safe_load_all(config_bytes.decode("utf-8")))
+        except (UnicodeError, yaml.YAMLError):
+            documents = []  # reported separately as staged_configuration_invalid
+    for document in documents:
+        section = document.get("staged_validation") if isinstance(document, dict) else None
+        if section is None:
+            continue
+        if not isinstance(section, dict):
+            raise StagedValidationError("staged_validation must be a mapping of positive integer budgets")
+        for key, value in section.items():
+            if key not in limits or type(value) is not int or value <= 0:
+                raise StagedValidationError(
+                    f"staged_validation.{key} is not a supported positive integer budget "
+                    f"(supported: {', '.join(sorted(limits))})")
+            limits[key] = value
+    return _EvidenceBudget(
+        limits["full_revalidation_max_references"], limits["full_revalidation_max_bytes"],
+        "full-revalidation budget (no baseline commit, or the project policy changed, so every spec "
+        "is revalidated with its evidence)",
+        "commit the policy change separately from other evidence changes, or raise "
+        "staged_validation.full_revalidation_max_references / full_revalidation_max_bytes in the kit config.")
+
+
+def _union_evidence_budget(config_budget: _EvidenceBudget) -> _EvidenceBudget:
+    """BUG-NS-KIT-341 R3: the budget on the union both snapshots materialise.
+
+    It uses the (configurable) full-revalidation limits, so a cleanup commit
+    deleting or editing old cited specs passes unless their citations exceed
+    what a full revalidation may capture.
+    """
+    return config_budget._replace(
+        label="union budget (the evidence both snapshots of this commit materialise, including the "
+              "citations of deleted or edited specs; it uses the full-revalidation limits)",
+        advice="split the deletion or edit of cited specs into smaller commits, or raise "
+               "staged_validation.full_revalidation_max_references / full_revalidation_max_bytes "
+               "in the kit config.")
+
+
+def _blob_sizes(repo_root: Path, shas) -> dict[str, int]:
+    """BUG-NS-KIT-341: captured object sizes in one batch, without reading their bytes."""
+    shas = list(dict.fromkeys(shas))
+    if not shas:
+        return {}
+    result = subprocess.run(["git", "-C", str(repo_root), "cat-file", "--batch-check"],
+                            input=("\n".join(shas) + "\n").encode(), capture_output=True)
+    if result.returncode:
+        raise StagedValidationError("cannot read captured index blob sizes")
+    sizes: dict[str, int] = {}
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1] == "blob":
+            sizes[parts[0]] = int(parts[2])
+    missing = [sha for sha in shas if sha not in sizes]
+    if missing:
+        raise StagedValidationError(f"captured object is not a readable blob: {missing[0]}")
+    return sizes
+
+
+def _side_evidence_entries(repo_root: Path, entries: dict, blobs: dict, kit: str, starts,
+                           cited_by: dict[str, set[str]]) -> dict:
+    """BUG-NS-KIT-341 R3: the external entries one side materialises for ``starts``.
+
+    Follows symlink chains like the closure (512-path bound, in-repository
+    targets only), reading only symlink blobs, and attributes chain members
+    to the specs citing their start in ``cited_by``.
     """
     import posixpath
 
-    selected = {path: entry for path, entry in entries.items() if path.startswith(kit + "/")}
-    references = set()
-    for path, entry in selected.items():
-        if not path.startswith(specs_relative_dir + "/") or not path.endswith(".md"):
+    selected: dict = {}
+    for reference in sorted(starts):
+        path, chain = reference, set()
+        while path not in chain and len(chain) < 512:
+            chain.add(path)
+            entry = entries.get(path)
+            if entry is None:
+                break
+            if not path.startswith(kit + "/"):
+                selected[path] = entry
+            if path != reference:
+                cited_by.setdefault(path, set()).update(cited_by.get(reference, ()))
+            if entry["mode"] != "120000":
+                break
+            if entry["sha"] not in blobs:
+                blobs.update(_snapshot_blobs(repo_root, {path: entry}))
+            destination = blobs[entry["sha"]].decode("utf-8", "replace")
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(path), destination))
+            if destination.startswith("/") or not lifecycle.is_safe_relative_posix_path(target):
+                break
+            path = target
+    return selected
+
+
+def _spec_evidence_candidates(path: str, text: str, kit: str) -> tuple[set[str], set[str], str | None]:
+    """BUG-NS-KIT-341: every path a spec's evidence citations could resolve to.
+
+    Returns (candidate paths, directory prefixes, spec id). Unlike the closure,
+    every candidate spelling is kept, not only the first one present in one
+    side's index, so an added, deleted or renamed file is noticed on either side.
+    """
+    candidates: set[str] = set()
+    prefixes: set[str] = set()
+    fm, _, _, _ = parse_frontmatter_and_body(text)
+    attested = fm.get('attested_evidence', []) if isinstance(fm, dict) else []
+    if isinstance(attested, list):
+        for row in attested:
+            artifact = row.get('artifact') if isinstance(row, dict) else None
+            if isinstance(artifact, str) and lifecycle.is_safe_relative_posix_path(artifact):
+                candidates.add(artifact)
+                prefixes.add(artifact + '/')
+    _, _, refs = _live_execution_items(text.splitlines())
+    for reference in refs.values():
+        if not reference or not lifecycle.is_safe_relative_posix_path(reference):
+            continue
+        for prefix in (str(Path(path).parent), kit, str(Path(kit).parent)):
+            candidates.add(f"{prefix}/{reference}" if prefix != "." else reference)
+    for candidate in list(candidates):
+        candidates.update(parent.as_posix() for parent in Path(candidate).parents
+                          if parent.as_posix() != ".")
+    spec_id = fm.get('id') if isinstance(fm, dict) else None
+    return candidates, prefixes, str(spec_id) if spec_id else None
+
+
+def _evidence_closure_scope(repo_root: Path, kit: str, specs_relative_dir: str, entries: dict,
+                            blobs: dict, base_entries: dict | None) -> set[str] | None:
+    """BUG-NS-KIT-341 R1/R3: the spec paths whose external evidence this commit must capture.
+
+    ``None`` (no baseline) means every spec. Otherwise: every spec path added,
+    changed or deleted in this commit, plus each unchanged spec for which any
+    candidate spelling of a cited path, a member of an attested directory, a
+    symlink-chain member of a cited path (on either side), or its own
+    ``reports/<id>/`` directory differs between the index and the baseline.
+    Computed once from the staged-vs-baseline diff and used for BOTH snapshots,
+    so an unaffected spec sees its external evidence omitted identically on
+    both sides and the SPEC-382 differential stays silent for it.
+    """
+    import posixpath
+
+    if base_entries is None:
+        return None
+    changed = {path for path in set(entries) | set(base_entries)
+               if entries.get(path) != base_entries.get(path)}
+    spec_prefix = specs_relative_dir + "/"
+    affected = {path for path in changed if path.startswith(spec_prefix) and path.endswith(".md")}
+    if not changed:
+        return affected
+    base_link_blobs: dict[str, bytes] = {}
+
+    def link_target(side: dict, path: str) -> str | None:
+        entry = side.get(path)
+        if entry is None or entry["mode"] != "120000":
+            return None
+        store = blobs if side is entries else base_link_blobs
+        if entry["sha"] not in store:
+            store.update(_snapshot_blobs(repo_root, {path: entry}))
+        destination = store[entry["sha"]].decode("utf-8", "replace")
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(path), destination))
+        if destination.startswith("/") or not lifecycle.is_safe_relative_posix_path(target):
+            return None
+        return target
+
+    for path, entry in entries.items():
+        if path in affected or not path.startswith(spec_prefix) or not path.endswith(".md"):
             continue
         if entry["mode"] not in {"100644", "100755"}:
             continue
-        text = blobs[entry["sha"]].decode("utf-8", "replace")
+        candidates, prefixes, spec_id = _spec_evidence_candidates(
+            path, blobs[entry["sha"]].decode("utf-8", "replace"), kit)
+        if spec_id:
+            prefixes.add(f"{kit}/reports/{spec_id}/")
+        for side in (entries, base_entries):
+            for start in list(candidates):
+                current, chain = start, 0
+                while chain < 512:
+                    current = link_target(side, current)
+                    if current is None or current in candidates:
+                        break
+                    candidates.add(current)
+                    chain += 1
+        if candidates & changed or any(name.startswith(prefix) for prefix in prefixes for name in changed):
+            affected.add(path)
+    return affected
+
+
+def _evidence_budget_message(side: str, limit: str, measured: str, files, cited_by: dict,
+                             sizes: dict | None = None, budget: _EvidenceBudget | None = None) -> str:
+    """BUG-NS-KIT-341 R2: a refusal naming the specs and files over the budget.
+
+    ``cited_by`` maps each file to EVERY spec citing it (directly or through a
+    symlink chain), so a shared file is attributed to each citing spec.
+    """
+    budget = budget or _commit_evidence_budget()
+    per_spec: dict[str, int] = {}
+    for name in files:
+        for spec in sorted(cited_by.get(name, ())) or ("<policy/config>",):
+            per_spec[spec] = per_spec.get(spec, 0) + 1
+    specs = sorted(per_spec.items(), key=lambda item: (-item[1], item[0]))
+    order = sorted(files, key=lambda name: (-(sizes or {}).get(name, 0), name))
+    shown_specs = ", ".join(f"{spec} ({count})" for spec, count in specs[:10])
+    if len(specs) > 10:
+        shown_specs += f", ... (+{len(specs) - 10} more)"
+    shown_files = ", ".join(order[:10]) + (f", ... (+{len(order) - 10} more)" if len(order) > 10 else "")
+    return (f"evidence index closure for this commit ({side}) exceeds {limit}: {measured} "
+            f"cited by the specs this commit affects; specs: {shown_specs}; files: {shown_files}. "
+            f"The {budget.label} is {budget.max_references} references / "
+            f"{_format_mib(budget.max_bytes)}; {budget.advice}")
+
+
+def _format_mib(size: int) -> str:
+    return f"{size // (1024 * 1024)} MiB" if size % (1024 * 1024) == 0 else f"{size} bytes"
+
+
+def _closure_references(repo_root: Path, entries: dict, blobs: dict, kit: str, specs_relative_dir: str,
+                        *, affected_specs: set[str] | None = None, policy_bundle=None
+                        ) -> tuple[set[str], dict[str, set[str]]]:
+    """BUG-NS-KIT-341: the evidence references one side's affected specs cite.
+
+    Returns (references, cited_by). Policy files are always included. Only
+    specs in ``affected_specs`` (``None``: all) are parsed; their texts are
+    read from ``blobs`` or, when absent (a baseline side), in one batch.
+    ``cited_by`` records every citing spec of each reference (R2 attribution).
+    """
+    references: set[str] = set()
+    cited_by: dict[str, set[str]] = {}
+    if policy_bundle is None:
+        from project_spec_rules import capture_index
+
+        def policy_blob(sha):
+            if sha not in blobs:
+                blobs.update(_snapshot_blobs(repo_root, {name: item for name, item in entries.items() if item["sha"] == sha}))
+            return blobs[sha]
+        policy_bundle = capture_index(repo_root, kit + "/config.yaml", entries, policy_blob)
+    for rule_path in policy_bundle.files:
+        if rule_path in entries:
+            references.add(rule_path)
+        for parent in Path(rule_path).parents:
+            if parent.as_posix() in entries:
+                references.add(parent.as_posix())
+    spec_paths = [path for path, entry in entries.items()
+                  if path.startswith(kit + "/") and path.startswith(specs_relative_dir + "/")
+                  and path.endswith(".md") and entry["mode"] in {"100644", "100755"}
+                  and (affected_specs is None or path in affected_specs)]
+    unread = {path: entries[path] for path in spec_paths if entries[path]["sha"] not in blobs}
+    if unread:
+        blobs.update(_snapshot_blobs(repo_root, unread))
+    for path in spec_paths:
+        cites: set[str] = set()
+        text = blobs[entries[path]["sha"]].decode("utf-8", "replace")
+        fm, _, _, _ = parse_frontmatter_and_body(text)
+        attested = fm.get('attested_evidence', []) if isinstance(fm, dict) else []
+        if isinstance(attested, list):
+            for row in attested:
+                artifact = row.get('artifact') if isinstance(row, dict) else None
+                if isinstance(artifact, str) and lifecycle.is_safe_relative_posix_path(artifact):
+                    # The declaration names a project-relative artifact. Read
+                    # the captured index object, never a live file or another
+                    # kit-relative fallback with different bytes.
+                    if artifact in entries:
+                        cites.add(artifact)
+                    else:
+                        member = next((name for name in entries if name.startswith(artifact + '/')), None)
+                        if member is not None:
+                            cites.add(member)  # materialize a tracked directory for the regular-file refusal
+                    for parent in Path(artifact).parents:
+                        parent_entry = entries.get(parent.as_posix())
+                        if parent_entry is not None and parent_entry['mode'] == '120000':
+                            cites.add(parent.as_posix())
         _, _, refs = _live_execution_items(text.splitlines())
         for reference in refs.values():
             if not reference or not lifecycle.is_safe_relative_posix_path(reference):
@@ -3399,34 +4321,104 @@ def _referenced_index_closure(repo_root: Path, entries: dict, blobs: dict, kit: 
             for prefix in (str(Path(path).parent), kit, str(Path(kit).parent)):
                 candidate = f"{prefix}/{reference}" if prefix != "." else reference
                 if candidate in entries:
-                    references.add(candidate)
+                    cites.add(candidate)
                     break
-    if len(references) > 256:
-        raise StagedValidationError("project evidence index closure exceeds 256 references")
-    pending = list(references)
-    seen = set()
-    while pending:
-        path = pending.pop()
-        if path in seen:
-            continue
-        seen.add(path)
-        if len(seen) > 512:
-            raise StagedValidationError("project evidence index closure exceeds 512 paths")
-        entry = entries.get(path)
-        if entry is None:
-            continue
-        selected[path] = entry
-        if entry["mode"] == "120000":
-            data = _snapshot_blobs(repo_root, {path: entry})
-            blobs.update(data)
-            destination = data[entry["sha"]].decode("utf-8")
-            target = posixpath.normpath(posixpath.join(posixpath.dirname(path), destination))
-            if not destination.startswith("/") and lifecycle.is_safe_relative_posix_path(target):
-                pending.append(target)
+        references |= cites
+        for reference in cites:
+            cited_by.setdefault(reference, set()).add(path)
+    return references, cited_by
+
+
+def _referenced_index_closure(repo_root: Path, entries: dict, blobs: dict, kit: str,
+                              specs_relative_dir: str, *, affected_specs: set[str] | None = None,
+                              attribution: dict | None = None, side: str = "staged",
+                              references: tuple[set[str], dict[str, set[str]]] | None = None,
+                              extra_references=(), budget: _EvidenceBudget | None = None,
+                              enforce_budget: bool = True, owned: set[str] | None = None) -> dict:
+    """Select captured tracked blobs cited by checked LE items or attestation.
+
+    No working-tree path is consulted. Symlink targets are included only after
+    normalization within the repository, with a bounded chain and byte budget.
+
+    BUG-NS-KIT-341: references are parsed for every spec, but only the specs in
+    ``affected_specs`` (``None``: all of them) contribute external evidence, so
+    the reference budget is per commit, not a function of project history.
+    ``references`` may carry this side's precomputed (references, cited_by).
+    ``extra_references`` (the OTHER side's citations) are materialised where
+    they exist on this side, so evidence an affected spec stopped (or started)
+    citing stays present identically for every unchanged spec sharing it; they
+    are neither budgeted here nor counted against the aggregate path bound
+    (``validate_staged`` budgets the union of both sides as a whole).
+    ``enforce_budget=False`` (the baseline side) never raises for budget or
+    bounds: an over-long chain is simply left unfollowed there.
+    ``attribution`` receives ``{external path: sorted citing spec paths}`` for
+    every selected external path, symlink-chain members included; ``owned``
+    receives the external paths reached from this side's own references.
+    """
+    import posixpath
+
+    budget = budget or _commit_evidence_budget()
+    selected = {path: entry for path, entry in entries.items() if path.startswith(kit + "/")}
+    if references is None:
+        references, cited_by = _closure_references(repo_root, entries, blobs, kit, specs_relative_dir,
+                                                   affected_specs=affected_specs)
+    else:
+        references, cited_by = set(references[0]), {key: set(value) for key, value in references[1].items()}
+    # Kit entries are already captured. Budget only additional evidence, so a
+    # growing in-kit report corpus cannot exhaust the external capture limit.
+    kit_paths = frozenset(selected)
+    external = references - kit_paths
+    if enforce_budget and len(external) > budget.max_references:
+        raise StagedValidationError(_evidence_budget_message(
+            side, f"{budget.max_references} references",
+            f"{len(external)} external evidence references", external, cited_by, budget=budget))
+    # SPEC-321: the aggregate bound is twice the reference budget (512 for the
+    # default 256), so a larger full-revalidation budget stays reachable.
+    max_extra_paths = 2 * budget.max_references
+    extra_seen = set()
+    own: set[str] = set()
+    extras = {reference for reference in extra_references if reference in entries} - references
+    for budgeted, starts in ((True, references), (False, extras)):
+        for reference in sorted(starts):
+            path = reference
+            chain = set()
+            while path not in chain:
+                chain.add(path)
+                if len(chain) > 512:
+                    if not (enforce_budget and budgeted):
+                        break
+                    raise StagedValidationError("project evidence index closure exceeds 512 paths")
+                if budgeted and path not in kit_paths:
+                    extra_seen.add(path)
+                    if enforce_budget and len(extra_seen) > max_extra_paths:
+                        raise StagedValidationError(
+                            f"project evidence index closure exceeds {max_extra_paths} paths")
+                entry = entries.get(path)
+                if entry is None:
+                    break
+                selected[path] = entry
+                if budgeted and path not in kit_paths:
+                    own.add(path)
+                if path != reference:
+                    cited_by.setdefault(path, set()).update(cited_by.get(reference, ()))
+                if entry["mode"] != "120000":
+                    break
+                if entry["sha"] not in blobs:
+                    blobs.update(_snapshot_blobs(repo_root, {path: entry}))
+                destination = blobs[entry["sha"]].decode("utf-8")
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(path), destination))
+                if destination.startswith("/") or not lifecycle.is_safe_relative_posix_path(target):
+                    break
+                path = target
+    if attribution is not None:
+        attribution.update({path: sorted(cited_by.get(path, ())) for path in selected if path not in kit_paths})
+    if owned is not None:
+        owned.update(own)
     return selected
 
 
-def validate_staged(repo_root: Path, specs_relative_dir: str = ".nightshift/specs", *, progress=None) -> dict:
+def validate_staged(repo_root: Path, specs_relative_dir: str = ".nightshift/specs", *, progress=None,
+                    stats: dict | None = None) -> dict:
     """Validate inert files from one captured index, running only this trusted module.
 
     The scratch tree is not a checkout: no Git operations write it, no copied
@@ -3460,11 +4452,98 @@ def validate_staged(repo_root: Path, specs_relative_dir: str = ".nightshift/spec
             _mode, _obj_type, sha = meta.split(" ")
             baseline_shas[tree_path] = sha
     blobs = _snapshot_blobs(repo_root, {path: entry for path, entry in entries.items() if path.startswith(kit + "/")})
-    selected_entries = _referenced_index_closure(repo_root, entries, blobs, kit, specs_relative_dir)
+    # BUG-NS-KIT-341 R1/R3: one baseline tree read and one affected-spec scope,
+    # shared by the staged closure, the skip tokens and the baseline closure.
+    head_entries = _git_tree_entries(repo_root, baseline_revision, ".") if has_head else None
+    from project_spec_rules import capture_index, capture_revision
+
+    def _staged_blob(sha):
+        if sha not in blobs:
+            blobs.update(_snapshot_blobs(repo_root, {name: item for name, item in entries.items() if item["sha"] == sha}))
+        return blobs[sha]
+    project_policy = capture_index(repo_root, kit + "/config.yaml", entries, _staged_blob)
+    baseline_policy = capture_revision(repo_root, kit + "/config.yaml", baseline_revision) if baseline_revision else None
+    # BUG-NS-KIT-341 R5: with no baseline commit, or when the project policy
+    # digest changes (or either side's policy is invalid), every spec is
+    # revalidated with all its evidence on both sides, under the separate,
+    # larger full-revalidation budget. The per-commit scope applies otherwise.
+    full_revalidation = (baseline_policy is None or bool(baseline_policy.errors) or bool(project_policy.errors)
+                         or baseline_policy.policy_digest != project_policy.policy_digest)
+    # BUG-NS-KIT-341 R5: the staged config's optional staged_validation values
+    # are validated on every staged run (an invalid value is refused even in a
+    # per-commit run) and, being the staged config's own, apply to this commit.
+    config_entry = entries.get(kit + "/config.yaml")
+    config_bytes = (_staged_blob(config_entry["sha"])
+                    if config_entry is not None and config_entry["mode"] in {"100644", "100755"} else None)
+    full_budget = _full_revalidation_budget(config_bytes)
+    if full_revalidation:
+        evidence_budget = full_budget
+        affected_specs = None
+    else:
+        evidence_budget = _commit_evidence_budget()
+        affected_specs = _evidence_closure_scope(repo_root, kit, specs_relative_dir, entries, blobs, head_entries)
+    # BUG-NS-KIT-341 R3: both sides' citations are computed up front, once.
+    # Each side materialises the UNION where the path exists in its own tree,
+    # so evidence an affected spec dropped or newly cites stays identical for
+    # every unchanged spec sharing it. The staged side's own citations are
+    # budgeted (per-commit or full-revalidation budget), and the union both
+    # sides materialise under the full-revalidation limits, deterministically
+    # from the eager baseline references, before any evidence bytes are read.
+    staged_references = _closure_references(repo_root, entries, blobs, kit, specs_relative_dir,
+                                            affected_specs=affected_specs, policy_bundle=project_policy)
+    baseline_blobs: dict[str, bytes] = {}
+    baseline_references = (_closure_references(repo_root, head_entries, baseline_blobs, kit, specs_relative_dir,
+                                               affected_specs=affected_specs, policy_bundle=baseline_policy)
+                           if has_head else (set(), {}))
+    cited_by: dict[str, list[str]] = {}
+    owned: set[str] = set()
+    selected_entries = _referenced_index_closure(repo_root, entries, blobs, kit, specs_relative_dir,
+                                                 affected_specs=affected_specs, attribution=cited_by,
+                                                 references=staged_references,
+                                                 extra_references=baseline_references[0],
+                                                 budget=evidence_budget, owned=owned)
     external_entries = {path: entry for path, entry in selected_entries.items() if not path.startswith(kit + "/")}
-    external_blobs = _snapshot_blobs(repo_root, external_entries)
-    if sum(len(data) for data in external_blobs.values()) > 8 * 1024 * 1024:
-        raise StagedValidationError("project evidence index closure exceeds 8 MiB")
+    # BUG-NS-KIT-341 R3: the baseline side of the union, from the HEAD tree.
+    union_cited: dict[str, set[str]] = {key: set(value) for key, value in cited_by.items()}
+    for key, value in baseline_references[1].items():
+        union_cited.setdefault(key, set()).update(value)
+    union_references = {reference for reference in staged_references[0] | baseline_references[0]
+                        if not reference.startswith(kit + "/")}
+    baseline_external = (_side_evidence_entries(repo_root, head_entries, baseline_blobs, kit,
+                                                union_references, union_cited) if has_head else {})
+    regular = {"100644", "100755"}
+    sizes_by_sha = _blob_sizes(repo_root, [entry["sha"] for entry in
+                                           (*external_entries.values(), *baseline_external.values())
+                                           if entry["mode"] in regular])
+    owned_entries = {path: external_entries[path] for path in owned if path in external_entries}
+    owned_total = sum(sizes_by_sha.get(sha, 0) for sha in {entry["sha"] for entry in owned_entries.values()})
+    if owned_total > evidence_budget.max_bytes:
+        sizes = {path: sizes_by_sha.get(entry["sha"], 0) for path, entry in owned_entries.items()}
+        raise StagedValidationError(_evidence_budget_message(
+            "staged", _format_mib(evidence_budget.max_bytes),
+            f"{owned_total} bytes of external evidence", list(owned_entries), cited_by, sizes,
+            budget=evidence_budget))
+    # BUG-NS-KIT-341 R3: the union as a whole (references cited on either side,
+    # whether or not they still exist; distinct captured bytes both snapshots
+    # read) is bounded by the full-revalidation limits, so a mass deletion or
+    # edit of cited specs cannot make either snapshot unbounded.
+    union_budget = _union_evidence_budget(full_budget)
+    if len(union_references) > union_budget.max_references:
+        raise StagedValidationError(_evidence_budget_message(
+            "staged and baseline union", f"{union_budget.max_references} references",
+            f"{len(union_references)} external evidence references", union_references, union_cited,
+            budget=union_budget))
+    union_entries = {**baseline_external, **external_entries}
+    union_shas = {entry["sha"] for entry in (*external_entries.values(), *baseline_external.values())
+                  if entry["mode"] in regular}
+    union_total = sum(sizes_by_sha[sha] for sha in union_shas)
+    if union_total > union_budget.max_bytes:
+        sizes = {path: sizes_by_sha.get(entry["sha"], 0) for path, entry in union_entries.items()}
+        raise StagedValidationError(_evidence_budget_message(
+            "staged and baseline union", _format_mib(union_budget.max_bytes),
+            f"{union_total} bytes of external evidence", list(union_entries), union_cited, sizes,
+            budget=union_budget))
+    external_blobs = _snapshot_blobs(repo_root, external_entries) if external_entries else {}
     blobs.update(external_blobs)
     notify("materialize_snapshot")
     with tempfile.TemporaryDirectory(prefix="nightshift-index-") as scratch:
@@ -3499,8 +4578,16 @@ def validate_staged(repo_root: Path, specs_relative_dir: str = ".nightshift/spec
             policy_errors = spec_frontmatter.load_spec_metadata_policy(config).errors
             if policy_errors:
                 results[f"{kit}/config.yaml"] = [f"spec_metadata policy: {error}" for error in policy_errors]
+        if project_policy.errors:
+            results.setdefault(f"{kit}/config.yaml", []).extend(project_policy.errors)
         notify("load_corpus")
         corpus = _load_directory_frontmatters(snapshot / specs_relative_dir)
+        # Preserve the real consumer's shared Git/registry ownership authority:
+        # the inert index scratch tree is deliberately not a Git checkout.
+        # One structural hint snapshot serves the complete staged run, including
+        # baseline comparison. Each side supplies its own captured corpus/body;
+        # live structural hints cannot confer existence or change severity.
+        dependency_resolver = DependencyRegistryResolver(repo_root / specs_relative_dir, cache_seconds=math.inf)
         # SPEC-386 R4: the warning key (the store path) is resolved lazily,
         # only if some staged spec's status actually changed this commit --
         # an unrelated commit never spawns the git subprocesses
@@ -3533,14 +4620,26 @@ def validate_staged(repo_root: Path, specs_relative_dir: str = ".nightshift/spec
             if not has_head:
                 return []
             if not _baseline_snapshot_holder:
-                baseline_entries = _git_tree_entries(repo_root, baseline_revision, ".")
+                baseline_entries = head_entries
                 baseline_kit_entries = {name: entry for name, entry in baseline_entries.items()
-                                        if name.startswith(kit + "/")}
-                baseline_blobs = _snapshot_blobs(repo_root, baseline_kit_entries)
+                                        if name.startswith(kit + "/") and entry["sha"] not in baseline_blobs}
+                if baseline_kit_entries:
+                    baseline_blobs.update(_snapshot_blobs(repo_root, baseline_kit_entries))
+                # BUG-NS-KIT-341 R3: the SAME affected set and the same union of
+                # citations as the staged side; already budgeted eagerly (the
+                # union check above), never here, so whether this lazy snapshot
+                # is built cannot change the commit's outcome.
                 baseline_kit_entries = _referenced_index_closure(
-                    repo_root, baseline_entries, baseline_blobs, kit, specs_relative_dir)
-                baseline_blobs.update(_snapshot_blobs(repo_root, baseline_kit_entries))
-                base_dir = Path(tempfile.mkdtemp(prefix="nightshift-index-baseline-"))
+                    repo_root, baseline_entries, baseline_blobs, kit, specs_relative_dir,
+                    affected_specs=affected_specs, side="baseline", references=baseline_references,
+                    extra_references=staged_references[0], budget=evidence_budget, enforce_budget=False)
+                unread = {name: entry for name, entry in baseline_kit_entries.items() if entry["sha"] not in baseline_blobs}
+                if unread:
+                    baseline_blobs.update(_snapshot_blobs(repo_root, unread))
+                # BUG-NS-KIT-341: resolved like the staged snapshot; on macOS the
+                # temp root is a symlink, and an unresolved root made every
+                # baseline evidence symlink look escaping, so it was dropped.
+                base_dir = Path(tempfile.mkdtemp(prefix="nightshift-index-baseline-")).resolve()
                 _materialize_kit_snapshot(base_dir, kit, baseline_kit_entries, baseline_blobs)
                 _baseline_snapshot_holder.append(base_dir)
                 _baseline_corpus_holder.append(_load_directory_frontmatters(base_dir / specs_relative_dir))
@@ -3552,10 +4651,21 @@ def validate_staged(repo_root: Path, specs_relative_dir: str = ".nightshift/spec
             base_findings = validate_file(
                 base_path, config_path=base_config, all_specs=_baseline_corpus_holder[0],
                 check_adoption=False, git_root=repo_root,
+                prove_source_context=ReceiptSourceContext(repo_root, baseline_revision, rel_path),
+                project_policy=baseline_policy, dependency_resolver=dependency_resolver,
             )
             return [finding.replace(str(base_dir), "<index>") for finding in base_findings]
 
-        skip_tokens = _untouched_spec_skip_tokens(repo_root, kit, entries, baseline_revision)
+        skip_tokens, full_pass_reason = _untouched_spec_skip_plan(
+            repo_root, kit, entries, baseline_revision, head_entries)
+        if (baseline_policy is None or baseline_policy.policy_digest != project_policy.policy_digest
+                or project_policy.errors or baseline_policy.errors):
+            if skip_tokens is not None:
+                full_pass_reason = "project spec-rule policy changed or unreadable"
+            skip_tokens = None
+        if affected_specs is None and skip_tokens is not None:
+            full_pass_reason, skip_tokens = "no evidence-closure scope (no baseline)", None
+        skipped_specs = 0
         staged_id_candidates: list[tuple[str, Path]] = []
         spec_paths = [path for path in sorted(entries) if path.startswith(prefix)
                       and path.endswith(".md") and not Path(path).name.startswith("_")]
@@ -3578,22 +4688,45 @@ def validate_staged(repo_root: Path, specs_relative_dir: str = ".nightshift/spec
                     continue
                 spec_path = snapshot / path
                 text = spec_path.read_bytes().decode("utf-8")
-                if not reportable and skip_tokens is not None and not any(token in text for token in skip_tokens):
+                fm, body, parse_errors, _ = parse_frontmatter_and_body(text)
+                import formal_coherence_check
+                semantic_tokens = formal_coherence_check.corpus_tokens(fm) if isinstance(fm, dict) else []
+                if isinstance(fm, dict) and isinstance(fm.get('attested_evidence'), list):
+                    semantic_tokens.extend(row['artifact'] for row in fm['attested_evidence']
+                        if isinstance(row, dict) and isinstance(row.get('artifact'), str))
+                if (not reportable and skip_tokens is not None
+                        # BUG-NS-KIT-341 R6: an affected spec (its symlink chain or
+                        # attested directory member changed) is never skipped.
+                        and affected_specs is not None and path not in affected_specs
+                        and not any(token in text for token in skip_tokens)
+                        and not set(skip_tokens).intersection(semantic_tokens)):
                     # SPEC-397-001 R1: unchanged bytes, and no changed spec or
                     # report directory is named in this spec's text, so its
                     # findings equal its baseline findings -- nothing to report.
+                    # SPEC-NS-KIT-302: coherence names are also compared after
+                    # YAML parsing, independent of scalar/key/alias spelling.
+                    skipped_specs += 1
                     continue
-                fm, body, parse_errors, _ = parse_frontmatter_and_body(text)
                 if parse_errors:
                     if reportable:
                         results[path] = parse_errors
                     continue
-                findings = validate_file(spec_path, config_path=config, all_specs=corpus, check_adoption=False, git_root=repo_root)
+                findings = validate_file(spec_path, config_path=config, all_specs=corpus, check_adoption=False, git_root=repo_root,
+                    prove_source_context=ReceiptSourceContext(
+                        repo_root, baseline_revision, path, entries), project_policy=project_policy,
+                    dependency_resolver=dependency_resolver)
                 if reportable:
                     staged_id_candidates.append((path, spec_path))
                     base_blob = subprocess.run(["git", "-C", str(repo_root), "show", f"{baseline_revision}:{path}"], capture_output=True) if has_head else None
                     baseline_text = base_blob.stdout.decode("utf-8") if base_blob is not None and base_blob.returncode == 0 else None
                     base_fm, base_body, _, _ = parse_frontmatter_and_body(baseline_text) if baseline_text is not None else (None, None, [], None)
+                    from ac_literal_pins import findings as ac_pin_findings
+                    from le_contract import findings as format_findings
+                    findings.extend(format_findings(fm, body, baseline_body=base_body, baseline_status=base_fm.get('status') if base_fm else None, baseline_frontmatter=base_fm))
+                    findings.extend(ac_pin_findings(fm, body, baseline_body=base_body,
+                        baseline_status=base_fm.get('status') if base_fm else None))
+                    findings.extend(item for item in validate_attested_evidence(fm, body, spec_path,
+                        previous_frontmatter=base_fm) if item not in findings)
                     # R2 (SPEC-380): only these adoption findings depend purely on
                     # this path's own bytes vs its own baseline, never on the rest
                     # of the corpus -- keep them scoped to reportable paths, as
@@ -3663,6 +4796,10 @@ def validate_staged(repo_root: Path, specs_relative_dir: str = ".nightshift/spec
                 new_findings = [finding for finding in normalized if finding not in baseline_findings]
                 if new_findings:
                     results[path] = new_findings
+            # BUG-NS-KIT-360 R4: whether the pass was exhaustive, and why.
+            if stats is not None:
+                stats.update(validated=len(spec_paths) - skipped_specs, skipped=skipped_specs,
+                             full_pass_reason=None if skip_tokens is not None else full_pass_reason)
             # SPEC-416 R4: one fleet pass for every spec this commit adds or edits.
             notify("validate_specs", len(spec_paths), len(spec_paths))
             if staged_id_candidates:
@@ -3767,14 +4904,15 @@ def _staged_main(argv: list[str]) -> int:
                     # R4: ambiguity/no-root refuses rather than choosing silently.
                     raise StagedValidationError(str(exc)) from exc
                 specs_relative_dir = f"{kit_root.relative_to(Path(repo_root).resolve()).as_posix()}/specs"
-        report = validate_staged(repo_root, specs_relative_dir, progress=observer.update)
+        skip_stats: dict = {}
+        report = validate_staged(repo_root, specs_relative_dir, progress=observer.update, stats=skip_stats)
         has_errors = any(
             any(not _is_warning(finding) for finding in findings)
             for findings in report["results"].values()
         )
         print(json.dumps(report, indent=2, ensure_ascii=False), flush=True)
         code = 1 if has_errors else 0
-        observer.finish("failed" if has_errors else "passed", code, report=report)
+        observer.finish("failed" if has_errors else "passed", code, report=report, extra=skip_stats)
         return code
     except StagedValidationError as exc:
         print(f"[validate_specs --staged] REFUSED: {exc}", file=sys.stderr, flush=True)

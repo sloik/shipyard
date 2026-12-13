@@ -70,60 +70,54 @@ retention. Do not claim implementation or release from these checks.
 
 ## 2. Status authority model
 
-Status combines frontmatter and a durable SQLite checkpoint (`StatusStore`):
-`nightshift-status.db` in the Git common directory, shared across worktrees;
-strict checkout subdirectories get namespaced stores.
+`StatusStore` combines frontmatter and SQLite checkpoints in
+`nightshift-status.db` in the Git common directory, shared across worktrees.
+Strict checkout subdirectories have namespaced stores.
 
-- **Effective status:** newest `done`/`blocked` checkpoint wins immutably over
-  frontmatter. Otherwise frontmatter at least as new as the checkpoint creates
-  a `frontmatter-reconcile` checkpoint and moves the card.
-- **Mismatch:** `GET /api/status-sync` lists `{id, frontmatter, durable, effective,
-  reason,...}`. `durable-terminal-ahead-of-file` means terminal store/file lag;
-  `durable-stale-behind-file` means refused non-terminal repair (e.g. different
-  path or older file). `/api/health` counts `status_sync_mismatches`.
-  Use a supported transition, not another hand edit.
-- **Write paths** (all of them write the store checkpoint, then a `status-transition`
-  artifact, then the frontmatter; **none of them commits to git**, so commit the spec and its
-  `reports/<ID>/artifacts/` files yourself, with explicit paths; the store DB is not in git):
+- **Effective:** newest done/blocked/closed checkpoints override raw frontmatter.
+  Otherwise frontmatter at least as new creates a `frontmatter-reconcile`
+  checkpoint and moves the card. Raw edits cannot escape durable protection.
+- **Mismatch:** `/api/status-sync` returns `{id, frontmatter, durable, effective,
+  reason,...}`. `durable-terminal-ahead-of-file` means terminal file lag;
+  `durable-stale-behind-file` means refused non-terminal repair (another path or
+  older file). `/api/health` counts these. Use a supported transition.
+- **Writes:** checkpoint → transition artifact → frontmatter. None commits Git:
+  commit spec and `reports/<ID>/artifacts/` explicitly; DB is untracked.
 
-| Path | Use it for | Notes |
+| Path | Use | Gate / effect |
 | --- | --- | --- |
-| `PUT /api/spec/{id}/status` (board) | any move while a board is running; the only path that holds the board's cache lock | runs the full gate below; source `board`; body `{status, reason?, reconsider_when?, state_evidence?}` |
-| `StatusStore.transition_commit_backed(path, status, run_id=..., reason=...)` | scripts and coordinators with no board, in Python | judgment transition without reason raises `TransitionReasonRequired`; does **not** run the board's NFR-family or release-handoff gates; an unresolved promotion gap is refused only at the frontmatter write, after the checkpoint (`LifecyclePersistenceError`) |
-| `python3 .nightshift/spec_promotion.py <spec> --run-id R --reason T` | `draft`/`planned` to `ready` (or `--target-status planned`), resolving a promotion gap | wraps `transition_commit_backed`, runs the promotion gate, records decision/context artifacts |
-| `python3 .nightshift/spec_artifacts.py record-transition <spec> --from A --to B --run-id R --reason T [--reconsider-when W]` | record the artifact and rationale for a transition already applied to the frontmatter | does not move the store; `author-decision` records a rationale without a transition |
+| `PUT /api/spec/{id}/status` | board running; holds cache lock | source `board`; body `{status, reason?, reconsider_when?, state_evidence?, closure?, lift_evidence?}`; gate below |
+| `StatusStore.transition_commit_backed(path, status, run_id=..., reason=...)` | scripts/coordinators without board | missing judgment reason: `TransitionReasonRequired`; no board NFR/release-handoff gates; promotion gap fails at frontmatter write after checkpoint (`LifecyclePersistenceError`) |
+| `python3 .nightshift/spec_promotion.py <spec> --run-id R --reason T` | draft/planned → ready, or `--target-status planned` | wraps `transition_commit_backed`, promotion gate, decision/context artifacts |
+| `python3 .nightshift/spec_artifacts.py record-transition <spec> --from A --to B --run-id R --reason T [--reconsider-when W]` | frontmatter transition already applied | artifact/rationale only; `author-decision` records rationale without transition |
 
-  A write that bypasses the store (an uncommitted frontmatter edit) is only honoured
-  while the store row is non-terminal.
-- **The board's write gate** (`PUT`, in this order; first failure refuses and records a
-  *transfer refusal*, see below): the spec must exist (404); `status` must be one of
-  `planned draft ready in_progress blocked active done superseded retired` (NFR-family
-  specs, id `NFR-*` or type `nfr`, may only use `active`/`retired`); a `draft` to
-  `ready` move must pass the promotion-gap check (`promotion_transition_error`); a move
-  to `done` must pass the **release-handoff gate**; a **judgment transition** must carry
-  a non-empty `reason`. Refusals are 400 with the message in `detail`.
-- **Lifecycle map** (`lifecycle.LIFECYCLE_TRANSITIONS`): draft → planned/ready/blocked/
-  superseded; planned → ready/blocked/superseded; ready → planned/in_progress/blocked/
-  superseded; in_progress → ready/done/blocked; blocked → draft/planned/ready/superseded;
-  done/superseded → none. `unblock_spec.py` and `release_handoff.py` consult it;
-  board PUT and `transition_commit_backed` do not, so their actual gate governs writes.
-- **Reasons:** every pair among draft/planned/ready/in_progress/blocked/done/superseded
-  requires non-empty prose except mechanical ready → in_progress, in_progress → done,
-  blocked → ready (synthesized reason). `active`/`retired` never require one;
-  source: `lifecycle.is_judgment_transition`.
-- **Rationale:** transitions upsert `## State rationale` YAML (status, reason,
-  `reconsider_when`, evidence, `record` artifact pointer), also exposed in detail's
-  `run_state_explanation`. Targets draft/planned/blocked require a concrete revisit
-  condition/date; omitted PUT values still write an artifact but leave stale rationale.
-  `state_evidence` holds typed locators, e.g. `{"kind":"file","path":"..."}`.
-- **Done:** validates `release_handoff:` against a manifest next to `board.py`.
-  Kit has it; fleet installs do not (BUG-337), so without it the gate is skipped.
-- **Transfer refusals:** best-effort sanitized `transfer_refusal:` frontmatter
-  records gate failures; successful PUT clears it. UI POST/DELETE
-  `/api/spec/{id}/transfer-refusal` sets/dismisses it. This edit appears in Git status.
-- **Single writer.** While a board runs, send status writes through its `PUT`. The board
-  caches the corpus (a `PUT` updates its cache; `POST /api/refresh` rebuilds it after
-  out-of-band edits).
+- **Board gate:** absent spec → 404; invalid status → 400. Statuses:
+  `planned draft ready in_progress blocked active done superseded closed retired`.
+  NFR-family (`NFR-*` or type `nfr`) allows only active/retired. Draft → ready needs
+  promotion-gap clearance (`promotion_transition_error`); done needs release-handoff
+  clearance; judgments need non-empty reason. Close/reopen rules below precede
+  checkpoint/artifact. Refusals record transfer refusal; 400 puts message in `detail`.
+- **Map** (`lifecycle.LIFECYCLE_TRANSITIONS`): draft → planned/ready/blocked/
+  superseded/closed; planned → ready/blocked/superseded/closed;
+  ready → planned/in_progress/blocked/superseded/closed; in_progress → ready/done/
+  blocked; blocked → draft/planned/ready/superseded/closed; closed → planned;
+  done/superseded → none. `unblock_spec.py`/`release_handoff.py` consult it;
+  board PUT/store enforce closure rules, not a general table gate.
+- **Reasons:** `is_judgment_transition` requires prose among draft/planned/ready/
+  in_progress/blocked/done/superseded/closed except mechanical ready → in_progress,
+  in_progress → done, blocked → ready (synthesized). Active/retired are exempt.
+- **Rationale:** upserts `## State rationale` YAML: status, reason,
+  `reconsider_when`, evidence, `record` pointer; detail's `run_state_explanation`
+  exposes it. Draft/planned/blocked need a concrete revisit condition/date. Omitted
+  PUT values still write artifact but leave stale rationale. Typed `state_evidence`:
+  `{"kind":"file","path":"..."}`.
+- **Done:** checks `release_handoff:` against manifest beside board.py. Kit has it;
+  fleet installs lack it (BUG-337), skipping this gate.
+- **Refusals:** best-effort sanitized `transfer_refusal:` frontmatter; successful
+  PUT clears it. UI POST/DELETE `/api/spec/{id}/transfer-refusal` sets/dismisses it,
+  dirtying Git.
+- **Single writer:** use PUT while board runs; it updates corpus cache.
+  `POST /api/refresh` rebuilds after out-of-band edits.
 
 ## 3. Endpoint table
 
@@ -155,6 +149,7 @@ Rows marked **UI-only** exist for the board page; agents should not call them.
 | GET | `/api/worktree-status` | specs whose status differs in another git worktree | R |
 | GET | `/api/reports` | every Markdown report in the project, newest first | R |
 | GET | `/api/report/{filename}` | one report's text by project-relative path | R |
+| GET | `/api/telemetry/closes` | close observations `{columns, rows}` from tracked and state-dir metrics; no lifecycle or proof authority | R |
 | GET | `/api/loop-observability` | loop-health metrics from run history | R |
 | GET | `/api/experiments` | sanitized experiment projection | R |
 | GET | `/api/performance` | aggregate timings of this board process | R |
@@ -334,15 +329,7 @@ Recipes: park a draft: `board_ctl.py transition SPEC-X planned --reason "waiting
 --reconsider-when "design lands"`; retire a spec: `... superseded --reason "replaced by SPEC-Y"`;
 why a card did not move: `board_ctl.py board-doctor`, then `show <id>`.
 
-### Completion warnings and release delivery
-
-Only `WARNING: ` is advisory. Valid pending re-pin permits Done, not delivery.
-API warnings reach drag/dropdown; 400: detail/errors/warnings.
-Invalid manifest/handoff blocks checkpoint. Whole-kit release
-re-pins/delivers; BUG-337 exempts installs without bookkeeping. Board/CLI share
-gate; `board_ctl transition` refuses Done/in_progress (parent/verifier).
-Persistence failure: reconcile recovery artifact/file, retry supported writer;
-never edit state manually.
+Before completion or release, follow [completion warnings and release delivery](kickoff.md#completion-warnings-and-release-delivery).
 
 Live/export cards: ≤2 title lines, ≤1 activity line; wait/incomplete flags.
 Unknown duration; no activity: no row. Hover/focus: full title;
@@ -363,3 +350,7 @@ Read [prompt-library details](board-prompt-library.md) before using these routes
 | POST | `/api/prompt-library/{scope}/mutate` | Revision-bound mutation |
 | POST | `/api/prompt-library/{scope}/{id}/copy` | Copy |
 | POST | `/api/prompt-library/{scope}/{id}/render` | Render |
+
+Protected Done requires the mandatory [accepted-integration contract](kickoff.md#done-and-accepted-integration).
+
+Closed work and parent-contract progress: [board state reference](rules.md#closed-work-spec-ns-kit-301-001).

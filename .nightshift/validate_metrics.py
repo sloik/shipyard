@@ -562,7 +562,7 @@ def validate_resolution(data):
         # SPEC-300-002 R4/AC6: optional -- historical rows have no
         # `Nightshift-Scope-Check` trailer at all and are not rejected for
         # lacking this field; only validated when present.
-        "scope_check": {"clean", "amended", "violated", "not_run", "absent"},
+        "scope_check": {"clean", "amended", "violated", "refused", "not_run", "absent"},  # refused: BUG-NS-KIT-328
     }
     for field, allowed in enums.items():
         value = resolution.get(field)

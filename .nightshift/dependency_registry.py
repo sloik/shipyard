@@ -9,6 +9,7 @@ prevents prefix guesses from silently selecting the wrong project.
 from __future__ import annotations
 
 import json
+import copy
 import os
 import re
 import subprocess
@@ -16,6 +17,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
 
 import yaml
@@ -216,7 +218,7 @@ def _match_project(projects: Sequence[ProjectRef], specs_dir: Path) -> ProjectRe
     return None
 
 
-def _parse_spec(path: Path) -> tuple[str, str, dict[str, Any]] | None:
+def _parse_spec(path: Path, *, source_cache: dict | None = None) -> tuple[str, str, dict[str, Any]] | None:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
@@ -234,7 +236,42 @@ def _parse_spec(path: Path) -> tuple[str, str, dict[str, Any]] | None:
         return None
     spec_id = str(frontmatter["id"])
     status = str(frontmatter.get("status") or "unknown").lower()
+    if source_cache is not None:
+        source_cache[path.resolve()] = parts[2]
     return spec_id, status, frontmatter
+
+
+def _local_owners(records: Iterable[SpecRecord], consumer_specs_dir: Path) -> list[SpecRecord]:
+    """One physical-locality predicate, shared by resolution and diagnostics."""
+    return [record for record in records if record.spec_path.parent == consumer_specs_dir]
+
+
+def _after_error(spec_id: str, owners: Sequence[SpecRecord], registry_error: str | None) -> str:
+    """The existing resolver messages, shared without another resolver refresh."""
+    if owners:
+        locations = ", ".join(sorted(str(item.spec_path) for item in owners))
+        return f"ambiguous dependency {spec_id}: found in {locations}"
+    suffix = f"; registry unavailable: {registry_error}" if registry_error else ""
+    return f"unresolved dependency {spec_id}{suffix}"
+
+
+def _qualified_record(projects, records, project_name: str, spec_id: str):
+    """Exact existing project lookup, over an already captured structural pass."""
+    normalized_project = str(project_name).strip().upper()
+    normalized_spec = str(spec_id).strip()
+    matches = [project for project in projects if project.name.upper() == normalized_project]
+    if not matches:
+        return None, f"unknown project {normalized_project}"
+    if len(matches) != 1:
+        return None, f"ambiguous registered project {normalized_project}"
+    project = matches[0]
+    matching_records = [record for record in records.get(normalized_spec, ())
+                        if record.project.path == project.path]
+    if len(matching_records) == 1:
+        return matching_records[0], None
+    if not matching_records:
+        return None, f"missing spec {normalized_spec} in project {normalized_project}"
+    return None, f"ambiguous spec {normalized_spec} in project {normalized_project}"
 
 
 class DependencyRegistryResolver:
@@ -265,6 +302,9 @@ class DependencyRegistryResolver:
         self._registry_error: str | None = None
         self._projects: list[ProjectRef] = []
         self._current: ProjectRef | None = None
+        self._reference_sources: dict[Path, str] = {}
+        self._reference_targets: tuple = ()
+        self._reference_registry_rows: tuple = ()
 
     def invalidate(self) -> None:
         self._loaded_at = 0.0
@@ -281,6 +321,10 @@ class DependencyRegistryResolver:
         errors: dict[str, str] = {}
         for spec_id in sorted({str(value) for value in dependency_ids if value}):
             owners = self._records.get(spec_id, [])
+            # A unique local after prerequisite is independent of fleet ID reuse.
+            local_owners = _local_owners(owners, self.specs_dir)
+            if len(local_owners) == 1:
+                owners = local_owners
             if len(owners) == 1:
                 record = owners[0]
                 local = local_specs.get(spec_id)
@@ -294,11 +338,9 @@ class DependencyRegistryResolver:
                     )
                 resolved[spec_id] = record
             elif len(owners) > 1:
-                locations = ", ".join(sorted(str(item.spec_path) for item in owners))
-                errors[spec_id] = f"ambiguous dependency {spec_id}: found in {locations}"
+                errors[spec_id] = _after_error(spec_id, owners, self._registry_error)
             else:
-                suffix = f"; registry unavailable: {self._registry_error}" if self._registry_error else ""
-                errors[spec_id] = f"unresolved dependency {spec_id}{suffix}"
+                errors[spec_id] = _after_error(spec_id, owners, self._registry_error)
         return DependencyResolution(resolved, errors, self._registry_error)
 
     def records_for(self, spec_ids: Iterable[str]) -> tuple[dict[str, tuple[SpecRecord, ...]], str | None]:
@@ -339,26 +381,7 @@ class DependencyRegistryResolver:
         a fleet-wide graph failure.
         """
         self._refresh_if_stale()
-        normalized_project = str(project_name).strip().upper()
-        normalized_spec = str(spec_id).strip()
-        projects = self._projects
-        matches = [project for project in projects if project.name.upper() == normalized_project]
-        if not matches:
-            return None, f"unknown project {normalized_project}"
-        if len(matches) != 1:
-            return None, f"ambiguous registered project {normalized_project}"
-
-        project = matches[0]
-        records = [
-            record
-            for record in self._records.get(normalized_spec, ())
-            if record.project.path == project.path
-        ]
-        if len(records) == 1:
-            return records[0], None
-        if not records:
-            return None, f"missing spec {normalized_spec} in project {normalized_project}"
-        return None, f"ambiguous spec {normalized_spec} in project {normalized_project}"
+        return _qualified_record(self._projects, self._records, project_name, spec_id)
 
     def resolve_qualified(
         self,
@@ -406,6 +429,7 @@ class DependencyRegistryResolver:
             and (project_specs := specs_dir_for_project(project.path)) is not None
         )
 
+        reference_sources: dict[Path, str] = {}
         seen_paths: set[Path] = set()
         for project, project_specs in scan_targets:
             for spec_path in sorted(project_specs.glob("*.md")):
@@ -413,13 +437,15 @@ class DependencyRegistryResolver:
                 if resolved_path in seen_paths:
                     continue
                 seen_paths.add(resolved_path)
-                parsed = _parse_spec(spec_path)
+                parsed = _parse_spec(spec_path, source_cache=reference_sources)
                 if parsed is None:
                     continue
                 spec_id, status, frontmatter = parsed
                 record = SpecRecord(spec_id, status, frontmatter, resolved_path, project)
                 records.setdefault(spec_id, []).append(record)
 
+        self._reference_sources = reference_sources
+        self._reference_targets = tuple((project, directory.resolve()) for project, directory in scan_targets)
         self._records = records
         self._registry_error = registry_error
         self._projects = projects
@@ -427,6 +453,7 @@ class DependencyRegistryResolver:
         self._loaded_at = time.monotonic()
 
     def _load_projects(self) -> tuple[list[ProjectRef], str | None]:
+        self._reference_registry_rows = ()
         if not self.registry_path.is_file():
             return [], "projects-registry.json missing"
         try:
@@ -454,6 +481,7 @@ class DependencyRegistryResolver:
                 port if isinstance(port, int) else None,
                 code if isinstance(code, str) and code else None,
             ))
+        self._reference_registry_rows = tuple(dict(row) for row in rows)
         return projects, None
 
 
@@ -501,6 +529,226 @@ def start_gate(specs_dir: Path, frontmatter: Mapping[str, Any], *, registry_path
                    f"observed status {record.status}; done is required")
     return {"ok": not reasons, "reasons": reasons, "registry_path": str(resolver.registry_path),
             "registry_paths_tried": [str(path) for path in resolver.registry_candidates]}
+
+
+
+REFERENCE_SIGNALS = ('same_project', 'same_repository', 'code_family',
+                     'body_mention', 'code_owner', 'prefix_match', 'legacy_listed')
+
+
+class _ReferenceSnapshot:
+    """One ordinary structural refresh, then no refresh or second spec walk.
+
+    The resolver's inherited linked-worktree origin probe remains its authority;
+    ranking never launches Git. A supplied resolver is never replaced/reconfigured.
+    """
+    def __init__(self, resolver):
+        resolver._refresh_if_stale()
+        self.records = MappingProxyType({key: tuple(SpecRecord(r.spec_id, r.status,
+                        MappingProxyType(copy.deepcopy(dict(r.frontmatter))), r.spec_path, r.project) for r in records)
+                        for key, records in resolver._records.items()})
+        self.projects = tuple(resolver._projects)
+        self.error = resolver._registry_error
+        self.sources = MappingProxyType(dict(resolver._reference_sources))
+        self.targets = tuple(resolver._reference_targets)
+        self.rows = tuple(copy.deepcopy(resolver._reference_registry_rows))
+        self.repositories = {}
+        self.legacy = {}
+
+    def project(self, directory):
+        return next((project for project, target in self.targets if target == directory), None)
+
+    def repository(self, project_path):
+        path = Path(project_path).resolve()
+        if path not in self.repositories:
+            # Deliberately not _worktree_origin: this is an advisory toplevel
+            # signal, not a substitute for Git-backed resolver ownership.
+            try:
+                self.repositories[path] = next((parent for parent in (path, *path.parents)
+                    if (parent / '.git').exists()), None)
+            except OSError:
+                self.repositories[path] = None
+        return self.repositories[path]
+
+    def prefixes(self, project):
+        prefixes = []
+        for row in self.rows:
+            if str(row.get('name') or Path(str(row.get('path', ''))).name).upper() != project.name.upper():
+                continue
+            try:
+                if _expand_path(str(row['path'])) != project.path:
+                    continue
+            except (KeyError, OSError, ValueError, RuntimeError):
+                continue
+            values = row.get('spec_prefixes', [])
+            if isinstance(values, list):
+                prefixes.extend(value for value in values if isinstance(value, str) and value)
+        return tuple(prefixes)
+
+    def legacy_ids(self, project):
+        key = (project.name, project.path, project.code)
+        if key not in self.legacy:
+            ids = set()
+            if spec_id_grammar.code_shape_error(project.code) is None:
+                directory = next((target for item, target in self.targets if item == project), None)
+                if directory is not None:
+                    path = directory.parent / 'spec-id-legacy' / f'{project.code}.json'
+                    try:
+                        data = json.loads(path.read_text(encoding='utf-8'))
+                        values = data.get('ids')
+                        if data.get('project_code', project.code) == project.code and isinstance(values, list):
+                            ids = {value for value in values if isinstance(value, str)}
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        pass
+            self.legacy[key] = ids
+        return self.legacy[key]
+
+
+def _reference_specs(snapshot, directory, supplied):
+    if supplied is None:
+        for key in sorted(snapshot.records):
+            for record in sorted(_local_owners(snapshot.records[key], directory), key=lambda r: str(r.spec_path)):
+                yield record.frontmatter, snapshot.sources.get(record.spec_path, ''), record.status
+        return
+    if isinstance(supplied, Mapping):
+        supplied = [supplied] if 'id' in supplied or 'frontmatter' in supplied else supplied.values()
+    for item in supplied:
+        if isinstance(item, SpecRecord):
+            matching = [r for r in snapshot.records.get(item.spec_id, ()) if
+                        r.spec_path == item.spec_path and r.status == item.status and r.frontmatter == item.frontmatter]
+            body = snapshot.sources.get(item.spec_path, '') if matching else ''
+            yield copy.deepcopy(dict(item.frontmatter)), body, item.status
+        elif isinstance(item, Mapping):
+            frontmatter = item.get('frontmatter', item)
+            if not isinstance(frontmatter, Mapping):
+                raise TypeError('supplied spec frontmatter must be a mapping')
+            fm = copy.deepcopy(dict(frontmatter))
+            body = next((item[key] for key in ('_body', 'body', 'body_md')
+                         if isinstance(item.get(key), str)), '')
+            yield fm, body, fm.get('status', 'unknown')
+        else:
+            raise TypeError('supplied specs must contain frontmatter mappings or SpecRecord values')
+
+
+def _rank_reference_candidates(snapshot, directory, raw, body, records):
+    consumer = snapshot.project(directory)
+    consumer_code = consumer.code if consumer else None
+    consumer_repository = snapshot.repository(consumer.path if consumer else directory)
+    projects = [{'name': p.name, 'path': str(p.path), 'code': p.code} for p in snapshot.projects]
+    code_owner = spec_id_grammar.project_for_spec_id(raw, projects)
+    relevant_lines = [line for line in body.splitlines() if raw in line]
+    rows = []
+    for record in records:
+        project = record.project
+        stem = record.spec_path.stem
+        slug = (stem[len(record.spec_id):] if stem.casefold().startswith(record.spec_id.casefold()) else stem).strip('-_')
+        tokens = {word.casefold() for word in re.findall(r'[^\W_]+', slug) if len(word) >= 4}
+        mentioned = any(tokens.intersection(word.casefold() for word in re.findall(r'[^\W_]+', line))
+                        for line in relevant_lines)
+        repository = snapshot.repository(project.path)
+        same_family = bool(consumer_code and project.code and
+                           consumer_code.split('-')[0] == project.code.split('-')[0])
+        signals = dict(zip(REFERENCE_SIGNALS, (
+            bool(_local_owners((record,), directory)),
+            consumer_repository is not None and repository == consumer_repository,
+            same_family, mentioned,
+            code_owner is not None and code_owner['path'] == str(project.path) and code_owner['name'] == project.name,
+            max((len(prefix) for prefix in snapshot.prefixes(project) if raw.startswith(prefix)), default=0),
+            record.spec_id in snapshot.legacy_ids(project),
+        )))
+        # The seventh signal remains visible but NEVER participates in order.
+        score = tuple(signals[name] for name in REFERENCE_SIGNALS[:-1])
+        rows.append({'project': project.name, 'spec': record.spec_id, 'status': record.status,
+                     'spec_path': str(record.spec_path), 'signals': signals,
+                     'signal_tuple': list(score), 'recommended': False})
+    rows.sort(key=lambda row: (*(-int(v) for v in row['signal_tuple']), row['project'], row['spec'], row['spec_path']))
+    for index, row in enumerate(rows):
+        row['rank'] = index + 1
+        row['recommended'] = all(tuple(row['signal_tuple']) > tuple(other['signal_tuple'])
+                                 for other in rows if other is not row)
+    return rows
+
+
+def _reference_findings(snapshot, directory, supplied=None):
+    from lifecycle import NON_ADMISSION_STATUSES
+    findings = []
+    for fm, body, status in _reference_specs(snapshot, directory, supplied):
+        dependent_id = str(fm.get('id') or '')
+        terminal = isinstance(status, str) and status in NON_ADMISSION_STATUSES
+        after = fm.get('after', [])
+        after = after if isinstance(after, list) else []
+        def finding(kind, field, index, raw, detail, records=(), duplicates=False):
+            candidates = _rank_reference_candidates(snapshot, directory, raw, body, records) if isinstance(raw, str) else []
+            recommended = next((item for item in candidates if item['recommended']), None)
+            if kind == 'malformed' and duplicates:
+                fix = {'kind': 'delete_duplicate'}
+            elif recommended is None:
+                fix = {'kind': 'remove'}
+            elif kind == 'unresolved' and recommended['signals']['same_project']:
+                fix = {'kind': 'replace_local', 'from': raw, 'to': recommended['spec']}
+            else:
+                fix = {'kind': 'qualify', 'remove_after': [raw],
+                       'add_requires_specs': [{'project': recommended['project'], 'spec': recommended['spec']}]}
+            row = {'kind': kind, 'dependent_id': dependent_id, 'dependent_status': status,
+                   'field': field, 'index': index, 'raw': copy.deepcopy(raw), 'detail': detail,
+                   'terminal': terminal, 'candidates': candidates, 'suggested_fix': fix}
+            if kind == 'malformed':
+                row['duplicates_after'] = duplicates
+            findings.append(row)
+        for index, raw in enumerate(after):
+            if not isinstance(raw, str) or not raw:
+                continue  # after's field grammar remains the validator's authority
+            owners = snapshot.records.get(raw, ())
+            if _local_owners(owners, directory):
+                continue  # local duplicate-ID validation remains unchanged
+            if len(owners) > 1:
+                finding('ambiguous', 'after', index, raw, _after_error(raw, owners, snapshot.error), owners)
+            elif not owners:
+                near = [record for key in sorted(snapshot.records) if key.startswith(raw + '-')
+                        for record in snapshot.records[key]]
+                finding('unresolved', 'after', index, raw, _after_error(raw, (), snapshot.error), near)
+            elif not terminal:
+                finding('unqualified_cross_project', 'after', index, raw,
+                        f'cross-project dependency {raw} requires an explicit project', owners)
+        requirements, error = parse_requires_specs(fm)
+        if error:
+            raw = fm.get('requires_specs')
+            index = re.match(r'requires_specs\[(\d+)\]', error)
+            duplicates = isinstance(raw, list) and bool(raw) and all(isinstance(item, str) and item in after for item in raw)
+            finding('malformed', 'requires_specs', int(index[1]) if index else None, raw, error, duplicates=duplicates)
+        else:
+            for index, (project, spec) in enumerate(requirements):
+                _, error = _qualified_record(snapshot.projects, snapshot.records, project, spec)
+                if error:
+                    finding('unresolved_qualified', 'requires_specs', index,
+                            fm['requires_specs'][index], error)
+    return findings
+
+
+def reference_findings(consumer_specs_dir, specs=None, *, resolver=None, registry_path=None):
+    """Return advisory diagnostics, never apply a fix or make an admission decision.
+
+    Supplied corpus (including an empty corpus) is authoritative for dependents;
+    `_body`/`body`/`body_md` or a frontmatter/body wrapper supplies staged body text.
+    Ownership is exclusively the resolver's one captured structural enumeration.
+    """
+    directory = Path(consumer_specs_dir).resolve()
+    if resolver is None:
+        resolver = DependencyRegistryResolver(directory, registry_path=registry_path)
+    return _reference_findings(_ReferenceSnapshot(resolver), directory, specs)
+
+
+def fleet_reference_findings(resolver):
+    """One existing scan for every registered project, even with cache_seconds=0."""
+    snapshot = _ReferenceSnapshot(resolver)
+    findings = []
+    seen = set()
+    for project, directory in sorted(snapshot.targets, key=lambda item: (item[0].name, str(item[1]))):
+        if project not in snapshot.projects or directory in seen:
+            continue
+        seen.add(directory)
+        findings.extend(_reference_findings(snapshot, directory))
+    return findings
 
 
 def main(argv: list[str] | None = None) -> int:

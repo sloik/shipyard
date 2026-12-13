@@ -466,12 +466,68 @@ def cmd_who(ctx: Ctx, args) -> int:
     worktrees = ctx.request("/api/worktree-status")
     rows = [{"id": str(s["id"]), "title": s.get("_title", ""), "worktrees": worktrees.get(str(s["id"]), [])}
             for s in specs if s.get("status") == "in_progress"]
+    import harness_sessions as lineage
+    for row in rows:
+        try:
+            local = lineage.read_rows(ctx.specs_dir, row['id'])
+            live = [item for item in local if item['ended_at'] is None]
+            row.update(sessions_state='available', live_session_count=len(live),
+                live_parent_session_count=sum(item['native_agent_id'] is None for item in live),
+                live_sessions=[{'harness':item['harness'], 'role':item['role'],
+                    'run_id':item['run_id'], 'native_agent_id':item['native_agent_id']} for item in live])
+        except (OSError, ValueError):
+            row.update(sessions_state='unavailable', live_session_count=None, live_parent_session_count=None, live_sessions=[])
     rows.sort(key=lambda r: r["id"])
     lines = [f"# source: board  in_progress: {len(rows)}"]
     for r in rows:
         where = "; ".join(f"{w.get('branch')}={w.get('status')}" for w in r["worktrees"]) or "no differing worktree"
-        lines.append(f"{r['id']}\t{r['title']}\t{where}")
+        sessions = '; '.join(item['harness'] + '/' + item['role'] for item in r['live_sessions']) or r['sessions_state']
+        lines.append(f"{r['id']}\t{r['title']}\t{where}\tsessions={r['live_session_count']} {sessions}")
     _emit(args, {"source": "board", "in_progress": rows}, "\n".join(lines))
+    return EXIT_OK
+
+
+def cmd_sessions(ctx: Ctx, args) -> int:
+    import harness_sessions as lineage
+    if args.id and not lineage.known_spec(ctx.specs_dir, args.id):
+        raise _not_found(args.id)
+    if not args.id and not args.expiring:
+        raise CtlError(EXIT_USAGE, 'session_spec_required', 'provide a spec ID or --expiring')
+    try:
+        rows = lineage.sessions(ctx.project_root, specs_dir=ctx.specs_dir, spec_id=args.id,
+            run_id=args.run, within=args.within, expiring=False, include_id=True)
+    except (OSError, ValueError) as exc:
+        raise CtlError(EXIT_PROBLEM, 'lineage_unavailable', 'private session lineage unavailable') from exc
+    from insight_harvest import harvested_ids
+    harvested = harvested_ids(ctx.specs_dir)
+    for row in rows:
+        row['harvested'] = row['id'] in harvested
+    warnings = sorted({warning for row in rows for warning in row['warnings']})
+    if args.expiring:
+        rows = [row for row in rows if row['retention_state'] == 'expiring']
+    for warning in warnings:
+        print(warning, file=sys.stderr)
+    lines = [f"# source: local-status-store sessions: {len(rows)}"]
+    for row in rows:
+        parent = row['parent_native_session_id'] or '-'
+        lines.append(f"{row['spec_id']}\t{row['run_id']}\t{row['role']}\t{row['harness']}\t"
+            f"{row['native_session_id']}\t{row['native_agent_id'] or '-'}\tparent={parent}\t"
+            f"{row['transcript_state']}\t{row['resumability']}\t{row['retention_state']}\tharvested={'yes' if row['harvested'] else 'no'}\t{row['resume_hint'] or '-'}")
+    _emit(args, {'source':'local-status-store', 'sessions':rows, 'tree':lineage.tree(rows)}, '\n'.join(lines))
+    return EXIT_OK
+
+
+
+def cmd_insights(ctx: Ctx, args) -> int:
+    from insight_harvest import read_candidates
+    if args.id and not __import__('harness_sessions').known_spec(ctx.specs_dir,args.id):
+        raise _not_found(args.id)
+    try:
+        rows=read_candidates(ctx.specs_dir,spec_id=args.id,state=args.state)
+    except (ValueError,OSError,__import__('sqlite3').Error) as error:
+        raise CtlError(EXIT_PROBLEM,'insights_unavailable','private candidate queue unavailable') from error
+    text='\n'.join(f"{row['id']}\tlineage={row['lineage_id']}\t{row['state']}\t{row['kind']}\t{row['destination']}\t{row['summary']}" for row in rows)
+    _emit(args,{'source':'local-status-store','candidates':rows},text)
     return EXIT_OK
 
 
@@ -708,6 +764,24 @@ def cmd_status(ctx: Ctx, args) -> int:
     text = (f"board: {'up' if up else 'down'}  port: {port} ({via})  launcher: "
             f"{launcher['kind'] or 'none'}{pid}  control: "
             f"{'registered' if entry else ('reachable' if reachable else 'unreachable')}")
+    from known_flaky import visible_runs
+    known = visible_runs(ctx.specs_dir.parent)
+    if known:
+        payload['known_flaky'] = known
+        text += '\n' + '\n'.join('known_flaky_waived: %s count=%d ids=%s (run %s)' % (
+            row['spec_id'], row['waived_count'], json.dumps(row['known_flaky_waived']), row['run_id'])
+            + ' references=' + json.dumps(row['entry_references'], sort_keys=True)
+            + ' failures=' + json.dumps(row['failure_excerpts'], sort_keys=True) for row in known)
+    try:  # SPEC-NS-KIT-271: accepted known limitations with approval provenance
+        from known_limitations import visible_runs as limitation_runs, explain as explain_limitations
+        limitations = limitation_runs(ctx.specs_dir.parent)
+    except (ImportError, OSError):
+        limitations = []
+    if limitations:
+        payload['known_limitations'] = limitations
+        text += '\n' + '\n'.join('known_limitation: %s %s approved_by=%s (run %s)' % (
+            row['spec_id'], line, (row.get('approval') or {}).get('approver'), row['run_id'])
+            for row, line in zip(limitations, explain_limitations(limitations)))
     _emit(args, payload, text)
     return EXIT_OK
 
@@ -934,6 +1008,16 @@ def cmd_transition(ctx: Ctx, args) -> int:
     else:
         _require(bool(args.reason and args.reason.strip()), f"{current} -> {target} requires --reason")
         _require(not args.reconsider_when, "--reconsider-when is not supported on the promotion path (draft/planned -> ready)")
+    # SPEC-NS-KIT-352 R7: the successor is recorded with the status, never resolved here.
+    pointer_value = None
+    if getattr(args, "superseded_by", None):
+        sys.path.insert(0, str(HERE))
+        import spec_frontmatter  # noqa: PLC0415
+        _require(target == "superseded", "--superseded-by applies only to a transition to superseded")
+        pointer = spec_frontmatter.parse_superseded_by_cli(args.superseded_by)
+        _require(pointer.error is None, f"--superseded-by: {pointer.error}",
+                 "give a spec ID (SPEC-123) or PROJECT:ID for another registered project's spec")
+        pointer_value = spec_frontmatter.superseded_by_frontmatter_value(pointer.targets)
 
     spec_path = Path(rec["path"]).resolve()
     reports_dir = spec_artifacts_root(spec_path) / spec_id
@@ -945,6 +1029,12 @@ def cmd_transition(ctx: Ctx, args) -> int:
         body = {"status": target, "reason": args.reason}
         if args.reconsider_when:
             body["reconsider_when"] = args.reconsider_when
+        if args.closure_kind or args.blocker or args.why:
+            body["closure"] = {"kind": args.closure_kind, "blocker": args.blocker, "why": args.why}
+        if args.lift_evidence is not None:
+            body["lift_evidence"] = args.lift_evidence
+        if pointer_value is not None:
+            body["superseded_by"] = pointer_value
         status, data = _http_json(f"http://127.0.0.1:{port}/api/spec/{quoted}/status", method="PUT", body=body, timeout=60.0)
         if status == 400:
             detail = data.get("detail") if isinstance(data, dict) else data
@@ -953,7 +1043,7 @@ def cmd_transition(ctx: Ctx, args) -> int:
             raise CtlError(EXIT_PROBLEM, "board_error", f"board answered {status} to the status write")
         via = "board"
     else:
-        via = _write_offline(ctx, rec, spec_path, current, target, args, route)
+        via = _write_offline(ctx, rec, spec_path, current, target, args, route, superseded_by=pointer_value)
     if board_up:
         try:
             ctx.request("/api/refresh", method="POST", timeout=120.0)
@@ -978,7 +1068,8 @@ def spec_artifacts_root(spec_path: Path) -> Path:
     return spec_artifacts.reports_root_for_spec_path(spec_path)
 
 
-def _write_offline(ctx: Ctx, rec: dict, spec_path: Path, current: str, target: str, args, route: str) -> str:
+def _write_offline(ctx: Ctx, rec: dict, spec_path: Path, current: str, target: str, args, route: str,
+                   *, superseded_by=None) -> str:
     """The board-down write: the same gates, then the same durable store write (never re-implemented here)."""
     sys.path.insert(0, str(HERE))
     import status_store  # noqa: PLC0415
@@ -999,16 +1090,25 @@ def _write_offline(ctx: Ctx, rec: dict, spec_path: Path, current: str, target: s
         except status_store.LifecyclePersistenceError as exc:
             raise CtlError(EXIT_PROBLEM, "write_failed", str(exc)) from None
         return "spec_promotion"
+    store = status_store.StatusStore.for_specs_dir(ctx.specs_dir)
+    delivery = {}
     try:
         reason_text = status_transition.gate_status_write(
-            rec["fm"], target, reason=args.reason, specs_dir=ctx.specs_dir, canonical_dir=HERE,
+            rec["fm"], target, reason=args.reason, specs_dir=ctx.specs_dir, canonical_dir=HERE, store=store, delivery_metadata=delivery,
             record_refusal=lambda message: status_transition.record_transfer_refusal_on_file(spec_path, message))
     except ValueError as exc:
         raise CtlError(EXIT_REFUSED, "transition_refused", f"{spec_id}: {exc}") from None
-    store = status_store.StatusStore.for_specs_dir(ctx.specs_dir)
+    run_id = delivery.get("delivery_run_id") or run_id
     try:
         store.transition_commit_backed(spec_path, target, run_id=run_id, source="board_ctl", reason=reason_text,
-                                       reconsider_when=args.reconsider_when, state_rationale_evidence=())
+                                       reconsider_when=args.reconsider_when, state_rationale_evidence=(),
+                                       closure=({"kind": args.closure_kind, "blocker": args.blocker, "why": args.why}
+                                                if args.closure_kind or args.blocker or args.why else None),
+                                       lift_evidence=args.lift_evidence, extra_payload={"delivery": delivery,
+                                           **({"terminal_decision_id": delivery["terminal_decision_id"]} if "terminal_decision_id" in delivery else {})},
+                                       superseded_by=superseded_by)
+    except ValueError as exc:
+        raise CtlError(EXIT_REFUSED, "transition_refused", f"{spec_id}: {exc}") from None
     except (status_store.LifecyclePersistenceError, status_store.TransitionReasonRequired) as exc:
         raise CtlError(EXIT_PROBLEM, "write_failed", str(exc)) from None
     status_transition.clear_transfer_refusal_on_file(spec_path)
@@ -1068,23 +1168,34 @@ RULES_GUIDE = ".nightshift/guides/rules.md"
 # families). guides/rules.md carries the same table; test_board_ctl_rules.py keeps the two in step.
 # A finding with no matching glob is routed by _MESSAGE_ROUTES, else to spec-format.
 RULE_ROWS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("draft-formats", "SPEC-GUIDE.md#explicit-live-execution-forms-spec312", ("live-item-format", "scope-amendment-style")),
+    ("project-spec-rules", "SPEC-GUIDE.md#project-spec-rules", ("project-spec-rule*",)),
     ("spec-format", "SPEC-GUIDE.md#spec-types",
      ("missing-*", "invalid-status-value", "legacy-planning-status", "attachments-*", "followup-shape",
       "*template-token", "path-traversal-token", "absolute-path-leak", "block-reason-as-title",
-      "transfer-refusal-shape", "done-spec-unchecked-checkbox", "unregistered-type",
+      "transfer-refusal-shape", "known-limitations-shape", "done-spec-unchecked-checkbox", "unregistered-type",
       "unclassified-finding", "spec-id-*", "registry-code-invalid", "staged-configuration-invalid",
       "deploy-environment", "board-column-defaults", "resolved-blocker-field-residual",
-      "artifact-*", "untracked-*")),
+      "artifact-*", "untracked-*", "ac-literal-pin*",
+      # SPEC-NS-KIT-352: the superseded_by pointer, one code each.
+      "superseded-by-missing", "superseded-by-wrong-status", "superseded-by-unknown-target", "superseded-by-self",
+      "superseded-by-duplicate", "superseded-by-cycle", "superseded-by-closed-target",
+      "superseded-by-unresolved-project", "superseded-by-dangling-chain", "superseded-by-malformed",
+      "superseded-by-replacement-mismatch", "after-names-superseded")),
     ("state-rationale", "SPEC-GUIDE.md#state-rationale-why-a-spec-has-its-current-status-spec-357",
      ("state_rationale_*",)),
     ("lifecycle", "SPEC-GUIDE.md#draft-promotion-gaps-spec-210", ("promotion-gap-*", "status-sync-mismatch", "unknown-dependency", "spec-metadata-*",
                   "blocker-evidence-unresolved")),
+    ("attestation-contract", "SPEC-GUIDE.md#parent-attested-clauses-spec-ns-kit-281", ("attestation-approval-mismatch",)),
+    ("known-flaky", "SPEC-GUIDE.md#trusted-known-flaky-qualification-spec-ns-kit-300", ("known-flaky",)),
+    ("state-change-readback", "SPEC-GUIDE.md#phase-4-acceptance-criteria", ("state-change-readback",)),
     ("scope", "SPEC-GUIDE.md#write-scope", ()),
     ("release-handoff", "ORCHESTRATOR.md#versioned-release-handoff-spec-189",
      ("release-handoff-*", "*release*handoff*", "release-plan-*")),
     ("nfr", "SPEC-GUIDE.md#creating-an-nfr-spec", ("nfr-*", "scope-tags-shape")),
+    ("formal-coherence", "references/formal-coherence-reference.md#i6-keep-invariants-coherent-across-models-added-2026-11-02", ("formal-coherence",)),
     ("real-use-evidence", "SPEC-GUIDE.md#interactive-spec-creation-guide", ("real-use-evidence", "real-use-evidence-*", "live-item-evidence-*")),
-    ("amendments", "SPEC-GUIDE.md#ac-amendments", ("ac-amendment-*",)),
+    ("amendments", "SPEC-GUIDE.md#ac-amendments", ("ac-amendment-*", "scope-amendment-path-invalid", "scope-amendment-unmatched")),
     ("commit-hooks", "GIT.md#commit-format", ()),
     ("merge", "GIT.md#merge-and-post-merge-validation", ()),
     ("no-test-loosening", "SPEC-GUIDE.md#ac-amendments", ()),
@@ -1098,8 +1209,8 @@ _MESSAGE_ROUTES: tuple[tuple[str, str], ...] = (
     (r"real_use_evidence|Live Execution|live execution", "real-use-evidence"),
     (r"\bNFR\b|\bnfrs?\b", "nfr"),
 )
-_VALIDATOR_ROWS = ("spec-format", "state-rationale", "scope", "release-handoff", "nfr", "real-use-evidence",
-                   "amendments")
+_VALIDATOR_ROWS = ("draft-formats", "project-spec-rules", "spec-format", "state-rationale", "scope", "release-handoff", "nfr", "formal-coherence", "real-use-evidence",
+                   "amendments", "attestation-contract", "known-flaky", "state-change-readback")
 
 
 def rule_row_for_family(family: str, message: str = "") -> str:
@@ -1248,6 +1359,16 @@ def _diff_line(ctx: Ctx, spec_id: str, rev_range: str | None, main: str) -> dict
         return _line("scope/diff", "skip", "no --diff given", source)
     root = _git_root(ctx.specs_dir)
     _require(root is not None, "--diff needs a git repository")
+    base, dots, head = rev_range.partition("..")
+    if dots and base and head and not head.startswith("."):
+        # BUG-NS-KIT-328: a BASE..HEAD pair whose head merged main history the base lacks is
+        # reported by the one shared classifier instead of as inherited out-of-scope paths.
+        sys.path.insert(0, str(HERE))
+        import scope_guard  # noqa: PLC0415
+        context = scope_guard.classify_comparison_context(root, baseline=base, head=head, main_branch=main)
+        if scope_guard.refuses(context, "scope"):
+            return _line("scope/diff", "fail", f"{context.reason}: {context.detail}. "
+                         f"See: scope_guard.py context --root . --baseline {base} --head {head} --main {main}", source)
     env = _rules_env()
     names = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "-z", rev_range],
                            capture_output=True, text=True, env=env)
@@ -1293,7 +1414,28 @@ def cmd_rules(ctx: Ctx, args) -> int:
 
 
 # name -> (handler, args spec, writes, offline-capable, summary)
+def cmd_run_status(ctx: Ctx, args) -> int:
+    sys.dont_write_bytecode = True
+    from owner_status import collect_status, status_line, EXIT_ALARM
+    try:
+        rows = collect_status(ctx.project_root, spec_id=args.spec, min_samples=args.min_samples,
+            alarm_after=args.alarm_after, main_branch=args.main)
+    except (ValueError, OSError, RuntimeError) as error:
+        raise CtlError(EXIT_PROBLEM, 'owner_status_unavailable', 'owner status observation unavailable') from error
+    _emit(args, {'specs': rows, 'read_only': True}, '\n'.join(status_line(row) for row in rows))
+    return EXIT_ALARM if any(row['alarm'] for row in rows) else EXIT_OK
+def cmd_telemetry(ctx: Ctx, args) -> int:
+    from analyze_metrics import export_close_rows, CLOSE_EXPORT_COLUMNS
+    rows = export_close_rows(ctx.specs_dir.parent)
+    _emit(args, {"columns": list(CLOSE_EXPORT_COLUMNS), "rows": rows},
+          "\n".join(json.dumps(row, sort_keys=True) for row in rows))
+    return EXIT_OK
+
+
 COMMANDS: dict[str, tuple] = {
+    "sessions": (cmd_sessions, ["[<id>]", "[--run RUN]", "[--expiring]", "[--within DAYS]"], False, True, "local private session pointers; never transcript content"),
+    "telemetry": (cmd_telemetry, [], False, True, "shared per-close run telemetry"),
+    "insights": (cmd_insights,["[SPEC-ID]","[--state proposed]"],False,True,"read private insight candidates without mutation"),
     "health": (cmd_health, [], False, False, "board /api/health"),
     "list": (cmd_list, ["[--status S]...", "[--layer N]", "[--type T]", "[--parent ID]", "[--text Q]"], False, True,
              "filter specs (effective status)"),
@@ -1311,8 +1453,12 @@ COMMANDS: dict[str, tuple] = {
     "stop": (cmd_stop, [], True, True, "stop the board (Control, else board.sh stop); never signals itself"),
     "restart": (cmd_restart, [], True, True, "stop then start"),
     "status": (cmd_status, [], False, True, "up/down, port and its source, launcher (Control or board.sh PID)"),
+    "run-status": (cmd_run_status, ["[--spec ID]", "[--alarm-after MINUTES]"], False, True,
+                   "read-only active task phase, elapsed time, measured ETA and owner/stale blockers"),
     "board-doctor": (cmd_board_doctor, [], False, True, "read-only board diagnosis; each finding names its fix"),
     "transition": (cmd_transition, ["<id>", "<status>", "--reason R", "[--reconsider-when W]", "[--no-commit]",
+                                    "[--closure-kind constraint|decision --blocker B --why W] [--lift-evidence REF]",
+                                    "[--superseded-by ID|PROJECT:ID]...",
                                     "[--gap-resolved|--gap-waived-reason R] [--resolution-rationale R] [--finding F]... [--evidence E]... [--readiness-reviewed R]"],
                    True, True, "policy-checked status move through the board's gates; commits spec + artifacts only"),
     "validate": (cmd_validate, ["[<id>... | --staged | --all]", "[--install]"], False, True,
@@ -1357,10 +1503,23 @@ def build_parser() -> argparse.ArgumentParser:
         return sub.add_parser(name, parents=[common], help=summary, description=summary)
 
     for name in ("health", "history", "who", "refresh", "port", "next", "start", "stop", "restart", "status",
-                 "board-doctor"):
+                 "board-doctor", "telemetry"):
         p = add(name, COMMANDS[name][4])
         if name == "history":
             p.add_argument("id")
+    p = add("insights", COMMANDS["insights"][4])
+    p.add_argument("id",nargs="?")
+    p.add_argument("--state",choices=["proposed","accepted","rerouted","discarded"])
+    p = add("sessions", COMMANDS["sessions"][4])
+    p.add_argument('id', nargs='?')
+    p.add_argument('--run')
+    p.add_argument('--expiring', action='store_true')
+    p.add_argument('--within', type=int)
+    p = add("run-status", COMMANDS["run-status"][4])
+    p.add_argument('--spec')
+    p.add_argument('--min-samples', type=int, default=3)
+    p.add_argument('--alarm-after', type=float, default=20)
+    p.add_argument('--main', default='main')
     p = add("list", COMMANDS["list"][4])
     p.add_argument("--status", action="append", default=[])
     p.add_argument("--layer", type=int, default=None)
@@ -1391,6 +1550,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("status")
     p.add_argument("--reason", default=None)
     p.add_argument("--reconsider-when", default=None)
+    p.add_argument("--closure-kind", choices=("constraint", "decision"), default=None)
+    p.add_argument("--blocker", default=None)
+    p.add_argument("--why", default=None)
+    p.add_argument("--lift-evidence", default=None)
+    p.add_argument("--superseded-by", action="append", default=[], metavar="ID|PROJECT:ID",
+                   help="superseded only: the successor spec, written to superseded_by in the same commit (repeatable)")
     p.add_argument("--no-commit", action="store_true", help="leave the change in the working tree and print the commit command")
     p.add_argument("--gap-resolved", action="store_true")
     p.add_argument("--gap-waived-reason", default=None)

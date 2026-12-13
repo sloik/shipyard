@@ -391,6 +391,7 @@ The LOOP.md protocol references commands using the `commands.*` namespace exclus
 - `commands.type_check` — type checker command
 - `commands.format` — formatter command
 - `commands.test_timeout_s` — test timeout in seconds
+- `commands.test` as a list of `{name, command, timeout_s}` suites, with optional `commands.test_build: {command, timeout_s}` — several separately bounded suites sharing one build (SPEC-NS-KIT-348; see LOOP.md Test Timeout Protocol)
 
 **You MUST use these exact key paths in config.yaml.** Alternative structures
 (e.g., `build.test_command`, `testing.command`) will NOT be recognized by the

@@ -98,7 +98,7 @@ def _potential_managed_stage(path: str, prefix: str = INSTALL_MARKER) -> bool:
         return False
     relative = path[len(prefix) :]
     try:
-        from release import is_ignored_python_cache_path
+        from nightshift_contracts.payload_validation import is_ignored_python_cache_path
     except ImportError:
         # The narrow Cortex scanner copy intentionally ships without the full
         # Nightshift release graph. Keep identical fallback semantics there.

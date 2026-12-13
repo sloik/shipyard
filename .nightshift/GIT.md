@@ -66,14 +66,51 @@ write the selected ignored spec frontmatter and append the matching checkpoint
 to the existing `StatusStore`. The durable local event supplies the stable run
 ID. Workers cannot transition state, and terminal transitions are idempotent.
 
-- When a spec is selected: set `status: in_progress` and commit
+- When a spec is selected (default `in_progress_publication: commit`): set `status: in_progress` and commit
   `chore: mark <spec-id> in_progress` (no trailers; the hook accepts exactly this form).
 - When a spec completes: set `status: done` and commit
   `chore: mark <spec-id> done` (with the terminal trailers, SPEC-221). The bracketed
   `[<spec-id>] chore: mark ...` form is rejected: metrics reads only the exact form.
-- In orchestrator mode, the parent marks `in_progress` on `main` before launching
+- In orchestrator mode, the parent publishes `in_progress` before launching
   a worktree sub-agent. Worktree-local status changes are not visible to the board
   until merged.
+
+`nightshift_state.in_progress_publication: status-store` opts into a durable-only
+start through `StatusStore.publish_in_progress(spec_path, run_id=..., actor=...)`.
+It writes the existing shared store first and a recoverable ignored run checkpoint;
+no main commit or tracked spec/report edit is made at kickoff. The board displays
+the store's `in_progress` even when tracked frontmatter still says `ready`.
+`checkpoint.find_resume_state` rebuilds a lost start checkpoint from that store.
+`record_metrics.py --commit-terminal --install-dir .nightshift --run-id <run>`
+adds every actual run transition's status, timestamp, actor and checkpoint ID as
+`Nightshift-Transition` trailers. Draft/planned/ready publication is unchanged.
+The mode is independent of `nightshift_state.telemetry: tracked | state-dir`.
+Absent settings retain commit publication and tracked preterminal telemetry.
+
+Write lane events, verifier/stage/sample timings and economics observations
+before invoking the terminal API. Pass any additional run telemetry explicitly
+with repeatable `--telemetry-path <install-relative-path>`; only selected tracked
+telemetry is staged into the terminal commit. `state-dir` writes run records to
+the install's namespaced shared Git-common state root, outside the worktree/index.
+Specs, reports, test-status ledger and `metrics/findings-ledger.jsonl` remain
+tracked authority. Indexed economics decisions also remain report authority;
+operational economics snapshots follow the telemetry setting.
+
+A terminal commit hash/time cannot exist before the commit. The real postcommit
+metrics hook and terminal API retain those observations under shared ignored
+state in both telemetry modes. These receipts supplement, and never replace,
+the existing immutable StatusStore terminal projection/integrity authority.
+There is no subsequent evidence commit. Late event observations use the observed
+terminal receipt to select shared state. Export missing endpoints as `unknown`:
+`python3 .nightshift/analyze_metrics.py export --format csv --install-dir .nightshift`
+(or `--format json`). `board_ctl.py telemetry --json` and the board's
+`/api/telemetry/closes` read both locations without double-counting copied events.
+
+Every mode retains terminal admission/integrity, StatusStore authority, the
+single serialized integration writer, commit-msg lifecycle checks, and the
+existing repair/recovery refusals. A storage setting grants no merge, terminal,
+release or verifier authority. Postcommit projection receipts retain actual
+producer/time; no terminal completion timestamp is invented in a prepared file.
 
 Use the source fingerprint guard when fingerprint metadata exists; stale
 source-of-truth writes must be reconciled before overwriting frontmatter.
@@ -117,6 +154,52 @@ from application completion. Genuine older status-only receipts retain the
 receipt-bound recovery path below.
 
 Pending projection: read `terminal_projection` diagnostics in API/board/CLI; this section records the recovery action.
+
+### Accepted unchecked LE bookkeeping recovery (SPEC-NS-KIT-265)
+
+This separate route repairs an accepted Done whose original first projection
+failed before `started` solely because completed LE IDs remained unchecked.
+Eligibility comes from the immutable decision, original admitted worker/candidate,
+passing independent acceptance and fresh-main revision, and original hash-bound
+`completion_evidence.le_evidence`. New checkboxes or evidence grant no authority.
+
+Inspect the real diagnostic before and after recovery:
+
+```sh
+python .nightshift/board_ctl.py show "$SPEC_ID" --json --specs-dir .nightshift/specs
+```
+
+`terminal_projection` distinguishes `accepted_application_completion: true`
+from pending metadata with `pending_reason: unchecked_le_bookkeeping`, names the
+original failure event ID and exposes the supported queue action. Keep the
+original coordinator-owned queue, durable store and admitted worker handle:
+
+```python
+request = {
+    "original_failure_event_id": original_failure_event_id,
+    "reason": "Recover original completed LE bookkeeping",
+}
+queue = coordinator.build_integration_queue()
+queue.recover_terminal_projection(handle, unchecked_le_recovery=request)
+```
+
+The optional `recovery_base_head` is an exact committed descendant SHA whose
+original spec and proof blobs remain unchanged. Recovery checks/references only
+originally accepted stable LE IDs; it preserves R/AC/scope/dependencies, unrelated
+checkboxes and existing references. Missing or changed proof/native acceptance,
+a substituted candidate/repository/decision/worker, conflicting target or unowned
+staged content refuses. Never supply a replacement evidence map or fake Started.
+
+The route seals its own `metadata_started` before writes, then commits the closed
+spec/rationale/transition/index target through ordinary hooks. Repeat the same
+public call after interruption; an authenticated existing seal can also resume
+at coordinator startup before the unchanged clean-main check is rerun. Two
+callers share the recovery lock. Existing projection/ownership checks control
+cleanup; recovery runs zero application tests, merges or admissions and preserves
+feedback/replacement counters. Original acceptance and rejection remain intact.
+Whole-kit release approval precedes installed use. The retained-consumer AC6
+remains incomplete until its real installed recovery; disposable fixtures do not
+prove that execution or authorize installed-file edits.
 
 ### Receipt-bound completion metadata recovery (SPEC-NS-KIT-150)
 
@@ -349,6 +432,17 @@ Nightshift ships two git hooks:
   `commands.lint` stays the full-tree command. `hooks/pre-commit --check-tools`
   lists each install's configured commands and whether their tools are usable,
   read-only.
+  Configured gate commands, availability probes and check-tools probes run in a
+  child-only Git context: the hook clears the names advertised by
+  `git rev-parse --local-env-vars` before entering the intended project cwd.
+  The hook's staged discovery, scanner and scope checks retain the caller's
+  original repository and selected index, including an alternate index.
+  Command text, explicit command-level environment assignments and unrelated
+  safe environment retain their semantics; this boundary is not a sandbox.
+  Context lookup, name validation, unset or cwd preparation failure rejects
+  without running the configured child, even with unavailable-tool warn policy.
+  Genuine missing objects, findings and native tool failures retain their
+  outcomes; there is no automatic retry or cache repair.
 - `hooks/commit-msg`: enforces the `[SPEC-ID]` prefix when
   `git.commit_prefix: "spec-id"`, subject to `git.unprefixed_paths` (below),
   and rejects `chore: mark <id> done|blocked` unless every required terminal
@@ -452,6 +546,8 @@ review. Terminal evidence rules remain enforced by the ordinary validator.
 Every `chore: mark <id> done` or `chore: mark <id> blocked` commit must contain
 non-empty values for these trailers:
 
+- `Nightshift-Evidence-Schema`
+- `Nightshift-Evidence-Attested`
 - `Nightshift-Evidence-Report`
 - `Nightshift-Evidence-Tests`
 - `Nightshift-Evidence-Code`
@@ -463,6 +559,17 @@ non-empty values for these trailers:
 - `Nightshift-Unblock-Limit`
 - `Nightshift-Parent-Tool-Calls`
 - `Nightshift-Resolution-Kind`
+
+SPEC-NS-KIT-281 adds the two schema-specific names above. New builder output uses
+`Nightshift-Evidence-Schema: attested-v1`; `Nightshift-Evidence-Attested` is derived
+from actual verdict clause rows as numeric-sorted AC IDs or `none`. Do not type
+either value in the body or attribution. Marker-specific hook checking requires
+one known schema and one valid disclosure. Unmarked historical/in-flight messages
+retain the original eleven names; a disclosure without its schema is invalid.
+Receipt replay preserves its recorded trailer block rather than upgrading it
+because a newer kit is installed. Authentic release/per-run cutover qualification
+is still required before SPEC281 acceptance; marker presence alone is not proof
+of that provenance. The parent capture lane never supplies suite evidence.
 
 The parent coordinator owns normal terminal lifecycle transitions, while workers
 must not change lifecycle state or merge. The hook does not trust author identity:
@@ -706,12 +813,26 @@ old runs, reliability/savings claim, lifecycle, merge or release authorization f
 
 ### Main test-status ledger commits (SPEC-NS-KIT-002-002)
 
-The ledger is a tracked file written only by the serialized fresh-main step's parent: after a real
-fresh-main run, or a deduplicated one (`reports/_wip/ledger-pending-<spec>.json`), the parent
-commits the new ledger with explicit paths in its own bookkeeping commit. Spec- and report-only
-commits do not change the ledger identity; a test, resource, config, gate-script or toolchain
-change does. Every non-pass entry names a BUG spec and carries age and expiry; an expired entry
-excuses nothing.
+The serialized integration owner's success callback automatically promotes the ledger after
+accepted integration, durable Done and tracked terminal projection. It commits only the explicit
+`test_status_ledger.path`; project-root `reports/_wip/ledger-*` transport is Git-privately ignored
+and never committed. Accepted independent head proof yields `reused`; the actual passing native
+fresh-main run yields `executed` without another suite launch. Failure or refusal preserves the
+prior ledger. Owner, original proof/admission, spec/digests, expiry and exact current-main identity
+are rechecked at promotion. Every non-pass entry names a BUG and carries age and expiry.
+
+Generate private raw extras with `verification_report.py ledger identity --repo <project-root>
+--config <config.yaml> --out <identity.json>`: for example `{"command":"python3 -m pytest","flags":[]}`.
+The shared builder combines `test_status_ledger.identity` and normalized `commands.test`; a single
+assigned suite can supply the command, while mismatch refuses. A list-form `commands.test`
+(SPEC-NS-KIT-348) gives each suite its own ledger and identity (`ledger identity --suite <name>`;
+see ORCHESTRATOR.md). Specs/reports and the four anchored
+kit telemetry roots `.nightshift/metrics/`, `.nightshift/runs/`, `canonical/metrics/`, `canonical/runs/`
+are exempt; command-referenced inputs remain included. `test_status_ledger.exclude_kit_telemetry:
+false` opts out and changes identity. Root metrics/runs, config, hooks, tests and toolchains stay inputs.
+Public diagnostics carry codes/digests only: `identity_file_unreadable`, `identity_command_missing`,
+`identity_command_mismatched`, `ledger_missing`, `ledger_unreadable`, `ledger_untrusted`,
+`identity_changed`, `stale_receipt`, `projection_failed` and bounded `promotion_*` refusals.
 
 ### The kit's own detector fixtures (SPEC-197)
 
@@ -1008,6 +1129,63 @@ performing cleanup outside this protocol.
 The janitor continues to classify an unmerged candidate that it cannot safely
 bind to this protocol as `unmerged — manual`; merge-path cleanup and concurrent
 paths never bypass the checked owner.
+
+## Canonical native qualification
+
+This section applies to release-impact implementation in the canonical kit
+source. Ordinary installed-application completion is unchanged. Unrelated
+Draft/Planned authoring does not launch a FULL. Before guarded canonical Done,
+use the trusted canonical source operation, from the repository root:
+
+```bash
+python3 canonical/release_coordinator.py --qualify
+```
+
+This is the single qualification authority: it composes the existing manifest,
+invariant/finding-floor, release preparation, declared dependency probe and
+complete native suite under the sole suite owner. It does not discover, copy,
+stage or commit fleet installs. It reuses eligible genuine native evidence;
+otherwise it runs one complete declared suite. A focused selection, worker-fast
+tier, manual duration/pass flag or report assertion cannot qualify the kit.
+`NS-RELEASE-QUALIFICATION` is a refusal, not an approval to bypass the gate:
+retain its original reason and records, repair the named missing/failed/
+incomplete/dirty/expired/source-binding or preparation input, then rerun the
+same `--qualify` command. Do not change a reference pin merely to hide drift.
+
+The shared `release_coordinator.require_completion_qualification` policy is
+called before new durable Done by the board/`board_ctl` transition gate and
+StatusStore's supported `update_state`, `record_terminal_decision`,
+`transition_commit_backed` and first `record_terminal_projection_event`
+(`phase='started'`) boundaries. `record_metrics.py --commit-terminal` checks it
+after the original body/disclosure/trailer validation and before telemetry,
+staging or Git mutation. The normal commit-msg hook calls the same authority
+through `--check-staged-completion`, including staged handwritten Done in every
+successful grammar branch and explicit Done subjects via `--terminal-spec-id`.
+An identical historical terminal replay is not a new Done or fresh proof.
+Keep original terminal exit0/1/2 meanings and source/owner resolution; no actor,
+environment, copied helper or worker packet supplies an exemption.
+
+Eligibility retains the existing24-hour limit, literal complete passing native
+outcome, clean bound source and exact runtime/command/selection/preparation and
+validation inputs. Implementation, test, configuration or gate-input changes
+invalidate affected proof. Only the existing reviewed terminal metadata/version
+projections may reuse it, with the required genuine mechanical subset; changed
+contract text, arbitrary reports or new finding-family debt are not harmless
+metadata. Run the supported qualifier rather than a second manual FULL solely
+for recording or reuse of the same eligible cut. The original build/test gates,
+independent verification, original-receipt acceptance, sole serialized merge and
+fresh-main validation below still apply; a historical branch receipt is never
+relabeled a newly executed main run.
+
+Later guarded release rechecks this same evidence and runs its required subset,
+without a second FULL for an unchanged eligible qualified cut. It still checks
+current source-cut/manifest, fleet policy/windows, migration, smoke, exact copy/
+commit and handoff conditions. Qualification is not delivery or permission to
+skip/reforge fleet checks. Legacy `--record-suite-run --duration-s ... --passed`
+(or `--failed`) remains a timing-report API only; it cannot create qualification
+or replace the supported operation. Keep historical failed FULLs and targeted
+browser/asyncio regressions; selected regressions and tiny controlled native
+fixtures are never complete Nightshift qualification or release evidence.
 
 ## Merge and Post-Merge Validation
 
@@ -1361,3 +1539,83 @@ release refresh the recognized kit hook. Retain the backup for rollback; release
 refresh also uses that backup name, so archive an original fork separately if it
 must survive later refreshes. Fartownik's FART-OPS-026 fork is the known affected
 installation; adoption there is a separate project follow-up.
+
+### Cheap refusal before costly checks
+
+The pre-commit hook completes scanner, spec and write-scope diagnostics for all
+touched installs before any lint/type-check command or tool probe. A refusal at
+any install starts zero costly downstream commands. Config values are parsed
+once per install and retained with shell quoting for the second phase. Corrected
+invocations run the ordinary configured checks.
+
+### Delivered Done closeout
+
+With the install's `verification_economics.enabled: true`, Done requires the
+original parent-accepted integration decision, its successful durable merge
+attempt, passing retained acceptance evidence and actual ancestry of both the
+accepted candidate and the fresh-main validation revision in configured main.
+Later metadata commits do not invalidate ancestry. Board, offline transition,
+store and terminal projection reuse this guard and the original run/decision;
+crash recovery does not mint a replacement delivery identity.
+
+An explicit owner status-only exception uses a spec-bound authority record with
+`action: status_only_done`, `acknowledge_unmerged: true`, `owner_instruction` and
+`authority_ref`. It records `delivered: false` and `unmerged: true`; a generic
+Done request supplies no waiver. Opted-out installs report `protected: false`
+and `delivered: unknown`, never verified delivery.
+
+## Draft formats and mid-run gate recovery (SPEC312)
+
+Scope Amendments authorize a widening; matching `scope.write` performs it and
+`scope.deny` removals need their own declared deny row. Use one bare glob per
+authored row: no backticks, lists or whitespace. BUG304 runtime normalization
+still accepts one optional code-span pair; normalization/matching parity and the
+stricter raw-style diagnostic are deliberately different. Dates, human approval,
+deny precedence and overlap containment remain required.
+
+For `required_before_done`, each current LE item declares `action: <performable
+action>; outcome: <observable outcome>`, `covered-by <named checks>` (or
+`(covered-by: <named checks>)`), or `owner step: <named actor>`. These are bounded
+forms, not proof or automatic ticks. Draft invalid forms warn; Planned/Ready
+promotion refuses before writes; actual unchanged active baselines retain
+adoption treatment and historical Done gets no new format judgment. Bold and
+unbold LE IDs, continuations and unchecked items share one parser; duplicates
+and malformed items refuse. Existing original evidence/attestation/project-prove
+requirements still apply to checked items.
+
+During an active admitted run, only kit-exempt paths may be committed on main.
+Cause: other main changes move the immutable comparison surface. The actual
+handoff reason is `managed_path_moved`; fix: retain the original candidate/run
+and receipts, then let the owner close the original attempt through existing
+normal persistence before a separately authorized fresh admission when needed.
+Never silently move its baseline or reset its retry allowance.
+
+Amend the running spec on main; do not merge or fast-forward main into the worker
+branch to absorb it. Cause: worker spec scope differs from the admitted baseline
+or an out-of-scope path appears. Check6 emits `SCOPE-CHECK: violated`, wrapped by
+handoff reason `scope_gate` with detail `violated`. Fix: preserve the held original
+run and diagnose with `git merge-base main <branch>` only. That command never
+rewrites an admitted base, receipt, verified head or retry budget. Use an
+owner-controlled fresh admission after normal closure, or the exact reconciliation
+route below when eligible; never manufacture a new run to evade a held retry.
+
+For AC-tick versus amendment conflicts, SPEC172/GIT.md equivalent self-spec
+reconciliation is supported only after the ordinary held conflict, for that
+assigned self-spec and the one existing retry. Original parent approval and
+accepted independent projection must bind the original base/main/candidate/run,
+receipt and complete normalized contract/amendment hashes. Only R/AC checkbox
+markers normalize; LE, prose, scope and amendments remain significant. The
+original candidate blob is the only resolution; verify the reproducible whole
+tree and two parents, then run actual configured fresh-main validation. Other
+conflicts stay held for owner-controlled recovery. No approval, evidence,
+independence, overlap or sole-owner lifecycle rule is waived.
+
+Cause: an LE item is still unchecked on the exact candidate/current LE contract.
+The same completeness helper now refuses before integration and at terminal
+close, naming the LE ID; the diagnostic family remains
+`real-use-evidence-live-execution-incomplete`. Fix: perform the declared step and
+retain genuine original evidence, or obtain the existing explicit owner
+evidence-method authority, then use normal candidate verification again. A
+covered-by or owner-step label never bypasses this check. Completed review may
+precede LE completion, but integration cannot. Existing recovery remains for
+unsupported paths; no early check grants Done.

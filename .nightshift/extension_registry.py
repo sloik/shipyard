@@ -31,7 +31,7 @@ from extension_protocol import (
 )
 
 try:
-    from release import is_ignored_python_cache_path
+    from nightshift_contracts.payload_validation import is_ignored_python_cache_path
 except ImportError:
     # Extension packages also run as a deliberately narrow standalone bundle.
     def is_ignored_python_cache_path(path: str | os.PathLike[str]) -> bool:

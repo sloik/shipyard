@@ -25,6 +25,7 @@ from verification_report import (
     GitFootprint,
     contamination_exposures,
     validate_dispatch_identity,
+    validate_prepared_dispatch_identity,
     validate_verifier_verdict_dict,
     verifier_footprint_errors_multi,
 )
@@ -167,6 +168,10 @@ HUMAN_ACTION_REASONS = frozenset(
 
 class FeedbackValidationError(ValueError):
     """A packet, verdict, event, or admission request failed closed."""
+
+    def __init__(self, message: str, *, contamination_diagnostic=None):
+        super().__init__(message)
+        self.contamination_diagnostic = contamination_diagnostic
 
 
 class RecoverySource(str, Enum):
@@ -956,13 +961,19 @@ def validate_verifier_verdict(
     for exposure in exposures:
         before = exposure["timing"] == "before_derivation"
         # A FAIL with substantive exposure is admitted here; create_remediation_feedback
-        # additionally requires the verifier's own reproduction (R3). A PASS is refused on a
-        # before-derivation exposure, and a fresh verifier accepting the remediated head on any.
-        blocked = outcome == "pass" and final_acceptance and before
-        if _is_substantive(exposure) and outcome != "fail":
-            blocked = blocked or before or outcome != "pass"
+        # additionally requires the verifier's own reproduction. BUG309 amends the
+        # final rule to substantive exposure: names/bookkeeping never block.
+        blocked = _is_substantive(exposure) and outcome != "fail" and (before or outcome != "pass")
         if blocked:
-            raise FeedbackValidationError("contaminated verdict")
+            raise FeedbackValidationError("contaminated verdict", contamination_diagnostic={
+                'class': exposure['class'], 'timing': exposure['timing'],
+                'rule': ('final_substantive_before_derivation_v1' if final_acceptance and before
+                         else 'substantive_before_derivation_v1' if before else 'substantive_nonpass_v1'),
+                'kit_mandated_command': exposure.get('kit_mandated_command', 'unknown'),
+            })
+    if verdict.get('source_review') is not None and (not isinstance(verdict['source_review'], Mapping)
+            or verdict['source_review'].get('verifier_id') != verifier_id):
+        raise FeedbackValidationError('source_review_verifier_changed')
     if not verifier_id or verifier_id in set(implementer_ids):
         raise FeedbackValidationError("verifier is not independent")
     footprint_errors = _two_arm_footprint_errors(verdict.get("git_footprint"))
@@ -1449,15 +1460,18 @@ def _event_expected(state: FeedbackState, event: NormalizedFeedbackEvent) -> boo
 
 
 def _record_actor_effect(
-    state: FeedbackState, event: NormalizedFeedbackEvent
+    state: FeedbackState, event: NormalizedFeedbackEvent, *, contamination_diagnostic=None,
 ) -> FeedbackState:
+    record = normalized_outcome_record(state, event)
+    if contamination_diagnostic is not None:
+        record['contamination_rejection'] = dict(contamination_diagnostic)
     return _append_effects(
         state,
         _effect(
             state,
             "record_outcome",
             f"actor-outcome:{event.key}",
-            record=normalized_outcome_record(state, event),
+            record=record,
         ),
     )
 
@@ -1579,6 +1593,26 @@ def _open_blocked_assessment(
     return _assessment_terminal(assessed, event, assessment)
 
 
+def _integration_authorization_wait(state: FeedbackState, event: NormalizedFeedbackEvent) -> bool:
+    """A bound broker hold is observation of a wait, not effect completion."""
+    return (
+        state.phase is FeedbackPhase.READY_FOR_INTEGRATION
+        and event.kind == "integration_result" and event.role == "parent"
+        and event.outcome == "stalled" and event.reason == "external_authority"
+        and event.next_action == "provide_external_input"
+        and event.applied_revision is None
+        and event.head == (state.remediated_implementation_head_digest or state.implementation_head_digest)
+        and any(
+            effect.kind == "enqueue_integration_broker"
+            and effect.key not in state.delivered_effect_keys
+            and effect.key not in state.failed_effect_keys
+            and effect.payload.get("head") == event.head
+            and event.key == "integration-result:" + hashlib.sha256(effect.key.encode()).hexdigest()[:24]
+            for effect in state.pending_effects
+        )
+    )
+
+
 def reduce_feedback_event(
     state: FeedbackState,
     event: NormalizedFeedbackEvent,
@@ -1634,6 +1668,14 @@ def reduce_feedback_event(
         return _terminal(state, "scope_refusal", human=True, event=rejected)
     if not _event_expected(state, event):
         return state
+    if _integration_authorization_wait(state, event):
+        # A later terminal observation deliberately has this same result key.
+        # Do not consume it, acknowledge its prepared effect or choose policy.
+        return _append_effects(
+            state,
+            _effect(state, "record_outcome", f"integration-wait:{event.key}",
+                    record=normalized_outcome_record(state, event)),
+        )
     state = replace(
         state, processed_events=state.processed_events + ((event.key, digest),)
     )
@@ -1785,6 +1827,10 @@ def reduce_feedback_event(
         return replace(state, phase=FeedbackPhase.REPAIR_RUNNING)
 
     if event.kind == "repair_result":
+        # Identity refusal publishes only the normalized blocked outcome.
+        # Preserve the consumed event and earlier effects, not an unvalidated
+        # actor completion that would contradict that refusal.
+        pre_identity_state = state
         state = _record_actor_effect(state, event)
         fresh_candidate_revision = (
             packet_inputs.get("fresh_candidate_revision") if packet_inputs else None
@@ -1848,29 +1894,44 @@ def reduce_feedback_event(
                 fresh_containment_evidence, Mapping
             ):
                 raise FeedbackValidationError("fresh verifier surface is missing")
-            identity = validate_dispatch_identity(
-                dispatch_plan=dict(fresh_dispatch_plan),
-                containment_evidence=dict(fresh_containment_evidence),
-                verdict={
-                    "identity_schema_version": VERIFIER_IDENTITY_SCHEMA_VERSION,
-                    "spec_id": state.spec_id,
-                    "head_commit": fresh_dispatch_plan.get("head_commit"),
-                    "implementation_head_digest": fresh_dispatch_plan.get(
-                        "implementation_head_digest"
-                    ),
-                },
-                spec_id=state.spec_id,
-                run_id=state.run_id,
-                candidate_revision=fresh_candidate_revision,
-            )
-            if event.head != identity["implementation_head_digest"]:
-                raise FeedbackValidationError("repair digest mismatch")
         except FeedbackValidationError:
             blocked = replace(
                 event, role="parent", outcome="blocked",
                 reason="scope_refusal", next_action="authorize_scope",
             )
             return _terminal(state, "scope_refusal", human=True, event=blocked)
+        # Only the shared identity validator documents ValueError as a refusal.
+        # Keep path/scope checks and subsequent reducer operations outside this
+        # boundary so programming failures cannot become accepted refusals.
+        try:
+            identity = validate_prepared_dispatch_identity(
+                dispatch_plan=dict(fresh_dispatch_plan),
+                containment_evidence=dict(fresh_containment_evidence),
+                spec_id=state.spec_id,
+                run_id=state.run_id,
+                candidate_revision=fresh_candidate_revision,
+            )
+        except ValueError as exc:
+            blocked = replace(
+                event, role="parent", outcome="blocked",
+                reason="verifier_identity_mismatch",
+                next_action="operator_controller_action",
+            )
+            return _terminal(
+                pre_identity_state, "verifier_identity_mismatch", human=False, event=blocked,
+                extra={"identity_validation": {
+                    "boundary": "repair_dispatch_identity",
+                    "error_type": "ValueError",
+                    "diagnostic_sha256": hashlib.sha256(str(exc).encode()).hexdigest(),
+                }},
+            )
+        if event.head != identity["implementation_head_digest"]:
+            blocked = replace(
+                event, role="parent", outcome="blocked",
+                reason="verifier_identity_mismatch",
+                next_action="operator_controller_action",
+            )
+            return _terminal(pre_identity_state, "verifier_identity_mismatch", human=False, event=blocked)
         fresh = replace(
             state,
             phase=FeedbackPhase.AWAITING_FRESH_VERDICT,
@@ -1916,6 +1977,7 @@ def reduce_feedback_event(
         return state
 
     if event.kind == "verdict":
+        contamination_diagnostic = None
         if event.role != "verifier" or event.verdict is None or not event.actor_id:
             valid = False
             validation_error = "invalid_verdict"
@@ -1951,6 +2013,7 @@ def reduce_feedback_event(
                 validation_error = "invalid_verdict"
             except FeedbackValidationError as exc:
                 valid = False
+                contamination_diagnostic = exc.contamination_diagnostic
                 validation_error = (
                     "legacy_verdict_identity"
                     if str(exc) == "legacy_verdict_missing_implementation_head_digest"
@@ -1976,7 +2039,8 @@ def reduce_feedback_event(
             ),
         )
         if not valid:
-            state = _record_actor_effect(state, rejection_event)
+            state = _record_actor_effect(state, rejection_event,
+                                         contamination_diagnostic=contamination_diagnostic)
 
         if state.phase in {
             FeedbackPhase.AWAITING_VERDICT,
@@ -2327,17 +2391,11 @@ def reduce_feedback_event(
                 fresh_containment_evidence, Mapping
             ):
                 raise FeedbackValidationError("fresh verifier surface is missing")
-            identity = validate_dispatch_identity(
+            # Remediation has prepared a surface, not a final verifier judgment.
+            # Final acceptance still uses validate_dispatch_identity below.
+            identity = validate_prepared_dispatch_identity(
                 dispatch_plan=dict(fresh_dispatch_plan),
                 containment_evidence=dict(fresh_containment_evidence),
-                verdict={
-                    "identity_schema_version": VERIFIER_IDENTITY_SCHEMA_VERSION,
-                    "spec_id": state.spec_id,
-                    "head_commit": fresh_dispatch_plan.get("head_commit"),
-                    "implementation_head_digest": fresh_dispatch_plan.get(
-                        "implementation_head_digest"
-                    ),
-                },
                 spec_id=state.spec_id,
                 run_id=state.run_id,
                 candidate_revision=fresh_candidate_revision,
@@ -2509,6 +2567,14 @@ def _deliver_pending_effects(
             state = reduce_feedback_event(state, failure_event, parent_key=parent_key)
             adapter.save_state(state)
             return state
+        if (
+            effect.kind == "enqueue_integration_broker"
+            and isinstance(result_event, NormalizedFeedbackEvent)
+            and _integration_authorization_wait(state, result_event)
+        ):
+            state = reduce_feedback_event(state, result_event, parent_key=parent_key)
+            adapter.save_state(state)
+            continue
         state = replace(
             state,
             delivered_effect_keys=state.delivered_effect_keys + (effect.key,),
@@ -2538,6 +2604,18 @@ def reconcile_feedback(
     state = adapter.load_state(initial_state.run_id) or initial_state
     state = _deliver_pending_effects(adapter, state, parent_key=parent_key)
     for event in events if events is not None else adapter.poll_events(state.run_id):
+        if (
+            event.kind == "integration_result"
+            and state.phase is FeedbackPhase.READY_FOR_INTEGRATION
+            and any(effect.kind == "enqueue_integration_broker"
+                    and effect.key not in state.delivered_effect_keys
+                    and effect.key not in state.failed_effect_keys
+                    for effect in state.pending_effects)
+        ):
+            # A callback wakes the owner; only the normal broker/receipt path
+            # may complete its still-prepared integration operation.
+            state = _deliver_pending_effects(adapter, state, parent_key=parent_key)
+            continue
         state = reduce_feedback_event(
             state, event, parent_key=parent_key, packet_inputs=packet_inputs
         )

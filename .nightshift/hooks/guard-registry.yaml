@@ -1,0 +1,60 @@
+# Expected guards for the protected Argo Home primary checkout.
+#
+# This is intentionally data, not Python.  To add a guard, add an entry with its
+# hook stub marker, installer, and one or more target candidates.  The checker is
+# silent outside a path explicitly listed in _System/protected-worktrees.txt.
+guards:
+  - name: terminal outcome record guard
+    activation: terminal_outcomes
+    hook: commit-msg
+    marker: "# SPEC-224 terminal-outcome-record"
+    installer: "copy canonical hooks/commit-msg into the Git hooks path"
+    target_mode: readable
+    target_candidates:
+      - .nightshift/terminal_outcomes.py
+  - name: primary-branch guard
+    scope_registry: _System/protected-worktrees.txt
+    hook: pre-commit
+    marker: "# SPEC-118 protect-primary-branch"
+    installer: ManagedProjects/Nightshift/canonical/hooks/install-branch-guard.sh
+    target_mode: executable
+    target_candidates:
+      - ManagedProjects/Nightshift/canonical/hooks/protect-primary-branch.sh
+      - .nightshift/hooks/protect-primary-branch.sh
+  - name: secret/PII gate
+    scope_registry: _System/protected-worktrees.txt
+    hook: pre-commit
+    marker: "# SPEC-158 secret-pii-scan"
+    installer: ManagedProjects/Nightshift/canonical/hooks/install-branch-guard.sh
+    target_mode: readable
+    target_candidates:
+      - ManagedProjects/Nightshift/canonical/scanner.py
+      - .nightshift/scanner.py
+  - name: live-data sweep guard
+    scope_registry: _System/protected-worktrees.txt
+    hook: reference-transaction
+    marker: "# SPEC-CTX-CORE-033 protect-live-data"
+    installer: ManagedProjects/Nightshift/canonical/hooks/install-live-data-guard.sh
+    target_mode: executable
+    target_candidates:
+      - ManagedProjects/Nightshift/canonical/hooks/protect-live-data.sh
+      - .nightshift/hooks/protect-live-data.sh
+  - name: write-scope guard
+    scope_registry: _System/protected-worktrees.txt
+    hook: pre-commit
+    marker: "# SPEC-300-003 protect-write-scope"
+    installer: ManagedProjects/Nightshift/canonical/hooks/install-write-scope-guard.sh
+    target_mode: executable
+    target_candidates:
+      - ManagedProjects/Nightshift/canonical/hooks/protect-write-scope.sh
+      - canonical/hooks/protect-write-scope.sh
+      - .nightshift/hooks/protect-write-scope.sh
+
+# Private observational hooks, deliberately separate from fail-closed Git guards.
+harness_capture_hooks:
+  marker: nightshift-harness-lineage
+  script: hooks/harness-session-capture.sh
+  events:
+    - SessionStart
+    - SubagentStart
+    - SubagentStop

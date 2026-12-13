@@ -37,7 +37,7 @@ class GapDisposition(StrEnum):
 
 
 LIFECYCLE_STATUSES = frozenset({
-    "draft", "planned", "ready", "in_progress", "blocked", "done", "superseded",
+    "draft", "planned", "ready", "in_progress", "blocked", "done", "superseded", "closed",
 })
 RUN_STATES = frozenset({
     "runnable", "specification_incomplete", "intentionally_future",
@@ -84,11 +84,12 @@ ORDINARY_EVIDENCE_WAIT_FAILURES = {
     "missing_test_runtime": ("test_runtime", "test_runtime"),
 }
 LIFECYCLE_TRANSITIONS = {
-    "draft": frozenset({"planned", "ready", "blocked", "superseded"}),
-    "planned": frozenset({"ready", "blocked", "superseded"}),
-    "ready": frozenset({"planned", "in_progress", "blocked", "superseded"}),
+    "draft": frozenset({"planned", "ready", "blocked", "superseded", "closed"}),
+    "planned": frozenset({"ready", "blocked", "superseded", "closed"}),
+    "ready": frozenset({"planned", "in_progress", "blocked", "superseded", "closed"}),
     "in_progress": frozenset({"ready", "done", "blocked"}),
-    "blocked": frozenset({"draft", "planned", "ready", "superseded"}),
+    "blocked": frozenset({"draft", "planned", "ready", "superseded", "closed"}),
+    "closed": frozenset({"planned"}),
 }
 
 # SPEC-291 R2: the closed, registered artifact-type vocabulary. Adding a type
@@ -125,6 +126,58 @@ def terminal_statuses() -> frozenset[str]:
     future added/removed status stays in sync automatically.
     """
     return LIFECYCLE_STATUSES - frozenset(LIFECYCLE_TRANSITIONS.keys())
+
+
+def settled_non_delivering_statuses() -> frozenset[str]:
+    """Settled without delivery; independent of structural outgoing edges."""
+    return frozenset({"superseded", "closed"})
+
+
+def validate_closure_record(closure: Any) -> list[str]:
+    """SPEC-301-001 / ClosureNoteComplete: a judgment's structured note."""
+    if not isinstance(closure, Mapping):
+        return ["closure requires kind, blocker and why"]
+    errors = []
+    if closure.get("kind") not in ("constraint", "decision"):
+        errors.append("closure kind must be constraint or decision")
+    for field in ("blocker", "why"):
+        if not isinstance(closure.get(field), str) or not closure[field].strip():
+            errors.append(f"closure {field} must be non-empty")
+    return errors
+
+
+def validate_closure_transition(current: str, target: str, *, closure: Any = None,
+                                latest_closure: Any = None, lift_evidence: Any = None,
+                                reason: Any = None) -> None:
+    """Enforce the mapped 301 close/reopen actions before any durable write.
+
+    Lift evidence is an opaque reference supplied by the owner, never a claim
+    that the referenced fact was independently verified.
+    """
+    if target == "closed":
+        if not transition_allowed(current, target):
+            raise ValueError(f"{current} -> closed is not a lifecycle edge")
+        errors = validate_closure_record(closure)
+        if errors:
+            raise ValueError("; ".join(errors))
+    elif current == "closed":
+        if target != "planned":
+            raise ValueError("closed may reopen only to planned")
+        errors = validate_closure_record(latest_closure)
+        if errors:
+            raise ValueError("latest closure unavailable or invalid: " + "; ".join(errors))
+        if latest_closure["kind"] == "decision":
+            raise ValueError("decision closure is final; reopening refused")
+        if not isinstance(lift_evidence, str) or not lift_evidence.strip():
+            raise ValueError("constraint reopen requires non-empty lift_evidence reference")
+    if (target == "closed" or current == "closed") and (not isinstance(reason, str) or not reason.strip()):
+        raise ValueError("closure/reopen requires a non-empty reason")
+
+
+def closed_dependency_reason(spec_id: str, dependency: Mapping[str, Any]) -> str:
+    closure = dependency.get("closure")
+    kind = closure.get("kind", "unknown") if isinstance(closure, Mapping) else "unknown"
+    return f"closed dependency {spec_id} (closure kind: {kind}); delivery is not satisfied"
 
 
 def attempt_requires_delivery_assessment(role: str, outcome: str) -> bool:
@@ -258,6 +311,14 @@ def intrinsic_readiness(
             "spec_metadata", Readiness.FAIL if metadata_errors else Readiness.PASS, tuple(metadata_errors)
         ))
 
+    from ac_literal_pins import findings as ac_pin_findings
+    pin_findings = (ac_pin_findings({**frontmatter, 'status': 'ready'}, body, promotion=True)
+                    if frontmatter.get('status') in {'draft', 'planned'} else [])
+    if pin_findings:
+        fatal_pins = [item for item in pin_findings if not item.startswith('WARNING: ')]
+        dimensions.append(ReadinessDimension('ac_literal_pins',
+            Readiness.FAIL if fatal_pins else Readiness.PASS, tuple(pin_findings)))
+
     findings = tuple(evidence for dimension in dimensions for evidence in dimension.evidence)
     if any(dimension.level is Readiness.FAIL for dimension in dimensions):
         level = Readiness.FAIL
@@ -278,6 +339,8 @@ def derive_admission(
     """Derive an observable run state without changing ``frontmatter['status']``."""
     readiness = intrinsic_readiness(frontmatter, body, spec_metadata_policy)
     status = str(frontmatter.get("status", ""))
+    if status == "closed":
+        return AdmissionResult("validation_failed", "closed spec is settled without delivery and cannot run", readiness)
     if status == "draft":
         return AdmissionResult("specification_incomplete", "draft specification", readiness)
     if status == "planned":
@@ -297,6 +360,10 @@ def derive_admission(
     if resolution_failures:
         return AdmissionResult("validation_failed", "; ".join(resolution_failures), readiness)
     if specs is not None:
+        closed = [closed_dependency_reason(dep, specs[dep]) for dep in frontmatter.get("after", [])
+                  if dep in specs and specs[dep].get("status") == "closed"]
+        if closed:
+            return AdmissionResult("waiting_dependencies", "; ".join(closed), readiness)
         unmet = [dep for dep in frontmatter.get("after", [])
                  if dep not in specs or specs[dep].get("status") != "done"]
         if unmet:
@@ -482,6 +549,7 @@ STATE_RATIONALE_FIELDS = (
     "schema_version", "status", "reason", "reconsider_when", "evidence",
     "provenance", "record",
 )
+STATE_RATIONALE_OPTIONAL_FIELDS = ("closure", "lift_evidence")
 # Compared for snapshot equality (R2); `record` is the self-reference and is
 # excluded, matching "excludes the self-reference `record`" in the spec.
 STATE_RATIONALE_SNAPSHOT_FIELDS = tuple(
@@ -577,9 +645,9 @@ def validate_state_rationale_mapping(mapping: Any) -> list[str]:
     if not isinstance(mapping, Mapping):
         return ["state rationale must be a YAML mapping"]
     errors: list[str] = []
-    unknown = set(mapping) - set(STATE_RATIONALE_FIELDS)
-    if unknown:
-        errors.append(f"state rationale has unknown key(s): {', '.join(sorted(unknown))}")
+    unknown = set(mapping) - set(STATE_RATIONALE_FIELDS) - set(STATE_RATIONALE_OPTIONAL_FIELDS)
+    if unknown:  # SPEC-NS-KIT-352 R2: a misplaced superseded_by is told where it belongs (hint at module end)
+        errors.append(f"state rationale has unknown key(s): {', '.join(sorted(unknown))}" + _superseded_by_placement_hint(unknown))
     missing = [field for field in STATE_RATIONALE_FIELDS if field not in mapping]
     if missing:
         errors.append(f"state rationale missing required key(s): {', '.join(missing)}")
@@ -602,6 +670,10 @@ def validate_state_rationale_mapping(mapping: Any) -> list[str]:
         errors.append(
             "reconsider_when is required (non-empty) when status is draft/planned/blocked"
         )
+    if status == "closed" or "closure" in mapping:
+        errors += validate_closure_record(mapping.get("closure"))
+    if "lift_evidence" in mapping and (not isinstance(mapping["lift_evidence"], str) or not mapping["lift_evidence"].strip()):
+        errors.append("lift_evidence must be a non-empty reference")
     evidence = mapping.get("evidence")
     if not isinstance(evidence, list):
         errors.append("evidence must be a list")
@@ -619,7 +691,8 @@ def validate_state_rationale_mapping(mapping: Any) -> list[str]:
 
 def state_rationale_snapshot(mapping: Mapping[str, Any]) -> dict[str, Any]:
     """R2: the exact decoded mapping compared for equality, excluding ``record``."""
-    return {field: deepcopy(mapping.get(field)) for field in STATE_RATIONALE_SNAPSHOT_FIELDS}
+    return {**{field: deepcopy(mapping.get(field)) for field in STATE_RATIONALE_SNAPSHOT_FIELDS},
+            **{field: deepcopy(mapping[field]) for field in STATE_RATIONALE_OPTIONAL_FIELDS if field in mapping}}
 
 
 def state_rationale_snapshots_equal(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
@@ -672,7 +745,7 @@ def parse_state_rationale(body: str) -> dict[str, Any] | None:
 
 def render_state_rationale_section(mapping: Mapping[str, Any]) -> str:
     """Render the section text (heading + one fenced YAML mapping) for R1."""
-    ordered = {field: mapping.get(field) for field in STATE_RATIONALE_FIELDS if field in mapping}
+    ordered = {field: mapping.get(field) for field in (*STATE_RATIONALE_FIELDS, *STATE_RATIONALE_OPTIONAL_FIELDS) if field in mapping}
     yaml_text = yaml.safe_dump(
         ordered, sort_keys=False, allow_unicode=True, default_flow_style=False, width=10_000,
     ).rstrip("\n")
@@ -781,7 +854,7 @@ EXPLANATION_SOURCES = (
     "deployment_authorization", "lifecycle_evidence",
 )
 # Terminal lifecycle records and the NFR-family statuses: never admitted.
-NON_ADMISSION_STATUSES = frozenset({"done", "superseded", "active", "retired"})
+NON_ADMISSION_STATUSES = frozenset({"done", "superseded", "closed", "active", "retired"})
 _ADMISSION_FAMILY_EXCLUDED_TYPES = frozenset({"main", "questions", "nfr"})
 # The producer's own generic status-mapping reasons: they explain the mapping,
 # never the historical decision (SPEC-357 Problem).
@@ -1208,7 +1281,7 @@ def _applicability(frontmatter: Mapping[str, Any], status: str, displayed_state:
         return "not_applicable", "questions"
     if spec_type == "main":
         return "not_applicable", "main"
-    if status in ("done", "superseded"):
+    if status in ("done", "superseded", "closed"):
         return "not_applicable", status
     if status in ("active", "retired"):
         return "not_applicable", "nfr"
@@ -1229,6 +1302,7 @@ _NON_ADMISSION_MEANINGS = {
     "main": "A main (container) spec that groups other specs. It is never scheduled itself, so no run state applies.",
     "done": "Completed: the acceptance criteria were satisfied. A finished spec is not admitted again, "
             "so no run state applies.",
+    "closed": "Settled without delivery by a recorded constraint or decision. It is never executed.",
     "superseded": "Replaced by other work. A superseded spec is never executed, so no run state applies.",
     "blocked": "Stopped by a recorded blocker. Blocked is a lifecycle status, not an admission result: "
                "the spec is not eligible for admission until the blocker is resolved and its status changes.",
@@ -1481,13 +1555,15 @@ def run_state_explanation(
             code, reason = "main_container", f"{spec_id} is a main container spec; it is not scheduled itself"
         elif kind == "done":
             code, reason = "completed", "status done: completed; it is not admitted again"
+        elif kind == "closed":
+            code, reason = "closed", "status closed: settled without delivery; it is never executed"
         elif kind == "superseded":
             code, reason = "superseded", "status superseded: replaced by other work; it is never executed"
-            successor = frontmatter.get("superseded_by")
-            if successor:
-                reason += f" (superseded_by: {_clip(successor, 120)})"
-                gates.append(_gate("lifecycle_status", "pass", "declared successor",
-                                   [_spec_locator(item) for item in _referenced_spec_ids(successor, None)]))
+            pointer, shown = _superseded_by_pointer(frontmatter)  # SPEC-NS-KIT-352: the shared parser, never a regex
+            if pointer.targets:
+                reason += f" (superseded_by: {_clip(shown, 120)})"
+                gates.append(_gate("lifecycle_status", "pass", "declared successor", [_spec_locator(spec, project) for project, spec in pointer.targets]))
+            elif pointer.present: reason += f" (superseded_by not parsed: {_clip(frontmatter.get('superseded_by'), 120)})"
         elif kind == "blocked":
             source = "lifecycle_evidence"
             code = "blocked_by_recorded_blocker"
@@ -1588,3 +1664,271 @@ def unavailable_run_state_explanation(spec_id: str, status: str, reason: str) ->
         "persistence": {"spec": "unknown", "record": "unknown", "index": "unknown"},
         "diagnostics": [_diagnostic("explanation_unavailable", reason)],
     }
+
+
+def _delivery_configuration(spec_file):
+    """Read the same multidocument install configuration without CLI imports."""
+    from pathlib import Path
+    config = Path(spec_file).resolve().parent.parent / "config.yaml"
+    if not config.exists():
+        return {}
+    merged = {}
+    try:
+        for document in yaml.safe_load_all(config.read_text(encoding="utf-8")):
+            if isinstance(document, Mapping):
+                merged.update(document)
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"delivery closeout: install configuration unavailable: {exc}") from exc
+    return merged
+
+
+def delivery_protection(spec_file):
+    """Read the install's real opt-in policy; callers cannot assert protection."""
+    policy = _delivery_configuration(spec_file).get("verification_economics", {})
+    if not isinstance(policy, Mapping):
+        raise ValueError("delivery closeout: verification_economics must be a mapping")
+    enabled = policy.get("enabled", False)
+    if type(enabled) is not bool:
+        raise ValueError("delivery closeout: economics enabled must be boolean")
+    return enabled
+
+
+def _validate_delivery_payload(spec_file, *, store, delivery_run_id, payload, main_branch="main"):
+    """Validate producer evidence without requiring its not-yet-written decision."""
+    import json
+    import hashlib
+    import subprocess
+    from pathlib import Path
+    from spec_frontmatter import parse_spec_file
+    from verification_report import candidate_revision_digest
+
+    path = Path(spec_file).resolve()
+    spec_id = parse_spec_file(path).frontmatter.get("id")
+    def require(condition, message):
+        if not condition:
+            raise ValueError("delivery closeout: " + message)
+    def git(*args, binary=False):
+        result = subprocess.run(["git", *args], cwd=path.parent, capture_output=True, text=not binary)
+        require(result.returncode == 0, "Git evidence unavailable: " + " ".join(args))
+        return result.stdout if binary else result.stdout.strip()
+    candidate = (payload.get("completion_evidence") or {}).get("candidate_revision")
+    accepted = payload.get("completion_evidence") or {}
+    require(accepted.get("ok") is True and accepted.get("outcome") == "accepted"
+            and accepted.get("reason_code") == "NS-COMP-EVIDENCE-ACCEPTED", "parent acceptance missing")
+    require(isinstance(candidate, str) and re.fullmatch(r"[0-9a-f]{40}", candidate), "exact candidate missing")
+    require(accepted.get("evidence_values") == {"report": "pass", "tests": "pass", "code": "pass"}, "acceptance evidence missing")
+    require(store is not None and bool(delivery_run_id), "original delivery run/store missing")
+    current = store.get_state(spec_id)
+    require(current is None or not current.get("run_id") or current.get("run_id") in {delivery_run_id, accepted.get("integrity_run_id")},
+            "accepted delivery belongs to a previous run, not the current durable execution")
+    require(accepted.get("spec_id") == spec_id and accepted.get("run_id") == delivery_run_id,
+            "accepted completion original spec/run identity missing or mismatched")
+    attempt = payload.get("merge_attempt")
+    history = store.get_merge_attempt_history(spec_id, delivery_run_id)
+    require(isinstance(attempt, dict) and attempt in history, "merge attempt is not durable history")
+    merge = attempt.get("payload") or {}
+    require(merge.get("outcome") == "succeeded" and type(merge.get("returncode")) is int
+            and merge["returncode"] == 0 and merge.get("candidate_revision") == candidate,
+            "successful integration does not match accepted candidate")
+    require(history[-1] == attempt, "integration has a later unresolved outcome")
+    fresh = payload.get("fresh_main") or {}
+    require(fresh.get("ok") is True and fresh.get("revision") == merge.get("main_after"), "fresh-main validation missing or mismatched")
+    configured_main = str((_delivery_configuration(path).get("git") or {}).get("main_branch", "main"))
+    require(main_branch in {"main", configured_main}, "requested main differs from configured main")
+    main_ref = "refs/heads/" + configured_main.removeprefix("refs/heads/")
+    for revision in (candidate, fresh.get("revision")):
+        require(isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision), "exact revision missing")
+        git("merge-base", "--is-ancestor", revision, main_ref)
+    artifacts = accepted.get("artifacts") or {}
+    require(isinstance(artifacts, dict) and {"report", "tests", "ac_checklist", "verifier"} <= artifacts.keys(), "acceptance artifact references missing")
+    blobs = {}
+    for kind in ("report", "tests", "ac_checklist"):
+        name = artifacts[kind]
+        require(isinstance(name, str) and name and not PurePosixPath(name).is_absolute()
+                and ".." not in PurePosixPath(name).parts, "unsafe artifact path")
+        blobs[kind] = git("show", f"{candidate}:{name}", binary=True)
+        require(bool(blobs[kind].strip()), "empty acceptance artifact")
+    tests = json.loads(blobs["tests"])
+    strict_tests = (isinstance(tests, dict) and tests.get("status") == "pass" and type(tests.get("tests_total")) is int
+            and tests["tests_total"] > 0 and type(tests.get("tests_passed")) is int and tests.get("tests_passed") == tests["tests_total"]
+            and isinstance(tests.get("commands"), list) and bool(tests["commands"]) and all(isinstance(item, dict) and isinstance(item.get("command"), str) and item["command"].strip() and type(item.get("exit_code")) is int and item["exit_code"] == 0
+                for item in tests["commands"]))
+    if not strict_tests and isinstance(tests, dict) and tests.get("status") == "qualified_with_limitations":
+        from known_limitations import LimitationError, recheck_terminal  # SPEC-NS-KIT-271 terminal recheck
+        try:
+            recheck_terminal(tests, project_root=path.parent.parent.parent, install=path.parent.parent,
+                             run_id=delivery_run_id, trusted_ref=main_ref)
+        except (LimitationError, OSError, TypeError, KeyError) as error:
+            raise ValueError("delivery closeout: known limitation no longer current: " + str(error)) from error
+    elif not strict_tests:
+        from known_flaky import recheck_terminal_qualification
+        try:
+            recheck_terminal_qualification(tests, blobs["tests"], accepted,
+                project_root=path.parent.parent.parent, candidate=candidate,
+                main_revision=git("rev-parse", "--verify", main_ref + "^{commit}"),
+                spec_id=spec_id, run_id=delivery_run_id)
+        except (ValueError, OSError, TypeError, KeyError) as error:
+            raise ValueError("delivery closeout: immutable test evidence is not passing: " + str(error)) from error
+
+    checklist = json.loads(blobs["ac_checklist"])
+    from ac_review import _oracle_requirements, _oracle_source_requirements
+    requirements = _oracle_requirements(path)
+    checkout = Path(git("rev-parse", "--show-toplevel"))
+    spec_relative = path.relative_to(checkout).as_posix()
+    accepted_requirements = _oracle_source_requirements(git("show", f"{candidate}:{spec_relative}"))
+    contract = accepted.get("accepted_contract")
+    if contract is None:
+        contract = {"requirements": accepted_requirements, "authority": None}
+    require(isinstance(contract, dict) and isinstance(contract.get("requirements"), dict)
+            and contract["requirements"] == requirements,
+            "accepted source obligations no longer exactly cover the current contract")
+    affected = sorted(key for key in set(accepted_requirements) | set(requirements)
+                      if accepted_requirements.get(key) != requirements.get(key))
+    if affected:
+        require(isinstance(contract.get("authority"), Mapping), "original indexed evidence-method authority required")
+        from verification_economics import indexed_owner_authority
+        try:
+            authority = indexed_owner_authority(path.parent.parent, contract.get("authority"))
+        except (ValueError, OSError) as exc:
+            raise ValueError("delivery closeout: original indexed evidence-method authority required: " + str(exc)) from exc
+        require(isinstance(authority, Mapping) and authority.get("action") == "evidence_method_amendment"
+                and authority.get("candidate") == candidate and authority.get("affected_obligations") == affected
+                and authority.get("accepted_requirements") == requirements
+                and isinstance(authority.get("instruction"), str) and authority["instruction"].strip(),
+                "original owner evidence-method authority does not bind candidate, affected obligations and accepted contract")
+    else:
+        require(contract.get("authority") is None, "unchanged contract cannot invent an amendment authority")
+    expected_acs = {key for key in requirements if key.startswith("AC")}
+    items = checklist.get("items") if isinstance(checklist, dict) else None
+    require(isinstance(items, list) and bool(expected_acs) and len(items) == len(expected_acs)
+            and all(isinstance(item, dict) and item.get("passes") is True
+                    and isinstance(item.get("evidence"), str) and item["evidence"].strip() for item in items)
+            and {item.get("ac_id") for item in items} == expected_acs and checklist.get("all_pass") is True,
+            "immutable acceptance checklist is not passing or does not exactly cover source ACs")
+    verifier = accepted.get("verifier") or {}
+    install = path.parent.parent
+    project = install.parent if install.name == ".nightshift" else install
+    evidence_root = (project / ".nightshift/completion-evidence").resolve()
+    def private_proof(name, expected):
+        require(isinstance(name, str) and name and not PurePosixPath(name).is_absolute()
+                and ".." not in PurePosixPath(name).parts, "unsafe parent evidence path")
+        unresolved = project / name
+        target = unresolved.resolve()
+        require(target.parent == evidence_root and target.is_file() and not unresolved.is_symlink(),
+                "parent evidence is outside retained evidence root")
+        data = target.read_bytes()
+        require(len(data) <= 1024 * 1024 and hashlib.sha256(data).hexdigest() == expected,
+                "retained parent evidence hash mismatch")
+        return json.loads(data)
+    verdict = private_proof(artifacts["verifier"], verifier.get("sha256"))
+    require(isinstance(verdict, dict) and verdict.get("spec_id") == spec_id
+            and verdict.get("candidate_revision_digest") == candidate_revision_digest(candidate)
+            and verdict.get("verdict") == verifier.get("verdict") and verdict.get("acs") == verifier.get("acs"),
+            "retained verifier identity or accepted summary mismatch")
+    from verifier_feedback import validate_verifier_verdict, FeedbackValidationError
+    identity = accepted.get("verifier_identity")
+    require(isinstance(identity, dict), "accepted independent verifier identity missing")
+    try:
+        validate_verifier_verdict(verdict, spec_id=spec_id,
+            implementation_head_digest=identity.get("implementation_head_digest", ""),
+            verifier_head_commit=identity.get("verifier_head_commit", ""),
+            verifier_id=identity.get("verifier_id", ""), implementer_ids=identity.get("implementer_ids") or (),
+            expected_ac_ids=expected_acs)
+    except FeedbackValidationError as exc:
+        raise ValueError("delivery closeout: retained independent verifier invalid: " + str(exc)) from exc
+    require(bool(verifier.get("acs")) and all(isinstance(item, dict) and item.get("status") == "pass"
+            for item in verifier["acs"]), "retained verifier AC acceptance missing")
+    if verdict.get("verdict") != "pass":
+        require(verdict.get("verdict") == "disputes_premise", "verifier did not accept delivery")
+        descriptor = accepted.get("premise_acceptance")
+        require(isinstance(descriptor, dict) and set(descriptor) == {"path", "sha256"}, "exact parent premise authority missing")
+        parent = private_proof(descriptor["path"], descriptor["sha256"])
+        common = git("rev-parse", "--git-common-dir")
+        repository_digest = hashlib.sha256((str((path.parent / common).resolve()) + "\0" + str(project.resolve())).encode()).hexdigest()
+        integrity_run = accepted.get("integrity_run_id", delivery_run_id)
+        dispute = verdict.get("premise_dispute") or {}
+        require(isinstance(parent, dict) and parent.get("decision") == "accepted"
+                and parent.get("spec_id") == spec_id and parent.get("run_id") == integrity_run
+                and parent.get("candidate_revision") == candidate and parent.get("repository_sha256") == repository_digest
+                and parent.get("verifier_sha256") == verifier["sha256"] and parent.get("spec_defect") is False
+                and dispute.get("spec_defect") is False and all(isinstance(dispute.get(key), str) and dispute[key].strip()
+                    for key in ("claim", "evidence")), "parent premise authority binding mismatch")
+        followup = parent.get("non_spec_followup") or {}
+        followup = private_proof(followup.get("path"), followup.get("sha256"))
+        require(isinstance(followup, dict) and followup.get("spec_id") == spec_id and followup.get("run_id") == integrity_run
+                and isinstance(followup.get("action"), str) and followup["action"].strip(), "recorded non-spec follow-up missing")
+    return {"protected": True, "delivered": True, "unmerged": False, "candidate_revision": candidate,
+            "validated_revision": fresh["revision"], "delivery_run_id": delivery_run_id}
+
+
+def validate_delivery_closeout(spec_file, *, store, delivery_run_id, terminal_decision_id=None,
+                               main_branch="main", status_only_authority=None):
+    """Require accepted integration on actual main before publishing delivered Done.
+
+    A status-only exception must explicitly name this spec and request an unmerged
+    status edit. A generic Done instruction cannot synthesize that authority.
+    """
+    from spec_frontmatter import parse_spec_file
+    spec_id = parse_spec_file(spec_file).frontmatter.get("id")
+    if not delivery_protection(spec_file):
+        return {"protected": False, "delivered": "unknown", "unmerged": "unknown"}
+    if status_only_authority is not None:
+        authority = status_only_authority
+        if (not isinstance(authority, dict) or authority.get("spec_id") != spec_id
+            or authority.get("action") != "status_only_done" or authority.get("acknowledge_unmerged") is not True
+            or not isinstance(authority.get("owner_instruction"), str) or not authority["owner_instruction"].strip()
+            or not isinstance(authority.get("authority_ref"), str) or not authority["authority_ref"].strip()):
+            raise ValueError("delivery closeout: explicit spec-bound owner status-only authority required")
+        return {"protected": True, "delivered": False, "unmerged": True, "status_only_authority": dict(authority)}
+    if store is None or not delivery_run_id:
+        raise ValueError("delivery closeout: accepted original delivery run/store required")
+    decision = store.get_terminal_decision(spec_id, delivery_run_id)
+    if (not decision or decision.get("decision") != "done" or decision.get("source") != "integration_queue"
+        or (terminal_decision_id is not None and decision.get("decision_id") != terminal_decision_id)):
+        raise ValueError("delivery closeout: original accepted integration decision required")
+    result = _validate_delivery_payload(spec_file, store=store, delivery_run_id=delivery_run_id,
+                                       payload=decision.get("payload") or {}, main_branch=main_branch)
+    return {**result, "terminal_decision_id": decision["decision_id"]}
+
+
+
+def retain_status_only_authority(spec_file, delivery, *, actor, run_id=None):
+    """Index exact exception authority before any terminal status write."""
+    if delivery.get("delivered") is not False or not delivery.get("status_only_authority"):
+        return delivery
+    import hashlib
+    import json
+    import spec_artifacts
+    from spec_frontmatter import parse_spec_file
+    spec_id = parse_spec_file(spec_file).frontmatter["id"]
+    digest = hashlib.sha256(json.dumps(delivery["status_only_authority"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    reports = spec_artifacts.reports_root_for_spec_path(spec_file)
+    for prior in spec_artifacts.read_index(reports, spec_id):
+        if prior.get("type") != "decision" or not prior.get("path", "").startswith(f"artifacts/status-only-authority-{digest}"):
+            continue
+        retained = spec_artifacts.read_indexed_artifact(reports, spec_id, prior["path"])
+        content = json.loads(retained["content"])
+        original = content.get("delivery") or {}
+        if original.get("status_only_authority") == delivery["status_only_authority"] and original.get("delivered") is False and original.get("unmerged") is True:
+            return {**delivery, "authority_record": prior["path"]}
+    entry = spec_artifacts.write_artifact(reports, spec_id,
+        type="decision", actor=actor, summary="Explicit owner status-only Done; implementation remains unmerged",
+        content={"delivery": {key: value for key, value in delivery.items() if key != "authority_record"}, "run_id": run_id},
+        filename=f"status-only-authority-{digest}.json")
+    return {**delivery, "authority_record": entry["path"]}
+
+
+# -- SPEC-NS-KIT-352 helpers (kept at the module end so status-set anchors above keep their lines) --
+
+def _superseded_by_placement_hint(unknown_keys: Iterable[str]) -> str:
+    """R2: the CloudSyncKit placement. The pointer is a frontmatter field, not a rationale key."""
+    if "superseded_by" not in set(unknown_keys):
+        return ""
+    return "; superseded_by belongs in the spec frontmatter (next to status), not in the State rationale block"
+
+
+def _superseded_by_pointer(frontmatter: Mapping[str, Any]):
+    """The parsed pointer and its display text, through the one shared parser."""
+    from spec_frontmatter import parse_superseded_by, superseded_by_text
+    pointer = parse_superseded_by(frontmatter)
+    return pointer, ", ".join(superseded_by_text(target) for target in pointer.targets)

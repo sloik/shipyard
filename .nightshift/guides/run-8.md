@@ -5,6 +5,32 @@ Requires: a ready spec in an installed project; read the parts in order: `run.md
 
 # Run guide, part 8 of 8
 
+### Attested terminal disclosure (SPEC-NS-KIT-281)
+
+A `runtime-captured` AC rewording is not the sanctioned route for
+out-of-surface evidence. Preserve the original AC text and the approved
+clause partition; each AC still needs a passing independent remainder.
+
+Use the existing terminal builder; it derives `Nightshift-Evidence-Attested` from
+actual verdict clause rows as numeric-sorted AC IDs or `none`, with
+`Nightshift-Evidence-Schema: attested-v1`. There is no disclosure CLI override;
+body text and attribution cannot replace the derived fields. This disclosure
+records reduced independence and never turns an attested clause into suite or
+verifier evidence. Normal parent verdict and merge gates still apply.
+
+Schema-marked messages require one known marker and one valid disclosure.
+Historical/in-flight unmarked messages retain the original eleven-name contract;
+replay uses the original receipt's trailer block, not the newly installed schema.
+The common whole-kit release handoff must qualify/document authentic per-run
+cutover and its marker binding. Marker-only checking is not that qualification.
+Do not retrofit historical commits or infer cutover from wall-clock dates.
+
+For complete first projection, the parent seals the whole verdict-derived trailer
+block in the existing immutable terminal projection receipt. Recovery recomputes
+it from retained accepted evidence under that receipt's original schema. Old
+receipts without the field retain their eleven-name contract; attested claims
+cannot use that fallback. A new completion-input envelope cannot choose legacy.
+
 **If any other check fails or the orchestrator reports blocked/stuck → invoke the controller-backed unblock protocol:**
 
 Keep the spec `in_progress` while the parent creates the durable blocked evidence
@@ -83,7 +109,7 @@ speculative explanation of why it worked.
    Nightshift-Evidence-Verifier: <pass|fail|disputes_premise|unknown>
    Nightshift-Blocker-Class: <implementation|test_infrastructure|fixture_drift|baseline_regression|external_input|evidence_gap|scope_violation|unknown>
    Nightshift-Blocker-Scope: <in_scope|out_of_scope|mixed|unknown>
-   Nightshift-Scope-Check: <violated|not_run|clean|amended>
+   Nightshift-Scope-Check: <violated|refused|not_run|clean|amended>
    Nightshift-Unblock-Attempts: <0|1>
    Nightshift-Unblock-Limit: 1
    Nightshift-Unblock-Rung: <0|1|2|3|4|5>
@@ -267,3 +293,73 @@ need separate owner approval. Review records one of generic_candidate, project_l
 experiment, existing_supported or defect_adapter; single-context generic potential stays proposed.
 Eligibility requires hash-bound second-context evidence and owner/capability/privacy/check/scope
 fields with no material open choice. A recommendation grants no execution, installation or release.
+
+### Shared suite selection (SPEC-NS-KIT-306)
+
+Use ordinary `prepare-dispatch` without suite flags. Its parent reads committed
+main configuration and approved scope, unions the actual no-renames diff, and
+assigns `suite_selection` plus canonical `verification_lane` in the public plan.
+Fresh-main uses the same selector with main drift. Manual inspection uses
+`python .nightshift/suite_lanes.py --baseline <base> --head <candidate> --spec-path <spec>`.
+This prints the decision only; it executes no project command and grants no acceptance.
+`commands.test` is full; named `commands.suites` declare commands and input globs.
+Uncovered code, malformed declarations, outside-plan changes or unavailable diff
+select full. Missing required commands refuse preparation. `--no-suite` and
+`--suite-command` are upward-only overrides; narrowing refuses before native work.
+Copy the assigned selection and lane into the verdict, keeping commands exact.
+Every lane retains scope, independent verifier, head execution, evidence,
+integrity, red-proof and fresh-main gates. A skipped suite is never a passing run.
+Suite selection does not lower risk, sampling, confidence or repair requirements.
+The commit hook derives code paths from suite inputs only when code_paths is unset.
+Install warnings identify unmatched inputs and explicit code-path disagreements.
+
+## Commit-folded close observations (SPEC-NS-KIT-307)
+
+Before the terminal call, emit lane events and verifier/stage/sample timing, and
+finish scheduled economics observations. Invoke `record_metrics.py --commit-terminal`
+with `--install-dir .nightshift --run-id <run>` and explicit owned `--path` inputs.
+Use repeatable `--telemetry-path <install-relative-path>` for additional run records.
+Tracked telemetry enters that one terminal commit; `telemetry: state-dir` telemetry
+stays under shared ignored state. Specs, reports, findings and the test-status
+ledger remain tracked. No later evidence commit is needed.
+
+Actual commit-derived metrics/projection observations are retained after commit
+under shared ignored state in both modes. Missing endpoints remain `unknown`;
+never predict completion time before the commit. Export with
+`analyze_metrics.py export --format csv|json --install-dir .nightshift` or read
+`board_ctl.py telemetry --json`. Set `nightshift_state.in_progress_publication`
+to `status-store` to record kickoff without a main commit; use the existing
+StatusStore publisher and checkpoint recovery. The terminal API includes actual
+transition history. Defaults remain `tracked` telemetry and `commit` publication.
+All verifier, integrity, lifecycle and single-writer integration gates still apply.
+
+
+### Trusted known-flaky qualification (SPEC-NS-KIT-300)
+
+Follow `guides/known-flaky.md` when the parent supplies IDs from the trusted Git
+ref. Registration alone grants no waiver: normal execution, matching observed
+messages and untouched registered paths must all hold. For parent-qualified
+failures only, do not investigate, rerun, re-baseline or fix the registered test,
+and never edit the project register. Any unregistered failure or refused guard
+remains real. Preserve native exits/counts; show the separate qualified decision
+and exact report block. Without a register, keep the existing strict workflow.
+
+### Source review and worker handoff
+
+SPEC-NS-KIT-319 also requires completed candidate-bound source findings separate
+from execution needs/uncertainty (`verification_report.py record-source-review`).
+Every `suite-sample` receives parent neutral plan/hash and source-review file/hash;
+restart rechecks both clean arms/exact contract. Retain records outside arms/native
+receipts. No-suite ACs need substantive source support; uncertainty grants neither
+FAIL nor PASS. Both briefs above retain source-before-native, independent judgment
+and unchanged commands/samples/exposed native reproduction.
+
+## Worker handoff metadata (SPEC283)
+
+For specs created on/after 2026-11-08, ask the worker for JSON `testing`, `risk`,
+`how_to_revert`: nonempty original text, with the full worker-done head in an
+ordinary revert procedure, or literal `irreversible:` plus a reason. Worker never
+supplies `directed_by` or selects the parent context/pin. Parent uses the separate
+sealed context transport in LOOP's handoff section. Existing pre-cutover handoffs
+remain valid without fields; malformed new dates cannot opt out. Final run reports
+copy the three values verbatim and preserve parent attribution.
