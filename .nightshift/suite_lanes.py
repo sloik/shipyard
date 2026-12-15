@@ -56,22 +56,34 @@ def exempt_path(path: str) -> bool:
             or PurePosixPath(path).suffix.lower() in _DOC_EXTENSIONS)
 
 
-def resolve_catalog_configuration(config: Mapping[str, Any], read_text: Callable[[str], str]) -> dict[str, Any]:
+def resolve_catalog_configuration(config: Mapping[str, Any], read_text: Callable[[str], str],
+                                  tracked_paths: Iterable[str] | None = None) -> dict[str, Any]:
     """Resolve one catalog through the caller's exact configuration authority.
 
     Git acceptance supplies a pinned-object reader; an installation diagnostic
     supplies its owned current-root reader. Invalid/unavailable data stays an
     explicit invalid declaration, never a fallback to inline worker data.
     Absence preserves the complete legacy configuration and its values.
+
+    BUG-NS-KIT-366: a catalog that owns folders is expanded against
+    *tracked_paths* (the tracked files of the tree being evaluated), so the
+    resolved configuration holds one exact owner per file. Without a tracked
+    list such a catalog stays an invalid declaration (selection falls back full).
     """
     result = copy.deepcopy(dict(config))
     commands = result.get('commands')
     if not isinstance(commands, dict) or 'domain_catalog_file' not in commands:
         return result
     try:
-        from nightshift_verification.domain_catalog import _path, load_catalog_json
+        from nightshift_verification.domain_catalog import DomainCatalog, CatalogError, _path, load_catalog_json
         path = _path(commands['domain_catalog_file'])
-        commands['domain_catalog'] = load_catalog_json(read_text(path))
+        data = load_catalog_json(read_text(path))
+        catalog = DomainCatalog(data)
+        if catalog.prefixes:
+            if tracked_paths is None:
+                raise CatalogError('domain_catalog_prefixes_unexpanded')
+            data = catalog.expanded(tracked_paths).to_data()
+        commands['domain_catalog'] = data
     except (OSError, ValueError, TypeError, ImportError):
         commands['domain_catalog'] = None
     return result
@@ -360,10 +372,11 @@ def capture_selection(root: Path, *, baseline_ref: str, head_ref: str, spec_path
             malformed = True
     else:
         malformed = True
-    config = resolve_catalog_configuration(config, lambda path: _git(root, 'show', f'{authority}:{path}'))
+    tracked = _git(root, 'ls-tree', '-r', '--name-only', '-z', head).rstrip('\0').split('\0')
+    config = resolve_catalog_configuration(config, lambda path: _git(root, 'show', f'{authority}:{path}'),
+                                           tracked_paths=tracked)
     config = policy_configuration(config)
     scope = scope_from_main(root, spec_path, main_branch).write if spec_path else []
-    tracked = _git(root, 'ls-tree', '-r', '--name-only', '-z', head).rstrip('\0').split('\0')
     try:
         changed = _git(root, 'diff', '--no-renames', '--name-only', '-z', baseline, head, '--').rstrip('\0').split('\0')
         changed = [path for path in changed if path]

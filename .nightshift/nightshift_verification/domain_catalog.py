@@ -4,6 +4,13 @@ This module supplies facts, not commands or evidence acceptance. suite_lanes
 remains the selector; native producer/admission owners remain authoritative.
 All paths are exact repository-relative Git names. Unknowns require full
 qualification, including unknown documents and newly added fixture inputs.
+
+Schema 2 (BUG-NS-KIT-366) lets a domain also own folders (``input_prefixes``,
+each ending in ``/``). An exact entry wins over a prefix and the longest prefix
+wins over a shorter one. Prefixes are expanded into the tracked files they
+cover (:meth:`DomainCatalog.expanded`) before any input list or identity is
+derived, so every consumer still sees one exact owner per tracked file. An
+unexpanded catalog classifies paths but refuses required inputs.
 """
 from __future__ import annotations
 
@@ -42,6 +49,13 @@ def _path(value: object) -> str:
     return value
 
 
+def _prefix(value: object) -> str:
+    if not isinstance(value, str) or not value.endswith('/') or value.endswith('//'):
+        raise CatalogError('domain_catalog_prefix_invalid')
+    _path(value[:-1])
+    return value
+
+
 def _list(value: object, validator: Callable[[object], str], *, nonempty: bool = False) -> tuple[str, ...]:
     if not isinstance(value, list) or (nonempty and not value):
         raise CatalogError('domain_catalog_list_invalid')
@@ -61,6 +75,7 @@ def _record(value: object, fields: set[str]) -> dict:
 class Domain:
     inputs: tuple[str, ...]
     depends_on: tuple[str, ...]
+    prefixes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -93,21 +108,31 @@ class DomainCatalog:
     test_owners: Mapping[str, str]
     digest: str
     test_roots: tuple[str, ...]
+    prefixes: Mapping[str, str]
+    schema_version: int
 
     def __init__(self, data: object):
         root = _record(data, {'schema_version', 'domains', 'suites', 'test_roots'})
-        if type(root['schema_version']) is not int or root['schema_version'] != 1:
+        if type(root['schema_version']) is not int or root['schema_version'] not in (1, 2):
             raise CatalogError('domain_catalog_version_invalid')
+        version = root['schema_version']
         test_roots = _list(root['test_roots'], _path, nonempty=True)
         for key in ('domains', 'suites'):
             if not isinstance(root[key], dict) or not root[key]:
                 raise CatalogError('domain_catalog_empty')
         domains = {}
         owners = {}
+        prefixes = {}
         for raw_name, raw in root['domains'].items():
             name = _name(raw_name)
-            row = _record(raw, {'inputs', 'depends_on'})
-            inputs = _list(row['inputs'], _path, nonempty=True)
+            if version == 1:
+                row = _record(raw, {'inputs', 'depends_on'})
+                inputs, folders = _list(row['inputs'], _path, nonempty=True), ()
+            else:
+                row = _record(raw, {'inputs', 'depends_on', 'input_prefixes'})
+                inputs, folders = _list(row['inputs'], _path), _list(row['input_prefixes'], _prefix)
+                if not inputs and not folders:
+                    raise CatalogError('domain_catalog_list_invalid')
             dependencies = _list(row['depends_on'], _name)
             if name in dependencies:
                 raise CatalogError('domain_catalog_self_dependency')
@@ -115,7 +140,17 @@ class DomainCatalog:
                 if path in owners:
                     raise CatalogError('domain_catalog_ambiguous_owner')
                 owners[path] = name
-            domains[name] = Domain(inputs, dependencies)
+            for folder in folders:
+                if folder in prefixes:
+                    raise CatalogError('domain_catalog_ambiguous_owner')
+                prefixes[folder] = name
+            domains[name] = Domain(inputs, dependencies, folders)
+        ordered = tuple(sorted(prefixes, key=len, reverse=True))
+        for path, name in owners.items():
+            # One spelling per ownership: an exact row its own domain's folder
+            # already covers would make the catalog's bytes depend on routine adds.
+            if next((prefixes[f] for f in ordered if path.startswith(f)), None) == name:
+                raise CatalogError('domain_catalog_redundant_input')
         if any(set(d.depends_on) - set(domains) for d in domains.values()):
             raise CatalogError('domain_catalog_dependency_unknown')
         suites = {}
@@ -136,10 +171,14 @@ class DomainCatalog:
                     raise CatalogError('domain_catalog_test_module_invalid')
                 if test in test_owners:
                     raise CatalogError('domain_catalog_test_partition_overlaps')
-                if owners.get(test) not in dependencies:
+                owner = owners.get(test) or next((prefixes[f] for f in ordered if test.startswith(f)), None)
+                if owner not in dependencies:
                     raise CatalogError('domain_catalog_test_owner_missing')
                 test_owners[test] = name
             suites[name] = Suite(dependencies, tests, row['platform'])
+        object.__setattr__(self, "schema_version", version)
+        object.__setattr__(self, "prefixes", MappingProxyType(prefixes))
+        object.__setattr__(self, "_ordered_prefixes", ordered)
         object.__setattr__(self, "test_roots", test_roots)
         object.__setattr__(self, "domains", MappingProxyType(domains))
         object.__setattr__(self, "suites", MappingProxyType(suites))
@@ -153,11 +192,48 @@ class DomainCatalog:
         object.__setattr__(self, "digest", _digest(self.to_data()))
 
     def to_data(self) -> dict:
-        return {'schema_version': 1, 'test_roots': list(self.test_roots),
-                'domains': {name: {'inputs': list(row.inputs), 'depends_on': list(row.depends_on)}
-                            for name, row in sorted(self.domains.items())},
+        def domain(row: Domain) -> dict:
+            data = {'inputs': list(row.inputs), 'depends_on': list(row.depends_on)}
+            if self.schema_version == 2:
+                data['input_prefixes'] = list(row.prefixes)
+            return data
+        return {'schema_version': self.schema_version, 'test_roots': list(self.test_roots),
+                'domains': {name: domain(row) for name, row in sorted(self.domains.items())},
                 'suites': {name: {'domains': list(row.domains), 'test_modules': list(row.test_modules),
                                   'platform': row.platform} for name, row in sorted(self.suites.items())}}
+
+    def owner_of(self, path: str) -> str | None:
+        """The exact owner, else the longest folder owner, else None (unknown)."""
+        owner = self.owners.get(path)
+        if owner is not None:
+            return owner
+        return next((self.prefixes[f] for f in self._ordered_prefixes if path.startswith(f)), None)
+
+    def expanded(self, tracked_paths: Iterable[str]) -> 'DomainCatalog':
+        """The same catalog with each folder replaced by the tracked files it owns.
+
+        Exact entries keep their owner; a tracked file under a folder joins the
+        domain of its longest folder. Untracked exact entries are kept (stale
+        rows stay visible to containment checks). The result has no prefixes.
+        """
+        if not self.prefixes:
+            return self
+        added: dict[str, set[str]] = {name: set() for name in self.domains}
+        for value in tracked_paths:
+            if not value or value in self.owners:
+                continue
+            owner = self.owner_of(value)
+            if owner is not None:
+                added[owner].add(_path(value))
+        data = self.to_data()
+        for name, row in data['domains'].items():
+            row['inputs'] = sorted(set(row['inputs']) | added[name])
+            row['input_prefixes'] = []
+        return DomainCatalog(data)
+
+    def _require_expanded(self, domains: Iterable[str]) -> None:
+        if any(self.domains[name].prefixes for name in domains):
+            raise CatalogError('domain_catalog_prefixes_unexpanded')
 
     def dependencies(self, names: Iterable[str]) -> set[str]:
         """Input closure, including the starting domains; cycles terminate."""
@@ -177,7 +253,7 @@ class DomainCatalog:
         changed, unknown = set(), set()
         for value in paths:
             path = _path(value)
-            owner = self.owners.get(path)
+            owner = self.owner_of(path)
             if owner is None:
                 unknown.add(path)
             else:
@@ -199,6 +275,7 @@ class DomainCatalog:
         except (KeyError, TypeError) as error:
             raise CatalogError('domain_catalog_suite_unknown') from error
         domains = self.dependencies(suite.domains)
+        self._require_expanded(domains)
         return tuple(sorted({path for name in domains for path in self.domains[name].inputs}))
 
     def assert_inventory(self, collected_modules: Iterable[str]) -> None:
@@ -227,7 +304,7 @@ class DomainCatalog:
         dynamic calls, data/configuration and fixtures, not just AST imports.
         """
         for consumer, consumed in observed_edges:
-            left, right = self.owners.get(_path(consumer)), self.owners.get(_path(consumed))
+            left, right = self.owner_of(_path(consumer)), self.owner_of(_path(consumed))
             if left is None or right is None or right not in self.dependencies([left]):
                 raise CatalogError('domain_catalog_undeclared_dependency')
 

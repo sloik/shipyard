@@ -326,7 +326,9 @@ def catalog_at(repo: Path, commit: str, config_rel: str) -> DomainCatalog | None
         return None
     config = merge_config_documents(load_config_documents(text))
     declared = 'domain_catalog_file' in (config.get('commands') or {})
-    config = resolve_catalog_configuration(config, lambda path: _git(repo, 'show', commit + ':' + path))
+    tracked = _git(repo, 'ls-tree', '-r', '--name-only', '-z', commit).rstrip('\0').split('\0')
+    config = resolve_catalog_configuration(config, lambda path: _git(repo, 'show', commit + ':' + path),
+                                           tracked_paths=[path for path in tracked if path])
     data = (config.get('commands') or {}).get('domain_catalog')
     if data is None and declared:
         raise CatalogError('domain_catalog_declared_but_unavailable')

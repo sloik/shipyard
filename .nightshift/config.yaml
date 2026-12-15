@@ -1,7 +1,7 @@
 # Optional bounded project rule files are disabled until declared.
 project_spec_rules: null
 schema_version: "3.5.0"
-kit_version: "3.29.0"
+kit_version: "3.29.1"
 
 project:
   name: "shipyard"

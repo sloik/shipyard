@@ -27,6 +27,12 @@
 >
 > **Rule:** Every change to canonical files MUST bump `kit_version` and add an entry here.
 
+## 3.29.1 (source cut: 2026-12-15)
+
+- SPEC-NS-KIT-367: a fleet release skips installs in linked git worktrees (another checkout of a repository; its owner integrates the kit when the branch merges). They are listed under `linked_worktrees` in the dry-run, checkpoint-plan and apply results and do not make the run "completed with skips". `--include-linked-worktrees` opts them in for one run.
+- BUG-NS-KIT-368: paths a project has already staged no longer hold its repository out of a release. The release commit is built in a private index from HEAD plus the release paths, so staged project work stays staged, uncommitted and byte-identical; after the commit only the release paths of the real index move to the new HEAD, and a refused commit leaves the real index untouched. A dirty project-owned configuration or migration path still skips the repository.
+- BUG-NS-KIT-366: the release no longer turns Nightshift's own main red. A schema 2 domain catalog may own whole folders (`input_prefixes`, exact entries win, the longest folder wins); the catalog loaders expand them into the tracked files they cover before any selection, identity or reuse check, so every consumer still sees one exact owner per file, and an unexpanded catalog refuses required inputs. Schema 1 catalogs are unchanged. Nightshift's catalog owns its install copies, specs, reports, metrics, handoffs and agent context by folder, so a self-install or a Done commit needs no catalog edit. No proof compares the bytes of what a source cut rewrites (`CHANGELOG.md`, `release-manifest.json`). Three tests that read release state now test what they meant to, and a typo in guides/run-3.md is fixed. Development payload; whole-kit release stays pending.
+
 ## 3.29.0 (source cut: 2026-12-13)
 
 - Release preflight (owner decision 2026-12-11): `CANONICAL_SUITE_TIMEOUT_S` is 18000 s (was 9000 s), so a healthy canonical suite run is at most 150 minutes (was 75). Healthy runs on the release Mac measured 3680-5575 s, so the last qualification's own duration record would have refused the apply; the new limit also clears the slowest run on record (7210 s, under load), so a busy Mac does not block a release. The headroom rule itself (the timeout must clear the last healthy run with as much room again) is unchanged.

@@ -712,13 +712,14 @@ def evaluate_config(ctx: ValidationContext) -> tuple[list[ConfigFinding], dict[s
             repository_root = Path(toplevel.stdout.strip())
     except OSError:
         pass
-    suite_config = resolve_catalog_configuration(config, lambda path: read_catalog_in_root(repository_root, path))
     try:
         tracked_result = subprocess.run(['git', 'ls-files', '-z'], cwd=repository_root,
             capture_output=True, text=True, check=False)
         tracked = tracked_result.stdout.rstrip('\0').split('\0') if tracked_result.returncode == 0 else []
     except OSError:
         tracked = []
+    suite_config = resolve_catalog_configuration(config, lambda path: read_catalog_in_root(repository_root, path),
+                                                 tracked_paths=tracked)
     for rule, message in configuration_warnings(suite_config, tracked):
         findings.append(ConfigFinding('commands.suites', 'warning', rule, 'project-maintainer', message))
 

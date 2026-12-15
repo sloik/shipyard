@@ -112,7 +112,7 @@ the run's `<branch>`/`<path>`.
 **Immediate launch-failure branch (before the heartbeat watchdog):** Rejected
 launch or harness/launch error before shared `heartbeat_state: worker-started`
 is `launch_failure`. Preserve timestamp, sanitized error, launch result and
-heartbeat state in parent progress/report; never wait20 minutes for watchdog.
+heartbeat state in parent progress/report; never wait 20 minutes for watchdog.
 
 Permit **exactly one** focused retry only for a retryable error needing no human
 input or unsafe action. Reuse spec/run ID/parent claim/isolation policy; narrow

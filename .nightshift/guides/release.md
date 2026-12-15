@@ -42,7 +42,7 @@ Requires: the canonical Nightshift repository checkout, `release.py`, `release_c
    `release-manifest.json`.
 2. At the authorized release cut, run `python3 canonical/release.py finalize-source-cut --date YYYY-MM-DD` with the approved ISO source-cut date, then regenerate the manifest from the current complete managed list.
    The heading becomes `(source cut: YYYY-MM-DD)` before sealing. The manifest binds this date and exact changelog bytes; delivery completion is attested only by the coordinator receipt/report. Development may remain `(unreleased)` for development validation and dry-run; apply requires finalized source-cut metadata before floor, suite or copies (`RELEASE.SOURCE_CUT: CHANGELOG.md`).
-   Existing release authorization covers finalization. No post-delivery rewrite occurs: repeated same-date finalization is read-only; changed completed same-version metadata requires the existing new-version whole-kit path. Historical3.25.1 stays unchanged.
+   Existing release authorization covers finalization. No post-delivery rewrite occurs: repeated same-date finalization is read-only; changed completed same-version metadata requires the existing new-version whole-kit path.
 3. Run manifest validation. Version/changelog/manifest parity, exact file
    coverage, hashes, executable modes, schema metadata and declared smoke checks
    must all pass. Apply is closed on any error.
@@ -124,8 +124,9 @@ refreshes it. `--refresh-commit-msg-hooks auto|force|never` (default `auto`) ove
 
 Review exact repository/install coverage. Divergence inside the exact manifest
 payload is expected and never needs provenance reconstruction: release replaces
-those files deterministically. An unrelated pre-staged path or dirty
-project-owned migration path skips that whole repository. Do not clean, stash,
+those files deterministically. A dirty project-owned migration path skips that
+repository; staged project work stays staged, uncommitted. Linked git worktrees
+are skipped (`--include-linked-worktrees` opts in). Do not clean, stash,
 overwrite, or stage project-owned work to make a repository eligible.
 
 Review the fleet validation table the dry-run prints (stderr; `fleet_validation` in the
@@ -145,9 +146,8 @@ workers and give each worker only:
 - the registered deterministic migration — `canonical/config_migrations.py`'s
   `MIGRATIONS` registry, keyed by target `schema_version`
   (`release_coordinator.default_migration_runner` is the reference caller: it
-  reads the install's `config.yaml`, applies `config_migrations.migrate()`, and
-  returns the result unmodified — a worker's transformation of `config.yaml`
-  must match that function's output exactly, never a freeform edit);
+  returns `config_migrations.migrate()` of the install's `config.yaml`
+  unmodified; a worker's output must match it exactly, never a freeform edit);
 - `config.yaml` plus the declared `.migrations/` output allowlist;
 - manifest fingerprint, relevant DevKB and migration validation commands.
 

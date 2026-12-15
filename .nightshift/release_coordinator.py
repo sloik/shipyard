@@ -1574,9 +1574,9 @@ def preflight_repository(
     })
     if protected_associations:
         errors.append("protected associated paths: " + ", ".join(protected_associations))
-    unrelated_staged = sorted(staged - plan.allowed_paths)
-    if unrelated_staged:
-        errors.append("unrelated pre-staged paths: " + ", ".join(unrelated_staged))
+    # BUG-NS-KIT-368: paths the project already staged no longer hold the
+    # repository. The release commit is built in a private index (see
+    # _commit_repository), so they are neither committed nor unstaged.
     # Manifest payload is canonical-owned and is replaced deterministically on
     # every release.  Only configuration/migration paths are project-owned.
     payload_paths = {
@@ -2226,6 +2226,42 @@ def commit_msg_hook_table(entries: list[dict]) -> str:
 def _commit_repository(
     plan: RepositoryPlan, manifest: dict
 ) -> tuple[str | None, list[str]]:
+    """BUG-NS-KIT-368: commit the release set from a private index.
+
+    The private index starts at HEAD and receives only the release paths, so
+    whatever the project has staged stays staged and out of the release commit.
+    After a successful commit only the release paths of the real index are
+    moved to the new HEAD; on failure the real index is left as it was.
+    """
+    located = _run(["git", "rev-parse", "--path-format=absolute", "--git-path", "index"], cwd=plan.root)
+    if located.returncode or not located.stdout.strip():
+        return None, [located.stderr.strip() or "git index path unavailable"]
+    private_index = Path(f"{located.stdout.strip()}.nightshift-release-{os.getpid()}")
+    previous = os.environ.get("GIT_INDEX_FILE")
+    os.environ["GIT_INDEX_FILE"] = str(private_index)
+    try:
+        has_head = _run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=plan.root).returncode == 0
+        seeded = _run(["git", "read-tree", "HEAD"] if has_head else ["git", "read-tree", "--empty"], cwd=plan.root)
+        if seeded.returncode:
+            return None, [seeded.stderr.strip() or "git read-tree failed"]
+        sha, errors = _commit_release_index(plan, manifest)
+    finally:
+        if previous is None:
+            os.environ.pop("GIT_INDEX_FILE", None)
+        else:
+            os.environ["GIT_INDEX_FILE"] = previous
+        private_index.unlink(missing_ok=True)
+    if sha is not None:
+        released = sorted(plan.allowed_paths | plan.untrack_paths)
+        synced = _run(["git", "reset", "-q", "HEAD", "--", *released], cwd=plan.root)
+        if synced.returncode:
+            errors = [*errors, synced.stderr.strip() or "real index sync after the release commit failed"]
+    return sha, errors
+
+
+def _commit_release_index(
+    plan: RepositoryPlan, manifest: dict
+) -> tuple[str | None, list[str]]:
     # Managed kit directories are historically gitignored in some projects.
     # Force-add is safe because every path comes from the release allowlist and
     # the staged set is mechanically rechecked before commit.
@@ -2259,13 +2295,10 @@ def _commit_repository(
         f"Nightshift-Verified-Installs: {len(plan.installs)}"
     )
     # BUG-NS-KIT-117: a pathspec commit snapshots the working tree, which would
-    # re-add the kept-on-disk registry. With an untrack in the set, commit the
-    # index instead; _verify_staged just proved it holds exactly the release set.
-    commit_args = (
-        ["git", "commit", "-m", message]
-        if plan.untrack_paths & staged
-        else ["git", "commit", "-m", message, "--", *sorted(staged)]
-    )
+    # re-add the kept-on-disk registry. BUG-NS-KIT-368: the index here is the
+    # private release index, and _verify_staged just proved it holds exactly
+    # the release set, so it is committed as it is.
+    commit_args = ["git", "commit", "-m", message]
     commit = _run(commit_args, cwd=plan.root)
     if commit.returncode:
         return None, [
@@ -3679,6 +3712,35 @@ def discover_installs(
     return installs, [str(r) for r in roots]
 
 
+def split_linked_worktrees(installs: Iterable[Path]) -> tuple[list[Path], list[dict]]:
+    """SPEC-NS-KIT-367: installs in linked git worktrees are not release targets.
+
+    A linked worktree (its git dir differs from the common dir) is another
+    checkout of a repository; its owner integrates the kit when the branch is
+    merged (owner decision 2026-12-13). Returns the installs to release and one
+    record per excluded install. An install outside git, or whose git dirs
+    cannot be read, stays a target: only a proven linked worktree is excluded.
+    """
+    kept: list[Path] = []
+    excluded: list[dict] = []
+    for install in installs:
+        probe = _run(
+            ["git", "rev-parse", "--path-format=absolute", "--show-toplevel",
+             "--git-dir", "--git-common-dir"],
+            cwd=Path(install),
+        )
+        lines = probe.stdout.splitlines()
+        if probe.returncode == 0 and len(lines) == 3:
+            top, git_dir, common = lines
+            if Path(git_dir).resolve() != Path(common).resolve():
+                excluded.append({"install": str(install), "worktree": top,
+                                 "common_git_dir": str(Path(common).resolve()),
+                                 "reason": "linked git worktree"})
+                continue
+        kept.append(install)
+    return kept, excluded
+
+
 def rehearse_candidate(
     canonical: Path, manifest: dict, installs: Iterable[Path], *, release_root: Path,
     canonical_suite_runner: SuiteRunner, protected_inputs: Iterable[Path] = (),
@@ -3762,6 +3824,11 @@ def main() -> int:
         "--include-opt-out",
         action="store_true",
         help="operator-authorized one-release override of committed_kit: opt_out",
+    )
+    parser.add_argument(
+        "--include-linked-worktrees",
+        action="store_true",
+        help="SPEC-NS-KIT-367: also release to installs in linked git worktrees (excluded by default)",
     )
     parser.add_argument(
         "--refresh-commit-msg-hooks",
@@ -3873,12 +3940,17 @@ def main() -> int:
     installs, scanned_roots = discover_installs(
         sync, args.root.resolve(), canonical, isolated=args.isolated_root
     )
+    linked_worktrees: list[dict] = []
+    if not args.include_linked_worktrees:
+        installs, linked_worktrees = split_linked_worktrees(installs)
     discovery = {"isolated": args.isolated_root, "roots": scanned_roots}
+    linked_record = {"included": args.include_linked_worktrees, "excluded": linked_worktrees}
     if args.checkpoint_plan:
         plan = checkpoint_plan(
             installs, manifest, include_opt_out=args.include_opt_out
         )
         plan["discovery"] = discovery
+        plan["linked_worktrees"] = linked_record
         if args.metrics_out:
             write_metrics(plan, args.metrics_out)
         print(json.dumps(plan, indent=2))
@@ -3905,11 +3977,13 @@ def main() -> int:
             'fleet_validation':[],'commit_msg_hooks':[],
             'readiness_summary':{'discovery_complete':True,'rows':[]}}
     result["discovery"] = discovery
+    result["linked_worktrees"] = linked_record
     result["rerun_command"] = (
         f"python3 {canonical / 'release_coordinator.py'}"
         f" --root {args.root.resolve()} --apply"
         + (" --isolated-root" if args.isolated_root else "")
         + (" --include-opt-out" if args.include_opt_out else "")
+        + (" --include-linked-worktrees" if args.include_linked_worktrees else "")
         + (" --migration-runner reference" if args.migration_runner == "reference" else "")
         + (
             f" --refresh-commit-msg-hooks {args.refresh_commit_msg_hooks}"
