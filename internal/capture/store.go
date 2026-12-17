@@ -336,6 +336,8 @@ type Store struct {
 	mu      sync.Mutex
 	pending map[string]pendingRequest // keyed by message_id
 
+	queue captureQueue // entries accepted by Enqueue, not yet stored
+
 	accessMu       sync.Mutex
 	accessWG       sync.WaitGroup
 	accessClosing  bool
@@ -360,6 +362,10 @@ type PerformanceStats struct {
 	LastPruneAt          string `json:"last_prune_at"`
 	LastPruneRowsDeleted int64  `json:"last_prune_rows_deleted"`
 	LastPruneError       string `json:"last_prune_error,omitempty"`
+	// CaptureQueued is the number of traffic entries waiting to be stored, and
+	// CaptureDropped the number never stored because the queue was full.
+	CaptureQueued  int64  `json:"capture_queued"`
+	CaptureDropped uint64 `json:"capture_dropped"`
 }
 
 type pendingRequest struct {
@@ -524,6 +530,7 @@ func (s *Store) PerformanceStats() (PerformanceStats, error) {
 		}
 	}
 	stats.JSONLTotalBytes = s.jsonlF.totalBytes()
+	stats.CaptureQueued, stats.CaptureDropped = s.captureQueueStats()
 	s.lastPruneMu.Lock()
 	lp := s.lastPrune
 	s.lastPruneMu.Unlock()
@@ -643,6 +650,7 @@ type QueryFilter struct {
 
 // QueryFiltered retrieves paginated traffic entries with extended filters.
 func (s *Store) QueryFiltered(f QueryFilter) (*TrafficPage, error) {
+	s.drainCaptures(captureReadDrainTimeout)
 	where := "WHERE 1=1"
 	args := []interface{}{}
 
@@ -738,6 +746,7 @@ func (s *Store) QueryFiltered(f QueryFilter) (*TrafficPage, error) {
 // Query retrieves paginated traffic entries, optionally filtered.
 // Deprecated: Use QueryFiltered for new code.
 func (s *Store) Query(page, pageSize int, serverFilter, methodFilter string) (*TrafficPage, error) {
+	s.drainCaptures(captureReadDrainTimeout)
 	where := "WHERE 1=1"
 	args := []interface{}{}
 
@@ -806,6 +815,7 @@ func (s *Store) Query(page, pageSize int, serverFilter, methodFilter string) (*T
 
 // GetByID retrieves a single traffic entry by ID, including its matched pair.
 func (s *Store) GetByID(id int64) (*TrafficEvent, *TrafficEvent, error) {
+	s.drainCaptures(captureReadDrainTimeout)
 	evt, err := s.scanOne(id)
 	if err != nil {
 		return nil, nil, err
@@ -898,6 +908,7 @@ func (s *Store) StartSession(name, server string) (int64, error) {
 
 // StopSession marks a session as complete and computes duration and size.
 func (s *Store) StopSession(id int64) error {
+	s.drainCaptures(captureReadDrainTimeout)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -931,6 +942,7 @@ func (s *Store) StopSession(id int64) error {
 
 // GetSession retrieves a single session by ID.
 func (s *Store) GetSession(id int64) (*Session, error) {
+	s.drainCaptures(captureReadDrainTimeout)
 	var sess Session
 	var stoppedAt sql.NullString
 	var durationMs sql.NullInt64
@@ -952,6 +964,7 @@ func (s *Store) GetSession(id int64) (*Session, error) {
 
 // ListSessions returns sessions, optionally filtered by server and status.
 func (s *Store) ListSessions(server, status string) ([]Session, error) {
+	s.drainCaptures(captureReadDrainTimeout)
 	where := "WHERE 1=1"
 	args := []interface{}{}
 
@@ -997,6 +1010,7 @@ func (s *Store) ListSessions(server, status string) ([]Session, error) {
 
 // DeleteSession removes a session and unlinks its traffic rows.
 func (s *Store) DeleteSession(id int64) error {
+	s.drainCaptures(captureReadDrainTimeout)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -1019,6 +1033,7 @@ func (s *Store) DeleteSession(id int64) error {
 
 // ExportSession builds a self-contained JSON cassette for a session.
 func (s *Store) ExportSession(id int64) (*SessionCassette, error) {
+	s.drainCaptures(captureReadDrainTimeout)
 	sess, err := s.GetSession(id)
 	if err != nil {
 		return nil, err
@@ -1410,6 +1425,7 @@ func profilingWhere(modifier, server string) (string, []interface{}) {
 // ProfilingSummary returns aggregate latency stats for a given time range and
 // optional server filter. It also computes deltas from the previous period.
 func (s *Store) ProfilingSummary(rangeStr, server string) (*ProfilingSummaryResult, error) {
+	s.drainCaptures(captureReadDrainTimeout)
 	modifier, err := parseRange(rangeStr)
 	if err != nil {
 		return nil, err
@@ -1483,6 +1499,7 @@ func (s *Store) ProfilingSummary(rangeStr, server string) (*ProfilingSummaryResu
 
 // ProfilingByTool returns per-tool latency stats grouped by method+server.
 func (s *Store) ProfilingByTool(rangeStr, server, sortBy, order string) ([]ToolProfile, error) {
+	s.drainCaptures(captureReadDrainTimeout)
 	modifier, err := parseRange(rangeStr)
 	if err != nil {
 		return nil, err
@@ -1615,6 +1632,7 @@ func (s *Store) Close() error {
 	s.accessClosing = true
 	s.accessMu.Unlock()
 	s.stopPruneLoop()
+	s.closeCaptureQueue()
 	drainErr := s.DrainAccessLog()
 	jsonlErr := s.jsonlF.Close()
 	dbErr := s.db.Close()

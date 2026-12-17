@@ -445,8 +445,10 @@ func (m *Manager) sendRequestRaw(ctx context.Context, serverName string, mp *man
 	ch := mp.responses.register(idStr)
 	defer mp.responses.cancel(idStr)
 
-	// Capture the outgoing request before waiting for the response so callers
-	// that inspect traffic after SendRequest returns see a correlated pair.
+	// Queue the outgoing request before the child can answer it: capture is
+	// FIFO, so the response always finds its request. Store reads drain the
+	// queue, so callers that inspect traffic after SendRequest returns still
+	// see a correlated pair.
 	mp.proxy.captureMessage(reqBytes, capture.DirectionClientToServer, time.Now())
 
 	// Write to child stdin
@@ -574,7 +576,7 @@ func (m *Manager) sendNotificationRaw(ctx context.Context, serverName string, mp
 		return fmt.Errorf("write to child: %w", err)
 	}
 
-	go mp.proxy.captureMessage(reqBytes, capture.DirectionClientToServer, time.Now())
+	mp.proxy.captureMessage(reqBytes, capture.DirectionClientToServer, time.Now())
 	return nil
 }
 

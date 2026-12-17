@@ -363,8 +363,7 @@ func (p *Proxy) pipeAndTap(ctx context.Context, src io.Reader, dst io.Writer, di
 		// Capture the message. Managed server→client messages were captured
 		// before the response tracker observed them.
 		if p.managed == nil || direction != capture.DirectionServerToClient {
-			ts := time.Now()
-			go p.captureMessage(raw, direction, ts)
+			p.captureMessage(raw, direction, time.Now())
 		}
 	}
 
@@ -387,7 +386,7 @@ func (p *Proxy) proxyClientInput(ctx context.Context, inputWriter *childInputWri
 			return err
 		}
 
-		go p.captureMessage(line, capture.DirectionClientToServer, time.Now())
+		p.captureMessage(line, capture.DirectionClientToServer, time.Now())
 	}
 
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
@@ -569,7 +568,8 @@ func restartBackoff(crashCount int) time.Duration {
 	return backoff
 }
 
-// captureMessage parses and stores a captured JSON-RPC message.
+// captureMessage parses a JSON-RPC message and queues it for storage. It never
+// waits for the store: a slow disk or database must not delay the traffic.
 func (p *Proxy) captureMessage(raw []byte, direction string, ts time.Time) {
 	var msg jsonRPCMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
@@ -612,35 +612,28 @@ func (p *Proxy) captureMessage(raw []byte, direction string, ts time.Time) {
 		IsResponse: isResponse,
 	}
 
-	// Store and correlate — tag with session ID if recording is active
-	var id int64
-	var latencyMs *int64
+	// Tag with the session that is recording now, not when the entry is stored.
+	var sessionID int64
 	if p.sessionIDFn != nil {
-		if sid := p.sessionIDFn(); sid > 0 {
-			id, latencyMs = p.store.InsertWithSession(entry, sid)
-		} else {
-			id, latencyMs = p.store.Insert(entry)
+		sessionID = p.sessionIDFn()
+	}
+
+	p.store.Enqueue(entry, sessionID, func(id int64, latencyMs *int64) {
+		evt := capture.TrafficEvent{
+			ID:         id,
+			Timestamp:  ts.UnixMilli(),
+			Direction:  direction,
+			ServerName: p.name,
+			// entry.Method: for a response the store fills in the request's method.
+			Method:    entry.Method,
+			MessageID: msgID,
+			Status:    status,
+			LatencyMs: latencyMs,
+			Payload:   entry.Payload,
+			// Lets live viewers update the already-rendered request row.
+			MatchedID: entry.MatchedID,
 		}
-	} else {
-		id, latencyMs = p.store.Insert(entry)
-	}
-
-	// Build the broadcast event
-	evt := capture.TrafficEvent{
-		ID:         id,
-		Timestamp:  ts.UnixMilli(),
-		Direction:  direction,
-		ServerName: p.name,
-		// entry.Method: for a response the store fills in the request's method.
-		Method:    entry.Method,
-		MessageID: msgID,
-		Status:    status,
-		LatencyMs: latencyMs,
-		Payload:   string(raw),
-		// Lets live viewers update the already-rendered request row.
-		MatchedID: entry.MatchedID,
-	}
-
-	data, _ := json.Marshal(evt)
-	p.hub.Broadcast(data)
+		data, _ := json.Marshal(evt)
+		p.hub.Broadcast(data)
+	})
 }
