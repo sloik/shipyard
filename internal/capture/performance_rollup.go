@@ -25,6 +25,52 @@ type PerformanceRollupSample struct {
 	AccessLogRows      int64
 }
 
+// PerformanceMetric aggregates durations of one kind.
+type PerformanceMetric struct {
+	Count   int64
+	TotalMs int64
+	MaxMs   int64
+}
+
+func (m *PerformanceMetric) add(durationMs int64) {
+	count, total, peak := metricParts(durationMs)
+	m.Count += count
+	m.TotalMs += total
+	m.MaxMs = max(m.MaxMs, peak)
+}
+
+// PerformanceRollupDelta aggregates the samples of one time bucket so that many
+// samples cost a single store write. Build it with Add, then pass it to
+// ApplyPerformanceRollup.
+type PerformanceRollupDelta struct {
+	BucketStart   time.Time
+	HTTP          PerformanceMetric
+	RPC           PerformanceMetric
+	Frontend      PerformanceMetric
+	ActiveDOMRows int64
+
+	// Gauges: the latest value wins.
+	Goroutines         int64
+	HeapAllocBytes     int64
+	DBFileSizeBytes    int64
+	TrafficRows        int64
+	SchemaSnapshotRows int64
+	AccessLogRows      int64
+}
+
+// PerformanceBucketStart returns the start of the rollup bucket containing ts.
+func PerformanceBucketStart(ts time.Time) time.Time {
+	return ts.UTC().Truncate(PerformanceRollupBucket)
+}
+
+// Add merges a sample's durations and DOM row count. Gauges are set directly.
+func (d *PerformanceRollupDelta) Add(sample PerformanceRollupSample) {
+	d.HTTP.add(sample.HTTPDurationMs)
+	d.RPC.add(sample.RPCDurationMs)
+	d.Frontend.add(sample.FrontendDurationMs)
+	d.ActiveDOMRows = max(d.ActiveDOMRows, sample.ActiveDOMRows)
+}
+
 type PerformanceRollup struct {
 	BucketStart        time.Time `json:"bucket_start"`
 	BucketSeconds      int64     `json:"bucket_seconds"`
@@ -51,13 +97,23 @@ func (s *Store) UpsertPerformanceRollup(sample PerformanceRollupSample) error {
 	if sample.Timestamp.IsZero() {
 		sample.Timestamp = time.Now().UTC()
 	}
-	bucket := sample.Timestamp.UTC().Truncate(PerformanceRollupBucket)
-	bucketStr := bucket.Format(time.RFC3339Nano)
-	updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	delta := PerformanceRollupDelta{
+		BucketStart:        PerformanceBucketStart(sample.Timestamp),
+		Goroutines:         sample.Goroutines,
+		HeapAllocBytes:     sample.HeapAllocBytes,
+		DBFileSizeBytes:    sample.DBFileSizeBytes,
+		TrafficRows:        sample.TrafficRows,
+		SchemaSnapshotRows: sample.SchemaSnapshotRows,
+		AccessLogRows:      sample.AccessLogRows,
+	}
+	delta.Add(sample)
+	return s.ApplyPerformanceRollup(delta)
+}
 
-	httpCount, httpTotal, httpMax := metricParts(sample.HTTPDurationMs)
-	rpcCount, rpcTotal, rpcMax := metricParts(sample.RPCDurationMs)
-	frontendCount, frontendTotal, frontendMax := metricParts(sample.FrontendDurationMs)
+// ApplyPerformanceRollup merges a delta into its stored bucket.
+func (s *Store) ApplyPerformanceRollup(d PerformanceRollupDelta) error {
+	bucketStr := d.BucketStart.UTC().Format(time.RFC3339Nano)
+	updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -91,11 +147,11 @@ func (s *Store) UpsertPerformanceRollup(sample PerformanceRollupSample) error {
 			access_log_rows = excluded.access_log_rows,
 			updated_at = excluded.updated_at
 	`, bucketStr, int64(PerformanceRollupBucket/time.Second),
-		httpCount, httpTotal, httpMax,
-		rpcCount, rpcTotal, rpcMax,
-		frontendCount, frontendTotal, frontendMax,
-		sample.ActiveDOMRows, sample.Goroutines, sample.HeapAllocBytes,
-		sample.DBFileSizeBytes, sample.TrafficRows, sample.SchemaSnapshotRows, sample.AccessLogRows,
+		d.HTTP.Count, d.HTTP.TotalMs, d.HTTP.MaxMs,
+		d.RPC.Count, d.RPC.TotalMs, d.RPC.MaxMs,
+		d.Frontend.Count, d.Frontend.TotalMs, d.Frontend.MaxMs,
+		d.ActiveDOMRows, d.Goroutines, d.HeapAllocBytes,
+		d.DBFileSizeBytes, d.TrafficRows, d.SchemaSnapshotRows, d.AccessLogRows,
 		updatedAt)
 	if err != nil {
 		return fmt.Errorf("upsert performance rollup: %w", err)

@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"math"
 	"net"
 	"net/http"
 	"os"
@@ -161,6 +160,8 @@ var shipyardTools = []shipyardManagementTool{
 
 // Server is the HTTP + WebSocket server for the web dashboard.
 type Server struct {
+	rollups rollupBuffer // performance samples not yet stored
+
 	port          int
 	store         *capture.Store
 	hub           *Hub
@@ -503,29 +504,6 @@ func (s *Server) currentRuntimePerformance() (runtimePerformanceResponse, error)
 	}, nil
 }
 
-func (s *Server) recordPerformanceRollup(sample capture.PerformanceRollupSample) {
-	if s.store == nil {
-		return
-	}
-	current, err := s.currentRuntimePerformance()
-	if err != nil {
-		return
-	}
-	sample.Goroutines = int64(current.Goroutines)
-	// Clamp instead of wrapping: heap size is uint64, the rollup column int64.
-	sample.HeapAllocBytes = math.MaxInt64
-	if heap := current.Memory.HeapAllocBytes; heap <= math.MaxInt64 {
-		sample.HeapAllocBytes = int64(heap)
-	}
-	sample.DBFileSizeBytes = current.Store.DBFileSizeBytes
-	sample.TrafficRows = current.Store.TrafficRows
-	sample.SchemaSnapshotRows = current.Store.SchemaSnapshotRows
-	sample.AccessLogRows = current.Store.AccessLogRows
-	if err := s.store.UpsertPerformanceRollup(sample); err != nil {
-		slog.Debug("performance rollup skipped", "error", err)
-	}
-}
-
 func (s *Server) handlePerformanceHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
@@ -578,6 +556,9 @@ func (s *Server) handlePerformanceHistory(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.recordLatestRPCRollup()
+	if err := s.flushPerformanceRollups(); err != nil {
+		slog.Debug("performance rollup skipped", "error", err)
+	}
 	window := r.URL.Query().Get("window")
 	if window == "" {
 		window = r.URL.Query().Get("range")
@@ -649,6 +630,9 @@ func (s *Server) handlePerformanceDebugBundle(w http.ResponseWriter, r *http.Req
 		return
 	}
 	s.recordLatestRPCRollup()
+	if err := s.flushPerformanceRollups(); err != nil {
+		slog.Debug("performance rollup skipped", "error", err)
+	}
 	current, err := s.currentRuntimePerformance()
 	if err != nil {
 		http.Error(w, "runtime stats unavailable", http.StatusInternalServerError)

@@ -10,5 +10,8 @@
 - launchd log rotation: repo-owned `scripts/rotate-launchd-logs.sh` (10 MB, keep 3, copy-truncate) plus `scripts/launchd/` plist template and installer for `com.argo.shipyard.logcap` (SPEC-SHIPYD-001 R6).
 - `/api/performance/runtime` store stats now include `jsonl_total_bytes`, `last_prune_at` and `last_prune_rows_deleted`.
 
+### Fixed
+- A slow or locked capture database no longer delays tool calls or HTTP responses. Traffic entries are stored by one bounded background writer (10,000 entries, 64 MiB; overflow is dropped and counted), and performance samples are merged in memory and written every 5 seconds. `/api/performance/runtime` store stats now include `capture_queued` and `capture_dropped`.
+
 ### Tests
 - `cmd/shipyard` tests now run with an isolated home directory so they can never open the real Shipyard data directory.
