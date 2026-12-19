@@ -28,8 +28,10 @@ type Manager struct {
 }
 
 type managedProxy struct {
-	proxy            *Proxy
-	inputWriter      *childInputWriter
+	proxy *Proxy
+	// inputWriter is attached by Proxy.Run while requests may already be in
+	// flight, so it is read and written atomically.
+	inputWriter      atomic.Pointer[childInputWriter]
 	responses        *responseTracker
 	status           string             // "online", "crashed", "stopped", "restarting"
 	command          string             // the command string for display
@@ -497,10 +499,11 @@ func (m *Manager) sendRequestRawWithID(ctx context.Context, serverName string, m
 	mp.proxy.captureMessage(reqBytes, capture.DirectionClientToServer, time.Now())
 
 	// Write to child stdin
-	if mp.inputWriter == nil {
+	w := mp.writer()
+	if w == nil {
 		return nil, fmt.Errorf("server %q has no input writer attached", serverName)
 	}
-	if err := mp.inputWriter.writeLine(ctx, reqBytes); err != nil {
+	if err := w.writeLine(ctx, reqBytes); err != nil {
 		return nil, fmt.Errorf("write to child: %w", err)
 	}
 
@@ -614,10 +617,11 @@ func (m *Manager) sendNotificationRaw(ctx context.Context, serverName string, mp
 	if err != nil {
 		return fmt.Errorf("marshal notification: %w", err)
 	}
-	if mp.inputWriter == nil {
+	w := mp.writer()
+	if w == nil {
 		return fmt.Errorf("server %q has no input writer attached", serverName)
 	}
-	if err := mp.inputWriter.writeLine(ctx, reqBytes); err != nil {
+	if err := w.writeLine(ctx, reqBytes); err != nil {
 		return fmt.Errorf("write to child: %w", err)
 	}
 
@@ -641,8 +645,11 @@ func (m *Manager) updateToolCountFromResponse(serverName string, raw json.RawMes
 // SetInputWriter sets the child input writer for a managed proxy.
 // Called from the proxy's Run method.
 func (mp *managedProxy) SetInputWriter(w *childInputWriter) {
-	mp.inputWriter = w
+	mp.inputWriter.Store(w)
 }
+
+// writer returns the attached child input writer, or nil before Run attaches one.
+func (mp *managedProxy) writer() *childInputWriter { return mp.inputWriter.Load() }
 
 // HandleChildOutput should be called for every line read from the child's stdout.
 // It checks if the line is a response to a pending request.

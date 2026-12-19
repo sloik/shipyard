@@ -75,14 +75,14 @@ func (w *toolListFakeWriter) Close() error { return nil }
 func registerFakeSchemaServer(m *Manager, name string, store *capture.Store, toolsFn func() []capture.ToolSchema) {
 	inputWriter := newChildInputWriter()
 	mp := &managedProxy{
-		proxy:       &Proxy{name: name, store: store, hub: web.NewHub()},
-		inputWriter: inputWriter,
-		responses:   newResponseTracker(),
-		status:      "online",
-		command:     "fake",
-		startedAt:   time.Now(),
-		initReady:   true,
+		proxy:     &Proxy{name: name, store: store, hub: web.NewHub()},
+		responses: newResponseTracker(),
+		status:    "online",
+		command:   "fake",
+		startedAt: time.Now(),
+		initReady: true,
 	}
+	mp.SetInputWriter(inputWriter)
 	m.mu.Lock()
 	m.proxies[name] = mp
 	m.mu.Unlock()

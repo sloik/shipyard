@@ -281,7 +281,7 @@ func TestRun_ManagedCleanExitReturnsNil(t *testing.T) {
 	}
 	p.runChildFn = func(ctx context.Context, inputWriter *childInputWriter) error {
 		calls.Add(1)
-		if mp.inputWriter != inputWriter {
+		if mp.writer() != inputWriter {
 			t.Fatal("managed proxy did not receive shared input writer")
 		}
 		close(runStarted)
