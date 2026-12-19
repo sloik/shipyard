@@ -464,8 +464,12 @@ func compareText(res performance.CompareResult) string {
 		p.Current.Calls, p.Current.P95Ms, p.Baseline.Calls, p.Baseline.P95Ms,
 		p.PeakHeapBytes/(1<<20), p.BaselinePeakHeapBytes/(1<<20))
 	for _, t := range res.Tools {
+		name := t.Tool
+		if name == "" {
+			name = t.Method
+		}
 		fmt.Fprintf(&b, "\n- %s: %s %s: p95 %.1f ms vs %.1f ms, errors %.1f%% vs %.1f%%, %d vs %d calls",
-			t.Verdict, t.Server, t.Tool, t.Current.P95Ms, t.Baseline.P95Ms,
+			t.Verdict, t.Server, name, t.Current.P95Ms, t.Baseline.P95Ms,
 			t.Current.ErrorRate*100, t.Baseline.ErrorRate*100, t.Current.Calls, t.Baseline.Calls)
 	}
 	return b.String()

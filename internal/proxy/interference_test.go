@@ -142,6 +142,9 @@ func TestObservabilityDoesNotInterfereWithToolCalls(t *testing.T) {
 		"/api/performance/tools?window=24h&sort=p95",
 		"/api/performance/events?limit=500",
 		"/api/performance/alerts",
+		"/api/performance/compare?baseline_days=88&limit=200",
+		"/api/performance/tools?window=90d&sort=p95",
+		"/api/performance/series?metric=calls_per_s&window=90d",
 	}
 	for w := 0; w < 4; w++ {
 		wg.Add(1)
@@ -253,6 +256,8 @@ func mcpPerformanceToolCalls() []mcpCall {
 		{"performance_alerts", `{"limit":200}`},
 		{"tool_stats", `{"window":"24h","sort":"p95","limit":200}`},
 		{"events_query", `{"limit":500}`},
+		{"performance_compare", `{"baseline_days":88,"limit":200}`},
+		{"tool_stats", `{"window":"90d","sort":"p95","limit":200}`},
 	}
 }
 

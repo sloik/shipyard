@@ -151,11 +151,17 @@ func TestMonitor_HistorySurvivesRestart(t *testing.T) {
 }
 
 // seriesTotal turns per-second rates back into a count.
+// seriesTotal turns a rate series back into a count: each point covers its
+// step, the last one only the part that has passed.
 func seriesTotal(r SeriesResult) float64 {
 	var total float64
-	for _, p := range r.Points {
+	for i, p := range r.Points {
 		if p.V != nil {
-			total += *p.V * float64(r.StepSeconds)
+			covered := r.StepSeconds
+			if i == len(r.Points)-1 {
+				covered = r.LastSeconds
+			}
+			total += *p.V * float64(covered)
 		}
 	}
 	return total

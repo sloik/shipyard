@@ -292,6 +292,41 @@ func TestMCPPerformanceToolsGoThroughTokenScopes(t *testing.T) {
 	if errObj == nil || errObj["code"] != float64(-32001) {
 		t.Fatalf("out-of-scope call was not refused with -32001: %v", denied)
 	}
+
+	// Every performance tool goes through the same scope check.
+	args := map[string]string{"performance_metrics": `{"metric":"calls_per_s"}`}
+	for _, name := range performanceToolNames {
+		scoped, _, err := authStore.GenerateToken("only-"+name, 0, []string{"shipyard:" + name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := args[name]
+		if a == "" {
+			a = `{}`
+		}
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shipyard__` + name + `","arguments":` + a + `}}`
+		for _, tc := range []struct {
+			token   string
+			allowed bool
+		}{{scoped, true}, {other, false}} {
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			var resp map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("%s: decode %q: %v", name, w.Body.String(), err)
+			}
+			errObj, _ := resp["error"].(map[string]any)
+			if tc.allowed && (errObj != nil || resp["result"] == nil) {
+				t.Fatalf("%s with its own scope: %v", name, resp)
+			}
+			if !tc.allowed && (errObj == nil || errObj["code"] != float64(-32001)) {
+				t.Fatalf("%s without its scope was not refused with -32001: %v", name, resp)
+			}
+		}
+	}
 }
 
 func TestMCPPerformanceCompare(t *testing.T) {
@@ -325,5 +360,11 @@ func TestMCPPerformanceCompare(t *testing.T) {
 	callSelf(t, srv, "performance_metrics", `{"metric":"heap_bytes","window":"90d"}`, &series)
 	if len(series.Points) != 90 {
 		t.Fatalf("90d heap series has %d points", len(series.Points))
+	}
+	srv.Monitor().RecordCall(performance.CallEvent{Server: "alpha", Method: "tools/list", Duration: time.Millisecond})
+	srv.Monitor().Tick(time.Now())
+	call = callSelf(t, srv, "performance_compare", `{"min_calls":1}`, nil)
+	if text := call["content"].([]map[string]string)[0]["text"]; !strings.Contains(text, "alpha tools/list") {
+		t.Fatalf("a method without a tool should be named by its method: %q", text)
 	}
 }

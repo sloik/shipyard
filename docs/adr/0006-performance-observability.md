@@ -170,8 +170,15 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
     - *Cost:* a day slot holds a 44-bucket histogram (about 400 B). Worst case 512 tools + 128
       servers × 90 days ≈ 23 MB if every key had calls on every day; typical use is far less, as
       slots are allocated only for days with calls. Storage: one row per key per day.
+    - *The current slot is a rate so far.* A per-second rate in the slot still in progress is
+      divided by the seconds that have passed, not the full step, so today never shows as a dip;
+      `last_seconds` in a series says how much of the last point has passed. Daily charts label
+      points with UTC dates, the tooltip marks today "(so far)", and rates under 0.01/s read per
+      hour. The "Calls" column compares the last 24 hours with the average baseline day.
     - *Known gap:* versions before this one saved no day rows, so daily history starts on the day
-      of the upgrade; that first day counts only calls made after it.
+      of the upgrade; that first day counts only calls made after it. The baseline leaves out the
+      day the last 24 hours start in, so verdicts need two to three days of history: until then
+      every tool shows `not_enough_data`.
 
 ## Consequences
 

@@ -51,6 +51,10 @@
   function fmtRate(n) {
     if (!isNum(n)) return DASH;
     if (n === 0) return '0/s';
+    if (n < 0.01) { // quiet daily rates: per hour reads better than 0.00/s
+      var h = n * 3600;
+      return (h < 1 ? h.toFixed(2) : h.toFixed(1)) + '/h';
+    }
     if (n < 1) return n.toFixed(2) + '/s';
     if (n < 100) return n.toFixed(1) + '/s';
     return Math.round(n) + '/s';
@@ -84,6 +88,15 @@
   }
 
   var ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  // timeLabel names a point: a UTC date for daily steps (day slots are UTC
+  // days), otherwise the local clock time.
+  var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  function timeLabel(t, step, withSeconds) {
+    var d = new Date(t * 1000);
+    if (step >= 86400) return MONTHS[d.getUTCMonth()] + ' ' + d.getUTCDate();
+    return clock(d, withSeconds);
+  }
+
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return ESC[c]; });
   }
@@ -184,8 +197,8 @@
       svg += '<text class="pv-axis-label" x="' + (g.x0 - 6) + '" y="' + (y + 3) + '" text-anchor="end">' + esc(format(g.maxV * f)) + '</text>';
     });
     if (isFinite(g.t0)) {
-      svg += '<text class="pv-axis-label" x="' + g.x0 + '" y="' + (CHART_H - 6) + '" text-anchor="start">' + clock(new Date(g.t0 * 1000)) + '</text>';
-      svg += '<text class="pv-axis-label" x="' + g.x1 + '" y="' + (CHART_H - 6) + '" text-anchor="end">' + clock(new Date(g.t1 * 1000)) + '</text>';
+      svg += '<text class="pv-axis-label" x="' + g.x0 + '" y="' + (CHART_H - 6) + '" text-anchor="start">' + esc(timeLabel(g.t0, opts.step)) + '</text>';
+      svg += '<text class="pv-axis-label" x="' + g.x1 + '" y="' + (CHART_H - 6) + '" text-anchor="end">' + esc(timeLabel(g.t1, opts.step)) + '</text>';
     }
     series.forEach(function (s) {
       var d = linePath((s.points || []).map(function (p) {
@@ -255,7 +268,8 @@
     var tools = res.tools || [];
     if (!tools.length) return out + '<p class="pv-empty">No tool calls in the last 24 hours or the days before</p>';
     out += '<table class="pv-table"><thead><tr><th>Change</th><th>Tool</th><th class="num">p95 now</th>' +
-      '<th class="num">p95 before</th><th class="num">Errors now</th><th class="num">Errors before</th><th class="num">Calls</th></tr></thead><tbody>';
+      '<th class="num">p95 before</th><th class="num">Errors now</th><th class="num">Errors before</th>' +
+      '<th class="num" title="Last 24 hours / average day before">Calls 24 h / day before</th></tr></thead><tbody>';
     tools.forEach(function (t) {
       var v = VERDICTS[t.verdict] || ['badge-neutral', t.verdict];
       var c = t.current || {}, b = t.baseline || {};
@@ -265,7 +279,7 @@
         '<td><span class="pv-muted">' + esc(t.server) + '</span> ' + esc(t.tool || t.method) + '</td>' +
         '<td class="num">' + esc(fmtMs(c.p95_ms)) + '</td><td class="num">' + before(fmtMs(b.p95_ms)) + '</td>' +
         '<td class="num">' + esc(fmtPct(c.error_rate)) + '</td><td class="num">' + before(fmtPct(b.error_rate)) + '</td>' +
-        '<td class="num">' + esc(fmtCount(c.calls)) + ' / ' + esc(fmtCount(b.calls)) + '</td></tr>';
+        '<td class="num">' + esc(fmtCount(c.calls)) + ' / ' + (b.calls ? esc(fmtCount(Math.round(b.calls / days))) : '—') + '</td></tr>';
     });
     return out + '</tbody></table>';
   }
@@ -397,7 +411,8 @@
   }
 
   function chartData(c) {
-    return { title: c.title, format: c.format, series: c.series.map(function (s) {
+    var first = state.series[c.series[0].metric];
+    return { title: c.title, format: c.format, step: first ? first.step_seconds : 0, series: c.series.map(function (s) {
       var res = state.series[s.metric];
       return { label: s.label, cls: s.cls, points: res ? res.points : [] };
     }) };
@@ -424,7 +439,8 @@
         return '<div><span class="pv-swatch ' + esc(s.cls) + '"></span>' + esc(s.label) + ' <strong>' +
           esc(p && isNum(p.v) ? chart.format(p.v) : 'no data') + '</strong></div>';
       }).join('');
-      tip.innerHTML = '<div class="pv-muted">' + clock(new Date(pts[i].t * 1000), true) + '</div>' + rows;
+      var partial = data.step >= 86400 && i === pts.length - 1 ? ' (so far)' : '';
+      tip.innerHTML = '<div class="pv-muted">' + esc(timeLabel(pts[i].t, data.step, true) + partial) + '</div>' + rows;
       tip.hidden = false;
       var left = px / CHART_W * rect.width;
       tip.style.left = Math.min(left + 12, rect.width - tip.offsetWidth - 4) + 'px';
@@ -719,7 +735,7 @@
       fmtBytes: fmtBytes, fmtMs: fmtMs, fmtPct: fmtPct, fmtRate: fmtRate, fmtDuration: fmtDuration,
       esc: esc, toolsTableHTML: toolsTableHTML, alertsStripHTML: alertsStripHTML,
       alertHistoryHTML: alertHistoryHTML, tileTone: tileTone, metricsToFetch: metricsToFetch,
-      compareHTML: compareHTML
+      compareHTML: compareHTML, timeLabel: timeLabel
     }
   };
 })(window);

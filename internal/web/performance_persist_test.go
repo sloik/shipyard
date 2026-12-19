@@ -188,7 +188,7 @@ func TestPerformanceRestoreRetriesAndDoesNotSaveAfterLoadError(t *testing.T) {
 			b.Monitor().Tick(now.Add(2 * time.Minute))
 			b.Monitor().Tick(now.Add(4 * time.Minute))
 			if err := b.flushPerformanceRollups(); err != nil {
-				t.Fatal(err)
+				t.Error(err) // runs on the restore's goroutine: no t.Fatal here
 			}
 			return capture.PerformanceSeriesBatch{}, "", errors.New("database is locked")
 		}

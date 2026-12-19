@@ -100,7 +100,7 @@ decision 8.
 
 - the capture database is locked,
 - four dashboard clients poll every performance endpoint,
-- an MCP client runs the five performance query tools, including `events_query` with payloads
+- an MCP client runs the six performance query tools, including `events_query` with payloads
   (which reads the stalled store, with its timeout),
 - a WebSocket client never reads,
 - the monitor publishes every 5 ms instead of every second.

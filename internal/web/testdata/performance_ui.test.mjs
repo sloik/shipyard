@@ -96,6 +96,8 @@ test('formatters', () => {
   assert.equal(T.fmtPct(0.0123), '1.2%');
   assert.equal(T.fmtPct(0.5), '50%');
   assert.equal(T.fmtRate(0.04), '0.04/s');
+  assert.equal(T.fmtRate(0.0015), '5.4/h', 'quiet daily rates read per hour, not 0.00/s');
+  assert.equal(T.fmtRate(0.00002), '0.07/h');
   assert.equal(T.fmtRate(12.34), '12.3/s');
   assert.equal(T.fmtRate(1234.5), '1235/s');
   assert.equal(T.fmtDuration(59), '59s');
@@ -159,6 +161,7 @@ test('compareHTML puts a labelled verdict on every tool, problems as status badg
   assert.match(html, /Not enough data/);
   assert.ok(!html.includes('<b>x</b>'), 'tool names are escaped');
   assert.match(html, /previous 7 days/);
+  assert.match(html, />50 \/ 43</, 'calls: last 24 h against the average day (300 / 7)');
   assert.match(T.compareHTML({ tools: [], process: {}, baseline_days: 7 }), /No tool calls/);
   assert.equal(T.compareHTML(null), '');
 });
@@ -174,4 +177,15 @@ test('compareHTML shows a missing baseline as missing, not as zero', () => {
   assert.ok(!/was 0/.test(html), 'no "was 0 ms" for days without data');
   assert.match(html, /No data from the previous 7 days yet/);
   assert.match(html, /<td class="num">—<\/td>/, 'p95 and errors before show a dash');
+});
+
+test('daily charts label their axis and tooltip with dates, not clock times', () => {
+  const day = Date.UTC(2026, 11, 12) / 1000;
+  const points = [0, 1, 2, 3, 4, 5, 6].map((i) => ({ t: day + i * 86400, v: i }));
+  const svg = T.chartSVG({ title: 'Calls', series: [{ label: 'calls', cls: 'pv-s1', points }], step: 86400 });
+  assert.match(svg, />Dec 12</);
+  assert.match(svg, />Dec 18</);
+  assert.ok(!/>\d\d:\d\d</.test(svg), 'no HH:MM labels on a daily chart');
+  assert.equal(T.timeLabel(day + 6 * 86400, 86400, true), 'Dec 18');
+  assert.match(T.timeLabel(day + 3600, 60, false), /^\d\d:\d\d$/);
 });

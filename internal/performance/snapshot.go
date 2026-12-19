@@ -191,12 +191,15 @@ type SeriesPoint struct {
 }
 
 type SeriesResult struct {
-	Metric      string        `json:"metric"`
-	Unit        string        `json:"unit"`
-	Server      string        `json:"server,omitempty"`
-	Tool        string        `json:"tool,omitempty"`
-	Window      string        `json:"window"`
-	StepSeconds int64         `json:"step_seconds"`
+	Metric      string `json:"metric"`
+	Unit        string `json:"unit"`
+	Server      string `json:"server,omitempty"`
+	Tool        string `json:"tool,omitempty"`
+	Window      string `json:"window"`
+	StepSeconds int64  `json:"step_seconds"`
+	// LastSeconds is how much of the last point's step has passed; rates in
+	// that point are per second of this time (it is the current slot).
+	LastSeconds int64         `json:"last_seconds"`
 	Points      []SeriesPoint `json:"points"`
 }
 
@@ -378,6 +381,7 @@ func (s *Snapshot) Series(q SeriesQuery) (SeriesResult, error) {
 		Window: window, StepSeconds: step, Points: make([]SeriesPoint, 0, n)}
 	last := s.sec - mod(s.sec, step)
 	first := last - (n-1)*step
+	res.LastSeconds = s.sec - last + 1
 	if def.source == srcGauge {
 		res.Points = gaugePoints(gauges, def.gauge, first, n, step)
 		return res, nil
@@ -385,7 +389,8 @@ func (s *Snapshot) Series(q SeriesQuery) (SeriesResult, error) {
 	for t := first; t <= last; t += step {
 		c := sumCalls(calls, t, t+step-1)
 		p := SeriesPoint{T: t}
-		if v, ok := def.calls(&c, step); ok {
+		// The current slot is not over: a rate is per second of it so far.
+		if v, ok := def.calls(&c, min(step, s.sec-t+1)); ok {
 			p.V = &v
 		}
 		res.Points = append(res.Points, p)

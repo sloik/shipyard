@@ -209,3 +209,24 @@ func TestCompare_BaselineExcludesTheCurrentWindow(t *testing.T) {
 		t.Fatal("a baseline longer than the saved history should be refused")
 	}
 }
+
+// A rate for the slot that is still going is per second of the slot so far,
+// so today does not show as a dip on the daily charts.
+func TestSeries_CurrentSlotRateUsesElapsedTime(t *testing.T) {
+	m := monitorFrom(dayT0)
+	now := dayT0.Add(6 * time.Hour) // a quarter of the day
+	for i := 0; i < 216; i++ {
+		m.RecordCall(call("alpha", "search", time.Millisecond, i%2 == 0))
+	}
+	m.Tick(now)
+	r := mustSeries(t, m.Snapshot(), SeriesQuery{Metric: "calls_per_s", Window: "7d"})
+	last := r.Points[len(r.Points)-1]
+	elapsed := float64(6*3600 + 1)
+	if last.V == nil || *last.V < 216/elapsed*0.99 || *last.V > 216/elapsed*1.01 {
+		t.Fatalf("today's calls/s = %v, want 216 calls over %v s (%v)", last.V, elapsed, 216/elapsed)
+	}
+	e := mustSeries(t, m.Snapshot(), SeriesQuery{Metric: "errors_per_s", Window: "7d", Server: "alpha", Tool: "search"})
+	if v := e.Points[len(e.Points)-1].V; v == nil || *v < 108/elapsed*0.99 || *v > 108/elapsed*1.01 {
+		t.Fatalf("today's errors/s = %v, want %v", v, 108/elapsed)
+	}
+}
