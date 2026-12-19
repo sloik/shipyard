@@ -5209,6 +5209,28 @@
     };
   })();
 
+  // The once-a-second performance frame (ADR-006) goes to the Performance
+  // view and stops here: the base handler would show it as a traffic row.
+  (function patchWsForPerformance() {
+    var origCWS = connectWS;
+    connectWS = function() {
+      origCWS();
+      if (ws) {
+        var origMsg = ws.onmessage;
+        ws.onmessage = function(event) {
+          try {
+            var data = JSON.parse(event.data);
+            if (data.type === 'performance') {
+              if (window.ShipyardPerformance) window.ShipyardPerformance.onLive(data);
+              return;
+            }
+          } catch(e) {}
+          if (origMsg) origMsg(event);
+        };
+      }
+    };
+  })();
+
   /* ======================================================================
      Tokens View — SPEC-011
      ====================================================================== */
