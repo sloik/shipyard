@@ -88,6 +88,21 @@ This bridge:
 - lets multiple external clients connect through separate bridge processes while
   sharing one running Shipyard backend
 
+Shipyard also exposes its own tools, under the `shipyard__` prefix:
+
+| Tool | What it does |
+|---|---|
+| `status`, `list_servers`, `restart`, `stop` | Manage the child servers |
+| `performance_summary` | Health, call rate, error rate, p50/p95/p99 latency, memory, goroutines, GC pauses, capture queue and drops, active alerts |
+| `performance_metrics` | One metric's series over 15m, 1h or 24h, optionally for one server or tool |
+| `performance_alerts` | Active alerts, recent firing/resolved transitions and the alert rules |
+| `tool_stats` | Calls, errors and latency percentiles per server and tool, sorted and limited |
+| `events_query` | Recent calls, child status changes and alert transitions, paginated; payloads only with `include_payload` (cut to 4 KiB, following each tool's `log_level`) |
+
+The performance tools are read-only and answer from an in-memory snapshot, so they never slow
+down proxied calls. Token scopes and gateway policy apply to them as to the other `shipyard` tools.
+See `docs/performance.md`.
+
 Example registration shape:
 
 ```json
@@ -325,6 +340,12 @@ The dashboard communicates via a REST API, also available for scripting:
 | `GET`    | `/api/schema/unacknowledged-count`    | Count of unacked schema changes  |
 | `GET`    | `/api/profiling/summary`              | Latency profiling summary        |
 | `GET`    | `/api/profiling/tools`                | Per-tool latency stats           |
+| `GET`    | `/api/performance/summary`            | Performance health and KPIs      |
+| `GET`    | `/api/performance/series`             | One metric's time series         |
+| `GET`    | `/api/performance/tools`              | Per server/tool call stats       |
+| `GET`    | `/api/performance/events`             | Recent calls, status changes, alerts |
+| `GET`    | `/api/performance/alerts`             | Active alerts, history and rules |
+| `PUT`    | `/api/performance/alerts/rules`       | Change alert thresholds          |
 | `GET`    | `/ws`                                 | WebSocket for live updates       |
 
 ## Development

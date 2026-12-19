@@ -9,6 +9,7 @@
 - Alerts with defaults for p95 latency, error rate, heap, goroutines, capture drops, telemetry drops and restart storms. They move through pending, firing and resolved, and keep a history. Thresholds are in `/api/settings` (`performance_alerts`) and `PUT /api/performance/alerts/rules`.
 - New endpoints: `GET /api/performance/summary`, `/series`, `/tools`, `/events` and `/alerts`. A `performance` WebSocket message is sent once a second while a dashboard is connected.
 - The performance trends (1 h and 24 h windows), tool stats, alert history and alert thresholds survive a restart. The minute that just ended is saved once a minute by the 5-second background writer (new tables `performance_series`, `performance_alert_history`, `performance_settings`) and loaded in the background at startup. The 15-minute window at 1-second resolution still covers only the current run.
+- Shipyard MCP tools for performance queries: `performance_summary`, `performance_metrics`, `performance_alerts`, `tool_stats` and `events_query`. They are read-only, answer from the monitor's snapshot and are paginated and bounded. `events_query` returns payloads only with `include_payload=true`: at most 20 events, cut to 4 KiB, following each tool's `log_level`, with a 2-second limit on waiting for the capture store.
 - Non-interference gate: `TestObservabilityDoesNotInterfereWithToolCalls` checks that tool calls keep their latency while the store is stalled and the dashboard and MCP queries are under load.
 
 ### Changed

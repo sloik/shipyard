@@ -81,9 +81,14 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
     goroutines, capture drops, telemetry drops and restart storms. Default thresholds can be changed
     in settings. States are firing/resolved, with a bounded history.
 11. **Events are in memory and contain no payloads.** `events_query` reads a bounded in-memory ring of
-    call and lifecycle events. Payloads are fetched only with `include_payload=true`. They come from
-    the capture store with a bounded timeout, on the MCP caller's goroutine and never on the proxy
-    path, and they are capped in size and redacted.
+    call, lifecycle and alert events. Payloads are fetched only with `include_payload=true`, for at
+    most 20 events. They come from the capture store, never on the proxy path: one lookup runs at a
+    time (a second caller is told the payloads are unavailable), and the MCP caller waits at most
+    2 s, so a stalled store holds at most one goroutine. Payloads are cut to 4 KiB and follow each
+    tool's `log_level` like the access log: `status_only` and `none` return no payload, `args_only`
+    only the request. All five performance tools are read-only, take strict arguments (unknown
+    fields are errors) and go through the same token scope and gateway policy checks as the other
+    `shipyard` tools.
 
 ### Benchmarks
 

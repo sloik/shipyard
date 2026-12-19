@@ -77,13 +77,15 @@ decision 8.
 
 - the capture database is locked,
 - four dashboard clients poll every performance endpoint,
-- an MCP client calls Shipyard's own tools,
+- an MCP client runs the five performance query tools, including `events_query` with payloads
+  (which reads the stalled store, with its timeout),
 - a WebSocket client never reads,
 - the monitor publishes every 5 ms instead of every second.
 
 It fails if any call takes over a second, if the loaded p95 is above 10 × the idle p95 + 50 ms,
-or if goroutines are left behind. A typical run: idle p95 41 µs, loaded p95 75 µs, worst call
-2.8 ms, with about 20,000 dashboard and MCP requests during the measurement. Putting the
+or if goroutines are left behind. A typical run: idle p95 30–100 µs, loaded p95 50–180 µs,
+worst call under 1 ms, with 1,500–2,000 dashboard and MCP requests (600–850 of them MCP) during the
+quarter-second measurement. Putting the
 2026-12-17 bug back (capture waiting for the store on the request path) makes it fail.
 
 ### Found and fixed by these benchmarks

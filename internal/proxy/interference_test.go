@@ -158,19 +158,24 @@ func TestObservabilityDoesNotInterfereWithToolCalls(t *testing.T) {
 			}
 		}(w)
 	}
-	wg.Add(1)
-	go func() { // MCP clients
-		defer wg.Done()
-		tools := mcpPerformanceToolCalls()
-		for i := 0; loadCtx.Err() == nil; i++ {
-			c := tools[i%len(tools)]
-			if _, err := srv.DispatchSelf(loadCtx, c.name, json.RawMessage(c.args)); err != nil && loadCtx.Err() == nil {
-				t.Errorf("MCP %s: %v", c.name, err)
-				return
+	// Two MCP clients: one cycles through the snapshot queries, the other asks
+	// for payloads, which reads the stalled store and waits up to its timeout.
+	var mcpRequests atomic.Int64
+	for _, tools := range [][]mcpCall{mcpPerformanceToolCalls(), {mcpPayloadCall}} {
+		wg.Add(1)
+		go func(tools []mcpCall) {
+			defer wg.Done()
+			for i := 0; loadCtx.Err() == nil; i++ {
+				c := tools[i%len(tools)]
+				if _, err := srv.DispatchSelf(loadCtx, c.name, json.RawMessage(c.args)); err != nil && loadCtx.Err() == nil {
+					t.Errorf("MCP %s: %v", c.name, err)
+					return
+				}
+				requests.Add(1)
+				mcpRequests.Add(1)
 			}
-			requests.Add(1)
-		}
-	}()
+		}(tools)
+	}
 	wg.Add(1)
 	go func() { // publish far more often than the real 1 Hz
 		defer wg.Done()
@@ -186,12 +191,12 @@ func TestObservabilityDoesNotInterfereWithToolCalls(t *testing.T) {
 	wg.Wait()
 	release()
 
-	t.Logf("idle p50=%v p95=%v max=%v; loaded p50=%v p95=%v max=%v; %d dashboard/MCP requests",
+	t.Logf("idle p50=%v p95=%v max=%v; loaded p50=%v p95=%v max=%v; %d dashboard/MCP requests (%d MCP)",
 		idle[len(idle)/2], p95(idle), idle[len(idle)-1],
-		loaded[len(loaded)/2], p95(loaded), loaded[len(loaded)-1], requests.Load())
+		loaded[len(loaded)/2], p95(loaded), loaded[len(loaded)-1], requests.Load(), mcpRequests.Load())
 
-	if requests.Load() < 100 {
-		t.Fatalf("only %d dashboard/MCP requests ran; the load did not happen", requests.Load())
+	if requests.Load() < 100 || mcpRequests.Load() < 50 {
+		t.Fatalf("only %d dashboard/MCP requests (%d MCP) ran; the load did not happen", requests.Load(), mcpRequests.Load())
 	}
 	if worst := loaded[len(loaded)-1]; worst > time.Second {
 		t.Fatalf("a tool call took %v under observability load: something blocked it", worst)
@@ -220,5 +225,15 @@ type mcpCall struct{ name, args string }
 
 // mcpPerformanceToolCalls lists the MCP performance query tools with arguments.
 func mcpPerformanceToolCalls() []mcpCall {
-	return []mcpCall{{"status", `{}`}, {"list_servers", `{}`}}
+	return []mcpCall{
+		{"performance_summary", `{}`},
+		{"performance_metrics", `{"metric":"latency_p95_ms","window":"15m","step":1}`},
+		{"performance_metrics", `{"metric":"calls_per_s","server":"alpha","tool":"search","window":"24h"}`},
+		{"performance_alerts", `{"limit":200}`},
+		{"tool_stats", `{"window":"24h","sort":"p95","limit":200}`},
+		{"events_query", `{"limit":500}`},
+	}
 }
+
+// mcpPayloadCall reads payloads from the (stalled) capture store.
+var mcpPayloadCall = mcpCall{"events_query", `{"include_payload":true}`}

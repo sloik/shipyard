@@ -135,8 +135,10 @@ type shipyardManagementTool struct {
 	InputSchema json.RawMessage
 }
 
-// shipyardTools is the static catalog of Shipyard's built-in management tools.
-var shipyardTools = []shipyardManagementTool{
+// shipyardTools is the static catalog of Shipyard's built-in MCP tools: the
+// management tools below plus the read-only performance query tools
+// (performance_mcp.go).
+var shipyardTools = append([]shipyardManagementTool{
 	{
 		Name:        "status",
 		Description: "Get status of the running Shipyard instance and its managed servers",
@@ -157,7 +159,7 @@ var shipyardTools = []shipyardManagementTool{
 		Description: "Stop a named child server managed by Shipyard",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"name":{"type":"string","description":"Name of the server to stop"}},"required":["name"]}`),
 	},
-}
+}, performanceMCPTools...)
 
 // Server is the HTTP + WebSocket server for the web dashboard.
 type Server struct {
@@ -179,6 +181,7 @@ type Server struct {
 	monitor       *performance.Monitor // dashboard + MCP performance data (ADR-006)
 
 	alertRulesChanged atomic.Bool // set in this run; a late restore keeps them
+	payloadLookupBusy atomic.Bool // one events_query payload lookup at a time
 	buildInfo         DiagnosticBuildInfo
 	configPath        string
 	configShape       DiagnosticConfigShape
@@ -1494,6 +1497,9 @@ func (s *Server) dispatchShipyardTool(ctx context.Context, toolName string, argu
 		}, nil
 
 	default:
+		if isPerformanceTool(toolName) {
+			return s.dispatchPerformanceTool(ctx, toolName, arguments)
+		}
 		return nil, fmt.Errorf("unknown shipyard tool: %q", toolName)
 	}
 }
