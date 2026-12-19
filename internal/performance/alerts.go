@@ -121,7 +121,7 @@ func (m *Monitor) ruleValueLocked(r AlertRule, sec int64) (float64, bool) {
 	switch r.ID {
 	case "latency_p95", "error_rate":
 		c := sumLiveCalls(&st.calls1s, sec-59, sec)
-		if c.count == 0 || c.count < uint64(r.MinCalls) {
+		if c.count == 0 || (r.MinCalls > 0 && c.count < uint64(r.MinCalls)) {
 			return 0, false
 		}
 		if r.ID == "latency_p95" {

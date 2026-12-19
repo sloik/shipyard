@@ -193,7 +193,9 @@ func eventQueryFromValues(q url.Values) (performance.EventQuery, error) {
 	if err != nil {
 		return eq, err
 	}
-	eq.Cursor = uint64(max(cursor, 0))
+	if cursor > 0 {
+		eq.Cursor = uint64(cursor)
+	}
 	if eq.Since, err = timeParam(q, "since"); err != nil {
 		return eq, err
 	}

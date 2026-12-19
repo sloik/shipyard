@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 )
@@ -199,8 +200,18 @@ func decodeCalls(j *callStatsJSON) *callStats {
 	}
 	c := &callStats{count: j.N, errors: j.E, sumNs: j.S, maxNs: j.X}
 	for _, b := range j.H {
-		i := int(min(b[0], histBuckets-1))
-		c.hist[i] += uint32(b[1])
+		// Persisted rows are data, not trusted code: clamp instead of
+		// letting an out-of-range bucket or count wrap (gosec G115).
+		bucket, count := b[0], b[1]
+		i := histBuckets - 1
+		if bucket < histBuckets {
+			i = int(bucket)
+		}
+		if count > math.MaxUint32 || uint64(c.hist[i]) > math.MaxUint32-count {
+			c.hist[i] = math.MaxUint32
+		} else {
+			c.hist[i] += uint32(count)
+		}
 	}
 	return c
 }
