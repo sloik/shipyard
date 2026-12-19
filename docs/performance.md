@@ -53,22 +53,25 @@ are wide. The non-interference gate is a deterministic test that runs with `make
 | `RecorderSnapshot` | A reader copying that recorder's full ring. |
 | `MonitorRecordCall` | What a tool call pays to report itself to the performance monitor: one non-blocking channel send, from parallel callers. |
 | `MonitorTick` | The monitor goroutine's once-a-second work with 500 tracked keys: drain, sample `runtime/metrics`, evaluate alerts, publish a snapshot. |
-| `SnapshotQueries/*` | What a dashboard or MCP read costs: a 900-point series, a 24 h gauge series, tool stats over 500 keys, 500 events. |
+| `SnapshotQueries/*` | What a dashboard or MCP read costs: a 900-point series, a 24 h gauge series, tool stats over 500 keys, 500 events, and with 90 days of daily history for 500 keys: 90d tool stats, a 90d tool series and `performance_compare` over the longest baseline. |
 
 The stub child is `internal/teststubchild`, built by the benchmark. It answers every
 request at once, so the numbers show Shipyard's overhead, not a real tool's work.
 
-## Baseline (2026-12-19, Apple M1 Max, busy machine)
+## Baseline (re-recorded 2026-12-19, Apple M1 Max, load average about 30)
 
 | | median | per call |
 |---|---|---|
-| Stub child alone | 27 µs | 312 B, 2 allocs |
-| Through Shipyard, capture off | 43 µs | 1.6 KB, 31 allocs |
-| Through Shipyard, capture on | 50 µs (±125 %, noisy) | 4.5 KB, 70 allocs |
-| Through Shipyard, queue full | 40 µs | 2.9 KB, 44 allocs |
-| JSON-RPC parse | 0.65 µs | 120–232 B |
+| Stub child alone | 28 µs (±17 %) | 312 B, 2 allocs |
+| Through Shipyard, capture off | 35 µs (±12 %) | 1.6 KB, 31 allocs |
+| Through Shipyard, capture on | 38 µs (±25 %) | 4.2 KB, 65 allocs |
+| Through Shipyard, queue full | 41 µs (±36 %) | 2.9 KB, 44 allocs |
+| JSON-RPC parse | 0.6 µs | 120–232 B |
 
-**Shipyard adds about 15–25 µs per call**, most of it from two extra pipe hops and the
+The first baseline (same day, busier machine) had the child at 27 µs and Shipyard at 43 µs
+(capture off) and 50 µs (capture on, ±125 %); the re-run is the steadier one.
+
+**Shipyard adds about 8–15 µs per call**, most of it from two extra pipe hops and the
 goroutine handoff. Real MCP tools take milliseconds to seconds, so the proxy is well under
 1 % of a typical call. Capture adds no measurable latency to the caller: it only parses and
 queues, and SQLite writes happen on a background writer.
@@ -78,20 +81,26 @@ queues, and SQLite writes happen on a background writer.
 | | median | allocations |
 |---|---|---|
 | Recording one call (request path) | about 50 ns | 0 |
-| Monitor tick, once a second, 500 keys | about 25 µs | 29 |
-| Series, 900 points | about 65 µs | about 210 KB |
-| Tool stats, 500 keys | about 210 µs | 13 |
-| Events, 500 | about 45 µs | 10 |
+| Monitor tick, once a second, 500 keys | about 27 µs | 38 |
+| Series, 900 points | about 66 µs | about 210 KB |
+| Tool stats, 500 keys | about 170 µs | 13 |
+| Events, 500 | about 43 µs | 10 |
+| Tool stats over 90 days, 500 keys | about 2.4 ms | 13 |
+| Series of one tool over 90 days | about 10 µs | 181 |
+| Compare (last 24 h vs 88 days), 500 keys | about 2.5 ms | 13 |
 
-The monitor costs a tool call about 50 ns, against the 15–25 µs Shipyard already adds. Reads work
+The monitor costs a tool call about 50 ns, against the 8–15 µs Shipyard already adds. The 90-day
+reads are the slowest, a few milliseconds over 500 tools with every day full, and run on the
+caller's goroutine against the snapshot. Reads work
 on an immutable snapshot and never touch the request path.
 
 ### Saved history
 
 The monitor's 1 h and 24 h trends, tool stats, alert history and alert thresholds are saved once a
 minute by the 5-second background writer and loaded in the background at startup, so they survive a
-restart. The 15-minute window (1-second resolution) covers only the current run. See ADR-006
-decision 8.
+restart. The 15-minute window (1-second resolution) covers only the current run. One summary per
+UTC day is kept for 90 days (7d, 30d and 90d windows, "Up or down?"). See ADR-006 decisions 8
+and 21.
 
 ## Non-interference gate
 
@@ -101,14 +110,16 @@ decision 8.
 - the capture database is locked,
 - four dashboard clients poll every performance endpoint,
 - an MCP client runs the six performance query tools, including `events_query` with payloads
-  (which reads the stalled store, with its timeout),
+  (which reads the stalled store, with its timeout), `performance_compare` and 90-day queries,
 - a WebSocket client never reads,
 - the monitor publishes every 5 ms instead of every second.
 
 It fails if any call takes over a second, if the loaded p95 is above 10 × the idle p95 + 50 ms,
-or if goroutines are left behind. A typical run: idle p95 30–100 µs, loaded p95 50–180 µs,
+if goroutines are left behind, or if more than 32 goroutines above the start are alive at any
+moment of the load. A typical run on a quiet machine: idle p95 30–100 µs, loaded p95 50–180 µs,
 worst call under 1 ms, with 1,500–2,000 dashboard and MCP requests (600–850 of them MCP) during the
-quarter-second measurement. Putting the
+quarter-second measurement. On a busy machine (load average 30) with `-race`: idle p95
+0.3–0.8 ms, loaded p95 0.8–6 ms, peak 17 goroutines. Putting the
 2026-12-17 bug back (capture waiting for the store on the request path) makes it fail.
 
 ### Found and fixed by these benchmarks

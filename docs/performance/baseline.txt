@@ -2,95 +2,113 @@ goos: darwin
 goarch: arm64
 pkg: github.com/sloik/shipyard/internal/performance
 cpu: Apple M1 Max
-BenchmarkMonitorRecordCall-10    	21423645	        51.78 ns/op	       2 B/op	       0 allocs/op
-BenchmarkMonitorRecordCall-10    	22044960	        53.95 ns/op	       1 B/op	       0 allocs/op
-BenchmarkMonitorRecordCall-10    	22836535	        49.29 ns/op	       1 B/op	       0 allocs/op
-BenchmarkMonitorRecordCall-10    	20852641	        49.07 ns/op	       2 B/op	       0 allocs/op
-BenchmarkMonitorRecordCall-10    	39861591	        47.15 ns/op	       1 B/op	       0 allocs/op
-BenchmarkMonitorRecordCall-10    	20659792	        50.72 ns/op	       1 B/op	       0 allocs/op
-BenchmarkMonitorTick-10          	   37681	     30680 ns/op	   71936 B/op	      29 allocs/op
-BenchmarkMonitorTick-10          	   45343	     24290 ns/op	   71952 B/op	      29 allocs/op
-BenchmarkMonitorTick-10          	   51470	     25876 ns/op	   71939 B/op	      29 allocs/op
-BenchmarkMonitorTick-10          	   48672	     23598 ns/op	   71922 B/op	      29 allocs/op
-BenchmarkMonitorTick-10          	   54762	     22867 ns/op	   71913 B/op	      29 allocs/op
-BenchmarkMonitorTick-10          	   42000	     23951 ns/op	   71940 B/op	      29 allocs/op
-BenchmarkSnapshotQueries/series_15m_1s-10         	   18010	     63200 ns/op	  210784 B/op	    1801 allocs/op
-BenchmarkSnapshotQueries/series_15m_1s-10         	   20450	     63307 ns/op	  210784 B/op	    1801 allocs/op
-BenchmarkSnapshotQueries/series_15m_1s-10         	   18919	     65632 ns/op	  210784 B/op	    1801 allocs/op
-BenchmarkSnapshotQueries/series_15m_1s-10         	   17316	     61069 ns/op	  210784 B/op	    1801 allocs/op
-BenchmarkSnapshotQueries/series_15m_1s-10         	   18133	     65775 ns/op	  210784 B/op	    1801 allocs/op
-BenchmarkSnapshotQueries/series_15m_1s-10         	   18214	     68151 ns/op	  210784 B/op	    1801 allocs/op
-BenchmarkSnapshotQueries/series_24h_gauge-10      	  192612	      6145 ns/op	   12032 B/op	     290 allocs/op
-BenchmarkSnapshotQueries/series_24h_gauge-10      	  185076	      6371 ns/op	   12032 B/op	     290 allocs/op
-BenchmarkSnapshotQueries/series_24h_gauge-10      	  187562	      6516 ns/op	   12032 B/op	     290 allocs/op
-BenchmarkSnapshotQueries/series_24h_gauge-10      	  185193	      6240 ns/op	   12032 B/op	     290 allocs/op
-BenchmarkSnapshotQueries/series_24h_gauge-10      	  191550	      6452 ns/op	   12032 B/op	     290 allocs/op
-BenchmarkSnapshotQueries/series_24h_gauge-10      	  191384	      6379 ns/op	   12032 B/op	     290 allocs/op
-BenchmarkSnapshotQueries/tool_stats_500_keys-10   	    5986	    209472 ns/op	  162632 B/op	      13 allocs/op
-BenchmarkSnapshotQueries/tool_stats_500_keys-10   	    5871	    204408 ns/op	  162632 B/op	      13 allocs/op
-BenchmarkSnapshotQueries/tool_stats_500_keys-10   	    5961	    218838 ns/op	  162632 B/op	      13 allocs/op
-BenchmarkSnapshotQueries/tool_stats_500_keys-10   	    6141	    279023 ns/op	  162633 B/op	      13 allocs/op
-BenchmarkSnapshotQueries/tool_stats_500_keys-10   	    5727	    219293 ns/op	  162632 B/op	      13 allocs/op
-BenchmarkSnapshotQueries/tool_stats_500_keys-10   	    5698	    201459 ns/op	  162632 B/op	      13 allocs/op
-BenchmarkSnapshotQueries/events_500-10            	   29230	     44529 ns/op	  228720 B/op	      10 allocs/op
-BenchmarkSnapshotQueries/events_500-10            	   27286	     45699 ns/op	  228720 B/op	      10 allocs/op
-BenchmarkSnapshotQueries/events_500-10            	   26674	     43017 ns/op	  228720 B/op	      10 allocs/op
-BenchmarkSnapshotQueries/events_500-10            	   30897	     44971 ns/op	  228720 B/op	      10 allocs/op
-BenchmarkSnapshotQueries/events_500-10            	   26800	     45059 ns/op	  228720 B/op	      10 allocs/op
-BenchmarkSnapshotQueries/events_500-10            	   28248	     38321 ns/op	  228720 B/op	      10 allocs/op
-BenchmarkRecorderRecordRPC-10                     	10942489	       102.1 ns/op	       0 B/op	       0 allocs/op
-BenchmarkRecorderRecordRPC-10                     	11179329	       101.0 ns/op	       0 B/op	       0 allocs/op
-BenchmarkRecorderRecordRPC-10                     	11088099	       102.3 ns/op	       0 B/op	       0 allocs/op
-BenchmarkRecorderRecordRPC-10                     	11938852	       111.4 ns/op	       0 B/op	       0 allocs/op
-BenchmarkRecorderRecordRPC-10                     	11589830	       103.2 ns/op	       0 B/op	       0 allocs/op
-BenchmarkRecorderRecordRPC-10                     	11685854	       106.8 ns/op	       0 B/op	       0 allocs/op
-BenchmarkRecorderSnapshot-10                      	  246644	      4085 ns/op	   27264 B/op	       1 allocs/op
-BenchmarkRecorderSnapshot-10                      	  299020	      4334 ns/op	   27264 B/op	       1 allocs/op
-BenchmarkRecorderSnapshot-10                      	  300277	      6282 ns/op	   27264 B/op	       1 allocs/op
-BenchmarkRecorderSnapshot-10                      	  278385	      5338 ns/op	   27264 B/op	       1 allocs/op
-BenchmarkRecorderSnapshot-10                      	  267315	      5970 ns/op	   27264 B/op	       1 allocs/op
-BenchmarkRecorderSnapshot-10                      	  371331	      3263 ns/op	   27264 B/op	       1 allocs/op
+BenchmarkMonitorRecordCall-10    	20578130	        54.43 ns/op	       1 B/op	       0 allocs/op
+BenchmarkMonitorRecordCall-10    	24452700	        53.12 ns/op	       2 B/op	       0 allocs/op
+BenchmarkMonitorRecordCall-10    	22095547	        46.55 ns/op	       1 B/op	       0 allocs/op
+BenchmarkMonitorRecordCall-10    	21050353	        47.65 ns/op	       2 B/op	       0 allocs/op
+BenchmarkMonitorRecordCall-10    	26783446	        52.21 ns/op	       1 B/op	       0 allocs/op
+BenchmarkMonitorRecordCall-10    	21943609	        49.93 ns/op	       1 B/op	       0 allocs/op
+BenchmarkMonitorTick-10          	   43345	     25533 ns/op	   76807 B/op	      38 allocs/op
+BenchmarkMonitorTick-10          	   45511	     26650 ns/op	   76831 B/op	      38 allocs/op
+BenchmarkMonitorTick-10          	   43204	     26852 ns/op	   76808 B/op	      38 allocs/op
+BenchmarkMonitorTick-10          	   44616	     25686 ns/op	   76795 B/op	      38 allocs/op
+BenchmarkMonitorTick-10          	   46722	     27700 ns/op	   76819 B/op	      38 allocs/op
+BenchmarkMonitorTick-10          	   45295	     26572 ns/op	   76833 B/op	      38 allocs/op
+BenchmarkSnapshotQueries/series_15m_1s-10         	   16168	     66786 ns/op	  210785 B/op	    1801 allocs/op
+BenchmarkSnapshotQueries/series_15m_1s-10         	   17414	     68066 ns/op	  210785 B/op	    1801 allocs/op
+BenchmarkSnapshotQueries/series_15m_1s-10         	   18196	     65469 ns/op	  210784 B/op	    1801 allocs/op
+BenchmarkSnapshotQueries/series_15m_1s-10         	   17666	     66258 ns/op	  210785 B/op	    1801 allocs/op
+BenchmarkSnapshotQueries/series_15m_1s-10         	   15909	     73665 ns/op	  210785 B/op	    1801 allocs/op
+BenchmarkSnapshotQueries/series_15m_1s-10         	   17017	     66378 ns/op	  210785 B/op	    1801 allocs/op
+BenchmarkSnapshotQueries/series_24h_gauge-10      	  188623	      6627 ns/op	   14336 B/op	     290 allocs/op
+BenchmarkSnapshotQueries/series_24h_gauge-10      	  186244	      6476 ns/op	   14336 B/op	     290 allocs/op
+BenchmarkSnapshotQueries/series_24h_gauge-10      	  188463	      6472 ns/op	   14336 B/op	     290 allocs/op
+BenchmarkSnapshotQueries/series_24h_gauge-10      	  191848	      6382 ns/op	   14336 B/op	     290 allocs/op
+BenchmarkSnapshotQueries/series_24h_gauge-10      	  185293	      7007 ns/op	   14336 B/op	     290 allocs/op
+BenchmarkSnapshotQueries/series_24h_gauge-10      	  187000	      6559 ns/op	   14336 B/op	     290 allocs/op
+BenchmarkSnapshotQueries/tool_stats_500_keys-10   	    7003	    169046 ns/op	  162632 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/tool_stats_500_keys-10   	    7143	    176433 ns/op	  162632 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/tool_stats_500_keys-10   	    7106	    172586 ns/op	  162632 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/tool_stats_500_keys-10   	    6984	    191520 ns/op	  162632 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/tool_stats_500_keys-10   	    4642	    293230 ns/op	  162634 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/tool_stats_500_keys-10   	    6499	    269875 ns/op	  162634 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/tool_stats_90d_500_keys-10         	     477	   2713289 ns/op	  162632 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/tool_stats_90d_500_keys-10         	     493	   2399864 ns/op	  162632 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/tool_stats_90d_500_keys-10         	     498	   2448024 ns/op	  162632 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/tool_stats_90d_500_keys-10         	     514	   2350618 ns/op	  162632 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/tool_stats_90d_500_keys-10         	     518	   2348328 ns/op	  162632 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/tool_stats_90d_500_keys-10         	     487	   2328204 ns/op	  162632 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/series_90d_tool-10                 	  126640	      9953 ns/op	   20976 B/op	     181 allocs/op
+BenchmarkSnapshotQueries/series_90d_tool-10                 	  118687	      9842 ns/op	   20976 B/op	     181 allocs/op
+BenchmarkSnapshotQueries/series_90d_tool-10                 	  120085	      9831 ns/op	   20976 B/op	     181 allocs/op
+BenchmarkSnapshotQueries/series_90d_tool-10                 	  120001	      9851 ns/op	   20976 B/op	     181 allocs/op
+BenchmarkSnapshotQueries/series_90d_tool-10                 	  109980	      9810 ns/op	   20976 B/op	     181 allocs/op
+BenchmarkSnapshotQueries/series_90d_tool-10                 	  120186	      9938 ns/op	   20976 B/op	     181 allocs/op
+BenchmarkSnapshotQueries/compare_500_keys_90d-10            	     480	   2473382 ns/op	  226696 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/compare_500_keys_90d-10            	     483	   2484172 ns/op	  226696 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/compare_500_keys_90d-10            	     462	   2496927 ns/op	  226696 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/compare_500_keys_90d-10            	     470	   2476356 ns/op	  226696 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/compare_500_keys_90d-10            	     478	   2513811 ns/op	  226696 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/compare_500_keys_90d-10            	     483	   2534509 ns/op	  226696 B/op	      13 allocs/op
+BenchmarkSnapshotQueries/events_500-10                      	   27961	     42623 ns/op	  228720 B/op	      10 allocs/op
+BenchmarkSnapshotQueries/events_500-10                      	   27771	     41025 ns/op	  228720 B/op	      10 allocs/op
+BenchmarkSnapshotQueries/events_500-10                      	   29563	     43481 ns/op	  228720 B/op	      10 allocs/op
+BenchmarkSnapshotQueries/events_500-10                      	   26791	     45847 ns/op	  228720 B/op	      10 allocs/op
+BenchmarkSnapshotQueries/events_500-10                      	   26224	     42403 ns/op	  228720 B/op	      10 allocs/op
+BenchmarkSnapshotQueries/events_500-10                      	   29258	     41963 ns/op	  228720 B/op	      10 allocs/op
+BenchmarkRecorderRecordRPC-10                               	11612012	       107.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRecorderRecordRPC-10                               	12712564	       106.0 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRecorderRecordRPC-10                               	11103117	       110.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRecorderRecordRPC-10                               	11702368	       103.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRecorderRecordRPC-10                               	11094529	       104.8 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRecorderRecordRPC-10                               	11822770	        99.17 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRecorderSnapshot-10                                	  329922	      3779 ns/op	   27264 B/op	       1 allocs/op
+BenchmarkRecorderSnapshot-10                                	  308400	      3719 ns/op	   27264 B/op	       1 allocs/op
+BenchmarkRecorderSnapshot-10                                	  327282	      3977 ns/op	   27264 B/op	       1 allocs/op
+BenchmarkRecorderSnapshot-10                                	  326674	      3270 ns/op	   27264 B/op	       1 allocs/op
+BenchmarkRecorderSnapshot-10                                	  359259	      3350 ns/op	   27264 B/op	       1 allocs/op
+BenchmarkRecorderSnapshot-10                                	  329438	      3626 ns/op	   27264 B/op	       1 allocs/op
 PASS
-ok  	github.com/sloik/shipyard/internal/performance	70.553s
+ok  	github.com/sloik/shipyard/internal/performance	98.263s
 goos: darwin
 goarch: arm64
 pkg: github.com/sloik/shipyard/internal/proxy
 cpu: Apple M1 Max
-BenchmarkChildDirect-10           	   43128	     25152 ns/op	     312 B/op	       2 allocs/op
-BenchmarkChildDirect-10           	   51646	     27630 ns/op	     312 B/op	       2 allocs/op
-BenchmarkChildDirect-10           	   55417	     29027 ns/op	     312 B/op	       2 allocs/op
-BenchmarkChildDirect-10           	   46892	     26293 ns/op	     312 B/op	       2 allocs/op
-BenchmarkChildDirect-10           	   48188	     26897 ns/op	     312 B/op	       2 allocs/op
-BenchmarkChildDirect-10           	   57405	     33970 ns/op	     312 B/op	       2 allocs/op
-BenchmarkManagerSendRequest/capture=off-10         	   29917	     38181 ns/op	    1614 B/op	      31 allocs/op
-BenchmarkManagerSendRequest/capture=off-10         	   34191	     44636 ns/op	    1613 B/op	      31 allocs/op
-BenchmarkManagerSendRequest/capture=off-10         	   26233	     51431 ns/op	    1619 B/op	      31 allocs/op
-BenchmarkManagerSendRequest/capture=off-10         	   31839	     45708 ns/op	    1622 B/op	      31 allocs/op
-BenchmarkManagerSendRequest/capture=off-10         	   28735	     40378 ns/op	    1621 B/op	      31 allocs/op
-BenchmarkManagerSendRequest/capture=off-10         	   31548	     33041 ns/op	    1622 B/op	      31 allocs/op
-BenchmarkManagerSendRequest/capture=on-10          	   33624	     43683 ns/op	    4398 B/op	      67 allocs/op
-BenchmarkManagerSendRequest/capture=on-10          	   30724	     45721 ns/op	    4472 B/op	      68 allocs/op
-BenchmarkManagerSendRequest/capture=on-10          	   12368	    112114 ns/op	    6156 B/op	      94 allocs/op
-BenchmarkManagerSendRequest/capture=on-10          	   26988	     56436 ns/op	    4792 B/op	      73 allocs/op
-BenchmarkManagerSendRequest/capture=on-10          	   21962	     54069 ns/op	    4761 B/op	      72 allocs/op
-BenchmarkManagerSendRequest/capture=on-10          	   29590	     42460 ns/op	    4435 B/op	      67 allocs/op
-BenchmarkManagerSendRequest/capture=full_queue-10  	   34604	     34451 ns/op	    2939 B/op	      44 allocs/op
-BenchmarkManagerSendRequest/capture=full_queue-10  	   36786	     41784 ns/op	    2936 B/op	      44 allocs/op
-BenchmarkManagerSendRequest/capture=full_queue-10  	   36896	     39959 ns/op	    2939 B/op	      44 allocs/op
-BenchmarkManagerSendRequest/capture=full_queue-10  	   35985	     40931 ns/op	    2932 B/op	      44 allocs/op
-BenchmarkManagerSendRequest/capture=full_queue-10  	   38337	     39230 ns/op	    2932 B/op	      44 allocs/op
-BenchmarkManagerSendRequest/capture=full_queue-10  	   28099	     64958 ns/op	    2934 B/op	      44 allocs/op
-BenchmarkJSONRPCParse/request-10                   	 1939692	       615.4 ns/op	 194.98 MB/s	     120 B/op	       2 allocs/op
-BenchmarkJSONRPCParse/request-10                   	 1922109	       624.3 ns/op	 192.20 MB/s	     120 B/op	       2 allocs/op
-BenchmarkJSONRPCParse/request-10                   	 1937626	       625.5 ns/op	 191.86 MB/s	     120 B/op	       2 allocs/op
-BenchmarkJSONRPCParse/request-10                   	 1885156	       783.6 ns/op	 153.13 MB/s	     120 B/op	       2 allocs/op
-BenchmarkJSONRPCParse/request-10                   	 1543386	       719.3 ns/op	 166.82 MB/s	     120 B/op	       2 allocs/op
-BenchmarkJSONRPCParse/request-10                   	 1808114	       717.8 ns/op	 167.19 MB/s	     120 B/op	       2 allocs/op
-BenchmarkJSONRPCParse/response-10                  	 1585044	       654.9 ns/op	 224.46 MB/s	     232 B/op	       3 allocs/op
-BenchmarkJSONRPCParse/response-10                  	 1902184	       631.9 ns/op	 232.63 MB/s	     232 B/op	       3 allocs/op
-BenchmarkJSONRPCParse/response-10                  	 1827254	       647.2 ns/op	 227.13 MB/s	     232 B/op	       3 allocs/op
-BenchmarkJSONRPCParse/response-10                  	 1890267	       657.1 ns/op	 223.70 MB/s	     232 B/op	       3 allocs/op
-BenchmarkJSONRPCParse/response-10                  	 1925142	       622.6 ns/op	 236.09 MB/s	     232 B/op	       3 allocs/op
-BenchmarkJSONRPCParse/response-10                  	 1950342	       607.8 ns/op	 241.86 MB/s	     232 B/op	       3 allocs/op
+BenchmarkChildDirect-10           	   38382	     29790 ns/op	     312 B/op	       2 allocs/op
+BenchmarkChildDirect-10           	   45169	     32085 ns/op	     312 B/op	       2 allocs/op
+BenchmarkChildDirect-10           	   49452	     27139 ns/op	     312 B/op	       2 allocs/op
+BenchmarkChildDirect-10           	   48051	     24421 ns/op	     312 B/op	       2 allocs/op
+BenchmarkChildDirect-10           	   53329	     27879 ns/op	     312 B/op	       2 allocs/op
+BenchmarkChildDirect-10           	   49506	     27047 ns/op	     312 B/op	       2 allocs/op
+BenchmarkManagerSendRequest/capture=off-10         	   30105	     36589 ns/op	    1613 B/op	      31 allocs/op
+BenchmarkManagerSendRequest/capture=off-10         	   32127	     31956 ns/op	    1612 B/op	      31 allocs/op
+BenchmarkManagerSendRequest/capture=off-10         	   39410	     38671 ns/op	    1621 B/op	      31 allocs/op
+BenchmarkManagerSendRequest/capture=off-10         	   35697	     35727 ns/op	    1621 B/op	      31 allocs/op
+BenchmarkManagerSendRequest/capture=off-10         	   46422	     30984 ns/op	    1621 B/op	      31 allocs/op
+BenchmarkManagerSendRequest/capture=off-10         	   32156	     34963 ns/op	    1621 B/op	      31 allocs/op
+BenchmarkManagerSendRequest/capture=on-10          	   31142	     36855 ns/op	    4278 B/op	      65 allocs/op
+BenchmarkManagerSendRequest/capture=on-10          	   32666	     40612 ns/op	    4325 B/op	      66 allocs/op
+BenchmarkManagerSendRequest/capture=on-10          	   29149	     38945 ns/op	    4254 B/op	      64 allocs/op
+BenchmarkManagerSendRequest/capture=on-10          	   31185	     33111 ns/op	    4142 B/op	      63 allocs/op
+BenchmarkManagerSendRequest/capture=on-10          	   31975	     35969 ns/op	    4224 B/op	      64 allocs/op
+BenchmarkManagerSendRequest/capture=on-10          	   29326	     47555 ns/op	    4449 B/op	      68 allocs/op
+BenchmarkManagerSendRequest/capture=full_queue-10  	   23449	     55790 ns/op	    2937 B/op	      44 allocs/op
+BenchmarkManagerSendRequest/capture=full_queue-10  	   26740	     40793 ns/op	    2937 B/op	      44 allocs/op
+BenchmarkManagerSendRequest/capture=full_queue-10  	   29583	     35452 ns/op	    2937 B/op	      44 allocs/op
+BenchmarkManagerSendRequest/capture=full_queue-10  	   29154	     35168 ns/op	    2943 B/op	      44 allocs/op
+BenchmarkManagerSendRequest/capture=full_queue-10  	   33825	     41299 ns/op	    2938 B/op	      44 allocs/op
+BenchmarkManagerSendRequest/capture=full_queue-10  	   28880	     47613 ns/op	    2937 B/op	      44 allocs/op
+BenchmarkJSONRPCParse/request-10                   	 1892670	       623.7 ns/op	 192.39 MB/s	     120 B/op	       2 allocs/op
+BenchmarkJSONRPCParse/request-10                   	 1968255	       609.6 ns/op	 196.85 MB/s	     120 B/op	       2 allocs/op
+BenchmarkJSONRPCParse/request-10                   	 1954988	       611.5 ns/op	 196.25 MB/s	     120 B/op	       2 allocs/op
+BenchmarkJSONRPCParse/request-10                   	 1966375	       608.9 ns/op	 197.07 MB/s	     120 B/op	       2 allocs/op
+BenchmarkJSONRPCParse/request-10                   	 1927887	       622.9 ns/op	 192.64 MB/s	     120 B/op	       2 allocs/op
+BenchmarkJSONRPCParse/request-10                   	 1951185	       615.5 ns/op	 194.98 MB/s	     120 B/op	       2 allocs/op
+BenchmarkJSONRPCParse/response-10                  	 1951723	       627.2 ns/op	 234.36 MB/s	     232 B/op	       3 allocs/op
+BenchmarkJSONRPCParse/response-10                  	 1881187	       632.2 ns/op	 232.52 MB/s	     232 B/op	       3 allocs/op
+BenchmarkJSONRPCParse/response-10                  	 1910290	       663.5 ns/op	 221.56 MB/s	     232 B/op	       3 allocs/op
+BenchmarkJSONRPCParse/response-10                  	 1920543	       628.6 ns/op	 233.84 MB/s	     232 B/op	       3 allocs/op
+BenchmarkJSONRPCParse/response-10                  	 1914456	       626.8 ns/op	 234.52 MB/s	     232 B/op	       3 allocs/op
+BenchmarkJSONRPCParse/response-10                  	 1889550	       635.1 ns/op	 231.46 MB/s	     232 B/op	       3 allocs/op
 PASS
-ok  	github.com/sloik/shipyard/internal/proxy	126.876s
+ok  	github.com/sloik/shipyard/internal/proxy	118.570s
