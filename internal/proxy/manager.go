@@ -145,6 +145,7 @@ func (m *Manager) Register(name string, p *Proxy, configuredTimeouts ...map[stri
 	p.SetSessionIDFn(func() int64 {
 		return m.ActiveSessionID(serverName)
 	})
+	p.monitorFn = m.monitor.Load
 
 	return mp
 }

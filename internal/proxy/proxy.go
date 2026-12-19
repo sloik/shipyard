@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sloik/shipyard/internal/capture"
+	"github.com/sloik/shipyard/internal/performance"
 	"github.com/sloik/shipyard/internal/web"
 )
 
@@ -98,6 +99,12 @@ type Proxy struct {
 	// server, or 0 if no recording is active. Set by Manager.Register.
 	sessionIDFn func() int64
 
+	// monitorFn returns the performance monitor (nil: record nothing). Set by
+	// Manager.Register. clientCalls pairs the calls a client sends over stdin
+	// (wrap mode) with their responses, so they are counted too.
+	monitorFn   func() *performance.Monitor
+	clientCalls *clientCalls
+
 	// Narrow test seams for deterministic lifecycle coverage of Run.
 	runChildFn         func(context.Context, *childInputWriter) error
 	proxyClientInputFn func(context.Context, *childInputWriter) error
@@ -115,6 +122,8 @@ func NewProxy(name, command string, args []string, env map[string]string, cwd st
 		cwd:     cwd,
 		store:   store,
 		hub:     hub,
+
+		clientCalls: newClientCalls(maxPendingClientCalls),
 	}
 }
 
@@ -234,6 +243,14 @@ func (p *Proxy) SetSessionIDFn(fn func() int64) {
 	p.sessionIDFn = fn
 }
 
+// monitor returns the performance monitor, or nil when calls are not counted.
+func (p *Proxy) monitor() *performance.Monitor {
+	if p.monitorFn == nil {
+		return nil
+	}
+	return p.monitorFn()
+}
+
 // Run starts the child process and proxies stdio. It blocks until the context
 // is cancelled or the child exits.
 func (p *Proxy) Run(ctx context.Context) error {
@@ -341,6 +358,13 @@ func (p *Proxy) pipeAndTap(ctx context.Context, src io.Reader, dst io.Writer, di
 			if p.managed.HandleChildOutput(raw) {
 				continue
 			}
+			// Not the Manager's: a response to the client on stdin (wrap mode).
+			if mon := p.monitor(); mon != nil {
+				if ev, ok := p.clientCalls.response(raw, ts); ok {
+					ev.Server = p.name
+					mon.RecordCall(ev)
+				}
+			}
 		}
 
 		// Write to destination first (don't delay the proxy)
@@ -379,6 +403,10 @@ func (p *Proxy) proxyClientInput(ctx context.Context, inputWriter *childInputWri
 
 	for scanner.Scan() {
 		line := append([]byte(nil), scanner.Bytes()...)
+		// Noted before it is written, so the response cannot arrive first.
+		if p.monitor() != nil {
+			p.clientCalls.request(line, time.Now())
+		}
 		if err := proxyInputWriteLine(inputWriter, ctx, line); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 				return nil

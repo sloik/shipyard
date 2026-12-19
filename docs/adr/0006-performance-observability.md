@@ -180,6 +180,17 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
       day the last 24 hours start in, so verdicts need two to three days of history: until then
       every tool shows `not_enough_data`.
 
+22. **Wrap-mode calls are counted.** (Owner, 2026-12-19: "follow your recommendations".) In wrap
+    mode the client talks to the child over Shipyard's stdin and stdout, not through the Manager.
+    The proxy now notes each client request that has an id (method, tool, start time) before
+    writing it to the child, and pairs it with the child's response once the Manager has had its
+    look (responses to the dashboard's own calls are taken by the Manager and counted there, so
+    nothing is counted twice). Notifications, the client's answers to the child and requests from
+    the child are ignored. The pending map is bounded (1,024 calls; when full, unanswered calls
+    older than 10 minutes are dropped and further requests go untracked) and is only touched by the
+    client and child readers. Costs one small JSON decode per message in each direction, and only
+    when a monitor is set. A call that never gets a response is not counted (no timeout event).
+
 ## Consequences
 
 - Recording a call costs about one channel send and a few atomic operations. The benchmarks in
@@ -196,6 +207,4 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 
 - `events_query` and the live tiles read the monitor's snapshot, which is published once a second, so
   a call shows up there up to a second after it ends.
-- Calls in wrap mode (`shipyard -- <child>`) do not pass through the manager and are not yet
-  counted. The gateway and `--config` mode cover them.
 
