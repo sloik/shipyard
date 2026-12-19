@@ -24,6 +24,7 @@ type Manager struct {
 	hub            *web.Hub         // for broadcasting status changes
 	activeSessions map[string]int64 // server name → session ID
 	perf           *performance.Recorder
+	monitor        atomic.Pointer[performance.Monitor] // dashboard metrics; nil records nothing
 }
 
 type managedProxy struct {
@@ -96,6 +97,12 @@ func (m *Manager) RPCPerformanceSnapshot() []performance.RPCSample {
 		return nil
 	}
 	return m.perf.RPC()
+}
+
+// SetMonitor makes the manager record every child call and status change in
+// the performance monitor. Recording never waits (see performance.Monitor).
+func (m *Manager) SetMonitor(mon *performance.Monitor) {
+	m.monitor.Store(mon)
 }
 
 // SetHub sets the WebSocket hub for broadcasting status updates.
@@ -183,6 +190,8 @@ func (m *Manager) SetStatus(name, status, errorMsg string) {
 	}
 	hub := m.hub
 	m.mu.Unlock()
+
+	m.monitor.Load().RecordLifecycle(performance.LifecycleEvent{Server: name, Status: status, Message: errorMsg})
 
 	// Broadcast status change
 	if hub != nil {
@@ -354,8 +363,10 @@ const managedChildProtocolVersion = "2025-03-26"
 // SendRequest sends a JSON-RPC request to a child server and waits for the response.
 func (m *Manager) SendRequest(ctx context.Context, serverName, method string, params json.RawMessage) (result json.RawMessage, err error) {
 	start := time.Now()
+	idStr := nextRequestID()
 	defer func() {
 		m.recordRPCSample(serverName, method, start, result, err)
+		m.recordMonitorCall(serverName, method, params, idStr, start, result, err)
 	}()
 
 	m.mu.RLock()
@@ -372,7 +383,40 @@ func (m *Manager) SendRequest(ctx context.Context, serverName, method string, pa
 		}
 	}
 
-	return m.sendRequestRaw(ctx, serverName, mp, method, params)
+	return m.sendRequestRawWithID(ctx, serverName, mp, method, params, idStr)
+}
+
+func nextRequestID() string {
+	return fmt.Sprintf("shipyard-%d", atomic.AddInt64(&requestIDCounter, 1))
+}
+
+// recordMonitorCall hands the finished call to the performance monitor, which
+// never waits. The tool name is read from the params of a tools/call.
+func (m *Manager) recordMonitorCall(serverName, method string, params json.RawMessage, idStr string, start time.Time, raw json.RawMessage, err error) {
+	mon := m.monitor.Load()
+	if mon == nil {
+		return
+	}
+	ev := performance.CallEvent{Server: serverName, Method: method, RequestID: idStr, Duration: time.Since(start)}
+	if method == "tools/call" {
+		ev.Tool = toolNameFromParams(params)
+	}
+	if err != nil {
+		ev.Failed, ev.Reason = true, rpcFailureReason(err)
+	} else if performance.RPCResultFromResponse(raw) == "error" {
+		ev.Failed, ev.Reason = true, "error"
+	}
+	mon.RecordCall(ev)
+}
+
+func toolNameFromParams(params json.RawMessage) string {
+	var call struct {
+		Name string `json:"name"`
+	}
+	if len(params) == 0 || json.Unmarshal(params, &call) != nil {
+		return ""
+	}
+	return call.Name
 }
 
 func (m *Manager) recordRPCSample(serverName, method string, start time.Time, raw json.RawMessage, err error) {
@@ -421,13 +465,14 @@ func rpcFailureReason(err error) string {
 }
 
 func (m *Manager) sendRequestRaw(ctx context.Context, serverName string, mp *managedProxy, method string, params json.RawMessage) (json.RawMessage, error) {
+	return m.sendRequestRawWithID(ctx, serverName, mp, method, params, nextRequestID())
+}
+
+// sendRequestRawWithID sends a request with the given unique JSON-RPC ID.
+func (m *Manager) sendRequestRawWithID(ctx context.Context, serverName string, mp *managedProxy, method string, params json.RawMessage, idStr string) (json.RawMessage, error) {
 	if len(params) == 0 {
 		params = json.RawMessage("{}")
 	}
-
-	// Generate a unique request ID
-	id := atomic.AddInt64(&requestIDCounter, 1)
-	idStr := fmt.Sprintf("shipyard-%d", id)
 
 	// Build JSON-RPC request
 	req := map[string]interface{}{

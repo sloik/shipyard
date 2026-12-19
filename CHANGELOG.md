@@ -5,6 +5,10 @@
 ### Added
 - Benchmarks for the proxy round trip (stub child alone, through Shipyard with capture off, on, and with a full capture queue), the JSON-RPC parse and runtime sample recording. Run them with `make bench`, which compares against `docs/performance/baseline.txt`. See `docs/performance.md`. They are not a CI gate.
 - ADR-006 records the decisions for performance observability (benchmarks, dashboard, MCP queries).
+- Performance monitor (`internal/performance.Monitor`). It keeps in-memory series (1 s for 15 min and 1 min for 24 h; per server and per tool, 1 min for 60 min and 1 h for 24 h) of call rate, error rate, p50/p95/p99 latency, heap, Go memory, goroutines, GC pause p99, capture queue depth and drops, telemetry drops, child restarts, HTTP requests in flight and WebSocket clients. It also keeps an event log of calls, child status changes and alert transitions. Recording a call is one non-blocking channel send (about 50 ns, no allocation); a single goroutine aggregates, and readers get immutable snapshots.
+- Alerts with defaults for p95 latency, error rate, heap, goroutines, capture drops, telemetry drops and restart storms. They move through pending, firing and resolved, and keep a history. Thresholds are in `/api/settings` (`performance_alerts`) and `PUT /api/performance/alerts/rules`; changes last until restart.
+- New endpoints: `GET /api/performance/summary`, `/series`, `/tools`, `/events` and `/alerts`. A `performance` WebSocket message is sent once a second while a dashboard is connected.
+- Non-interference gate: `TestObservabilityDoesNotInterfereWithToolCalls` checks that tool calls keep their latency while the store is stalled and the dashboard and MCP queries are under load.
 
 ### Changed
 - Capture retention policy (SPEC-SHIPYD-001): `traffic` rows older than 60 days are pruned at startup and every 6 hours in bounded batches; session-linked rows, `sessions`, `schema_snapshots` and `schema_changes` are never pruned.

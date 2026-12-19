@@ -65,6 +65,13 @@ func (h *Hub) Broadcast(msg []byte) {
 	}
 }
 
+// ClientCount returns the number of connected clients and subscribers.
+func (h *Hub) ClientCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.clients)
+}
+
 // Subscribe registers a channel to receive all broadcast messages.
 // Useful for testing and internal consumers. The caller must consume
 // the channel promptly; slow consumers will miss messages (non-blocking send).

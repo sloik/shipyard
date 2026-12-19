@@ -175,6 +175,7 @@ type Server struct {
 	rawServerEnvs map[string]map[string]string // server name → original (unresolved) env
 	startedAt     time.Time
 	perf          *performance.Recorder
+	monitor       *performance.Monitor // dashboard + MCP performance data (ADR-006)
 	buildInfo     DiagnosticBuildInfo
 	configPath    string
 	configShape   DiagnosticConfigShape
@@ -182,17 +183,28 @@ type Server struct {
 
 // NewServer creates a new web server.
 func NewServer(port int, store *capture.Store, hub *Hub) *Server {
-	return &Server{
+	s := &Server{
 		port:      port,
 		store:     store,
 		hub:       hub,
 		startedAt: time.Now(),
 		perf:      performance.NewRecorder(performance.DefaultMaxSamples),
 	}
+	s.monitor = s.newMonitor()
+	return s
+}
+
+// monitorUser is implemented by a ProxyManager that records its calls in the
+// performance monitor.
+type monitorUser interface {
+	SetMonitor(*performance.Monitor)
 }
 
 // SetProxyManager sets the proxy manager for tool invocation APIs.
 func (s *Server) SetProxyManager(pm ProxyManager) {
+	if mu, ok := pm.(monitorUser); ok {
+		mu.SetMonitor(s.monitor)
+	}
 	s.proxies = pm
 }
 
@@ -253,12 +265,42 @@ func (s *Server) SetDiagnostics(build DiagnosticBuildInfo, configPath string, co
 
 // Start runs the HTTP server. It blocks until the context is cancelled.
 func (s *Server) Start(ctx context.Context) error {
+	s.monitor.Start(ctx)
+	handler, err := s.Handler()
+	if err != nil {
+		return err
+	}
+
+	srv := &http.Server{
+		Addr:    fmt.Sprintf(":%d", s.port),
+		Handler: handler,
+		BaseContext: func(_ net.Listener) context.Context {
+			return ctx
+		},
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.Shutdown(shutdownCtx)
+	}()
+
+	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+// Handler returns the dashboard's complete HTTP handler: UI, API, WebSocket
+// and MCP endpoints, with CORS and request instrumentation.
+func (s *Server) Handler() (http.Handler, error) {
 	mux := http.NewServeMux()
 
 	// Serve embedded UI
 	uiAssets, err := UIAssets()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	mux.Handle("GET /", noCache(http.FileServer(http.FS(uiAssets))))
 
@@ -302,6 +344,12 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("GET /api/performance/history", s.handlePerformanceHistory)
 	mux.HandleFunc("POST /api/performance/frontend", s.handlePerformanceFrontend)
 	mux.HandleFunc("GET /api/performance/debug-bundle", s.handlePerformanceDebugBundle)
+	mux.HandleFunc("GET /api/performance/summary", s.handlePerformanceSummary)
+	mux.HandleFunc("GET /api/performance/series", s.handlePerformanceSeries)
+	mux.HandleFunc("GET /api/performance/tools", s.handlePerformanceTools)
+	mux.HandleFunc("GET /api/performance/events", s.handlePerformanceEvents)
+	mux.HandleFunc("GET /api/performance/alerts", s.handlePerformanceAlerts)
+	mux.HandleFunc("PUT /api/performance/alerts/rules", s.handlePerformanceAlertRulesPut)
 	mux.HandleFunc("GET /ws", s.handleWebSocket)
 
 	// Token admin API (auth required via bootstrap or admin token)
@@ -338,32 +386,18 @@ func (s *Server) Start(ctx context.Context) error {
 		mux.Handle("POST /mcp/{token}", http.HandlerFunc(s.handleMCPPassthrough))
 	}
 
-	srv := &http.Server{
-		Addr:    fmt.Sprintf(":%d", s.port),
-		Handler: withCORS(s.instrumentHTTP(mux)),
-		BaseContext: func(_ net.Listener) context.Context {
-			return ctx
-		},
-	}
-
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srv.Shutdown(shutdownCtx)
-	}()
-
-	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
-		return err
-	}
-	return nil
+	return withCORS(s.instrumentHTTP(mux)), nil
 }
 
 func (s *Server) instrumentHTTP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rw := performance.NewResponseRecorder(w)
+		s.monitor.HTTPStart()
 		next.ServeHTTP(rw, r)
+		s.monitor.HTTPEnd()
+		s.monitor.RecordCall(performance.CallEvent{Kind: performance.CallHTTP, Method: r.Method,
+			Duration: time.Since(start), Failed: rw.StatusCode >= http.StatusInternalServerError})
 		route := r.Pattern
 		if route == "" {
 			route = r.URL.Path
@@ -2639,7 +2673,8 @@ type settingsSecretsRequest struct {
 
 // settingsResponse is the shape returned by GET /api/settings.
 type settingsResponse struct {
-	Secrets settingsSecretsRequest `json:"secrets"`
+	Secrets           settingsSecretsRequest  `json:"secrets"`
+	PerformanceAlerts []performance.AlertRule `json:"performance_alerts"`
 }
 
 // handleSettingsGet handles GET /api/settings.
@@ -2650,7 +2685,8 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 		backend = s.settingsStore.SecretsBackend()
 	}
 	resp := settingsResponse{
-		Secrets: settingsSecretsRequest{Backend: backend},
+		Secrets:           settingsSecretsRequest{Backend: backend},
+		PerformanceAlerts: s.monitor.AlertRules(),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
@@ -2661,24 +2697,32 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 // Valid backend values: "keychain", "1password", "env", "".
 func (s *Server) handleSettingsPost(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Secrets *settingsSecretsRequest `json:"secrets"`
+		Secrets           *settingsSecretsRequest `json:"secrets"`
+		PerformanceAlerts []performance.AlertRule `json:"performance_alerts"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
 		return
 	}
-	if req.Secrets == nil {
+	if req.Secrets == nil && req.PerformanceAlerts == nil {
 		http.Error(w, "missing secrets field", http.StatusBadRequest)
 		return
 	}
 
 	allowed := map[string]bool{"keychain": true, "1password": true, "env": true, "": true}
-	if !allowed[req.Secrets.Backend] {
+	if req.Secrets != nil && !allowed[req.Secrets.Backend] {
 		http.Error(w, "invalid backend value", http.StatusBadRequest)
 		return
 	}
+	// Validate the alert rules before changing anything.
+	if req.PerformanceAlerts != nil {
+		if err := s.monitor.SetAlertRules(req.PerformanceAlerts); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 
-	if s.settingsStore != nil {
+	if req.Secrets != nil && s.settingsStore != nil {
 		s.settingsStore.SetSecretsBackend(req.Secrets.Backend)
 	}
 

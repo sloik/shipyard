@@ -26,8 +26,11 @@ are wide. The non-interference gate is a deterministic test that runs with `make
 | `ManagerSendRequest/capture=on` | The same with capture to SQLite (the normal mode). |
 | `ManagerSendRequest/capture=full_queue` | The same while the database is locked and the capture queue is full, so every capture is dropped. Calls must not slow down. |
 | `JSONRPCParse/{request,response}` | The JSON parse that capture does for every proxied line. |
-| `RecorderRecordRPC` | Recording one runtime sample on the request path, with parallel callers. |
-| `RecorderSnapshot` | A reader copying the full sample ring. |
+| `RecorderRecordRPC` | Recording one sample in the older 256-sample recorder (used by the Profiling view and debug bundle), with parallel callers. |
+| `RecorderSnapshot` | A reader copying that recorder's full ring. |
+| `MonitorRecordCall` | What a tool call pays to report itself to the performance monitor: one non-blocking channel send, from parallel callers. |
+| `MonitorTick` | The monitor goroutine's once-a-second work with 500 tracked keys: drain, sample `runtime/metrics`, evaluate alerts, publish a snapshot. |
+| `SnapshotQueries/*` | What a dashboard or MCP read costs: a 900-point series, a 24 h gauge series, tool stats over 500 keys, 500 events. |
 
 The stub child is `internal/teststubchild`, built by the benchmark. It answers every
 request at once, so the numbers show Shipyard's overhead, not a real tool's work.
@@ -36,16 +39,45 @@ request at once, so the numbers show Shipyard's overhead, not a real tool's work
 
 | | median | per call |
 |---|---|---|
-| Stub child alone | 29 µs | 312 B, 2 allocs |
-| Through Shipyard, capture off | 54 µs (±95 %, noisy) | 1.6 KB, 31 allocs |
-| Through Shipyard, capture on | 45 µs | 4.4 KB, 69 allocs |
-| Through Shipyard, queue full | 48 µs | 2.9 KB, 44 allocs |
-| JSON-RPC parse | 0.6 µs | 120–232 B |
+| Stub child alone | 27 µs | 312 B, 2 allocs |
+| Through Shipyard, capture off | 43 µs | 1.6 KB, 31 allocs |
+| Through Shipyard, capture on | 50 µs (±125 %, noisy) | 4.5 KB, 70 allocs |
+| Through Shipyard, queue full | 40 µs | 2.9 KB, 44 allocs |
+| JSON-RPC parse | 0.65 µs | 120–232 B |
 
 **Shipyard adds about 15–25 µs per call**, most of it from two extra pipe hops and the
 goroutine handoff. Real MCP tools take milliseconds to seconds, so the proxy is well under
 1 % of a typical call. Capture adds no measurable latency to the caller: it only parses and
 queues, and SQLite writes happen on a background writer.
+
+### Performance monitor (`internal/performance`)
+
+| | median | allocations |
+|---|---|---|
+| Recording one call (request path) | about 50 ns | 0 |
+| Monitor tick, once a second, 500 keys | about 25 µs | 29 |
+| Series, 900 points | about 65 µs | about 210 KB |
+| Tool stats, 500 keys | about 210 µs | 13 |
+| Events, 500 | about 45 µs | 10 |
+
+The monitor costs a tool call about 50 ns, against the 15–25 µs Shipyard already adds. Reads work
+on an immutable snapshot and never touch the request path.
+
+## Non-interference gate
+
+`TestObservabilityDoesNotInterfereWithToolCalls` (`internal/proxy/interference_test.go`) runs with
+`make test` and `make race`. It measures 200 tool calls idle, then 200 more while:
+
+- the capture database is locked,
+- four dashboard clients poll every performance endpoint,
+- an MCP client calls Shipyard's own tools,
+- a WebSocket client never reads,
+- the monitor publishes every 5 ms instead of every second.
+
+It fails if any call takes over a second, if the loaded p95 is above 10 × the idle p95 + 50 ms,
+or if goroutines are left behind. A typical run: idle p95 41 µs, loaded p95 75 µs, worst call
+2.8 ms, with about 20,000 dashboard and MCP requests during the measurement. Putting the
+2026-12-17 bug back (capture waiting for the store on the request path) makes it fail.
 
 ### Found and fixed by these benchmarks
 

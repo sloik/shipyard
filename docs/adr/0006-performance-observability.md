@@ -26,23 +26,36 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
    Performance view is built only from the existing `ds.css`/`ds.js` tokens and components. It is not
    in `UX-002-dashboard-design.pen`. Formally retiring UX-002 is still open (see Open items).
 
+3a. **Commit sign-off.** The repo's pre-commit hook rejects commits adding more than 500 lines
+    unless `NIGHTSHIFT_ESCALATION_SIGNOFF=1` is set after the owner's sign-off. On 2026-12-19 the
+    owner gave blanket sign-off for this work in this project. Slice 1 had already been split into
+    three commits; the later slices are one commit each. The secrets/PII scan, lint and vet still run.
+3b. **`#/performance` is the new view.** `#performance` used to be an alias for the Profiling view.
+    It now opens the Performance view. `#history/performance` still opens Profiling, so old links
+    keep working.
+
 ### Architecture: observation never waits
 
-3. **The hot path only hands off.** Code on the request path (`Manager.SendRequest`, the stdio proxy,
+3. **The hot path only hands off.** Code on the request path (`Manager.SendRequest` and
    `instrumentHTTP`) records a small fixed-size event with a non-blocking channel send. When the
-   buffer is full the event is dropped and an atomic drop counter goes up. No I/O, no store lock, no
-   allocation that depends on payload size.
-4. **One aggregator, one sampler, fixed goroutine count.** `performance.Monitor` runs exactly two
-   goroutines: an aggregator that drains events into in-memory rings, and a sampler that reads
-   `runtime/metrics` once a second (not `runtime.ReadMemStats`, which stops the world) and evaluates
-   alert rules. Neither starts more goroutines, whatever the load.
-5. **Readers see immutable snapshots.** Every second the aggregator publishes an immutable `Snapshot`
+   buffer (8,192 events) is full, the event is dropped and an atomic drop counter goes up. No I/O, no
+   store lock, no allocation. The one extra cost is reading the tool name from a `tools/call`'s params
+   (a small JSON decode), which happens only when a monitor is attached.
+4. **One monitor goroutine, whatever the load.** `performance.Monitor` runs exactly one goroutine.
+   It drains events into in-memory rings, samples `runtime/metrics` once a second (not
+   `runtime.ReadMemStats`, which stops the world), evaluates alert rules and publishes a snapshot.
+   It never starts more goroutines. *(The first draft had a separate sampler goroutine. One goroutine
+   is simpler and needs no coordination between the two; providers that read other packages run on
+   it once a second, never on the request path.)*
+5. **Readers see immutable snapshots.** Every second the monitor goroutine publishes an immutable `Snapshot`
    through an `atomic.Pointer`. HTTP handlers, the WebSocket push and the MCP tools only load that
    pointer, so a reader can never block a writer or the request path. Results are bounded (limits,
    pagination, capped series length).
 6. **Resolution.** Global series: 1 s × 15 min and 1 min × 24 h. Per server and per tool: 1 min × 60 min
    and 1 h × 24 h (cheaper; per-second per-tool data is not needed). The number of tracked keys is
-   capped, and further keys are merged into `(other)`.
+   capped (512 server/method/tool keys, 128 servers), and further keys are merged into `(other)`. A
+   ring slot is written only while its period is current, and a new period gets a new slot. So a
+   snapshot copies slot pointers, shares the finished slots and clones only the current one.
 7. **Percentiles from fixed log-bucket histograms.** Latency percentiles (p50/p95/p99) come from
    fixed histograms with log-spaced buckets (growth factor 1.5). Values are approximate (within one
    bucket, about ±25 %), and recording costs O(1).
@@ -51,7 +64,7 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
    restart the 24 h rings start empty.
 9. **Live push at 1 Hz.** The dashboard gets one `performance` WebSocket message a second through the
    existing hub, whose `Broadcast` already skips slow clients. Pushes are never sent per event.
-10. **Alerts are evaluated by the sampler only.** The rules cover p95 latency, error rate, heap,
+10. **Alerts are evaluated by the monitor goroutine only.** The rules cover p95 latency, error rate, heap,
     goroutines, capture drops, telemetry drops and restart storms. Default thresholds can be changed
     in settings. States are firing/resolved, with a bounded history.
 11. **Events are in memory and contain no payloads.** `events_query` reads a bounded in-memory ring of
@@ -61,18 +74,23 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 
 ### Benchmarks
 
-12. **Benchmarks are not a CI gate.** Timing on shared CI runners is too noisy to fail builds on. `make
+12. **Settings live in memory.** Alert thresholds can be changed through `/api/settings`
+    (`performance_alerts`) or `PUT /api/performance/alerts/rules`. Like the secrets backend setting,
+    they reset to the defaults when Shipyard restarts. Persisting them is left open.
+13. **Benchmarks are not a CI gate.** Timing on shared CI runners is too noisy to fail builds on. `make
     bench` runs them and `docs/performance/baseline.txt` stores a benchstat-format baseline to compare
     against. The CI gate for non-interference is a deterministic test: tool calls keep their latency
     while the store is stalled and the dashboard and MCP queries are under load, and the goroutine
-    count stays bounded.
+    count stays bounded (`TestObservabilityDoesNotInterfereWithToolCalls` in
+    `internal/proxy/interference_test.go`). Putting the 2026-12-17 bug back (capture waiting for the
+    store on the request path) makes it fail, so it is a real guard.
 
 ### UI
 
-13. **Profiling stays.** The new Performance view (`#/performance`, kiosk mode `#/performance?kiosk=1`)
+14. **Profiling stays.** The new Performance view (`#/performance`, kiosk mode `#/performance?kiosk=1`)
     is added next to the existing Profiling view and links to it. Whether to merge or retire Profiling
     is a separate decision for the owner.
-14. **No chart library.** Sparklines and trend charts are hand-drawn SVG, so the embedded binary does
+15. **No chart library.** Sparklines and trend charts are hand-drawn SVG, so the embedded binary does
     not grow.
 
 ## Consequences
@@ -89,3 +107,7 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 - Formally retire UX-002 / the `.pen` file (owner decision pending; this ADR only exempts the
   Performance view).
 - Whether to merge Profiling into Performance (recommendation in the final report).
+- Persisting alert rule changes across restarts (decision 12).
+- Calls in wrap mode (`shipyard -- <child>`) do not pass through the manager and are not yet
+  counted. The gateway and `--config` mode cover them.
+

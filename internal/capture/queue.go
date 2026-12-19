@@ -155,6 +155,15 @@ func (s *Store) closeCaptureQueue() {
 	}
 }
 
+// CaptureQueueStats returns the entries waiting to be stored and the total
+// dropped since start. It takes only the queue's own lock, briefly.
+func (s *Store) CaptureQueueStats() (queued int64, dropped uint64) {
+	if s == nil {
+		return 0, 0
+	}
+	return s.captureQueueStats()
+}
+
 // captureQueueStats returns the entries waiting to be stored and the total
 // dropped since start.
 func (s *Store) captureQueueStats() (queued int64, dropped uint64) {
