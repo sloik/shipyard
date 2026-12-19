@@ -534,6 +534,7 @@ For design decisions, see the Architecture Decision Records:
 - [ADR-001: Cross-Platform Pivot](docs/adr/0001-cross-platform-pivot.md) -- why Shipyard moved from SwiftUI to proxy + web
 - [ADR-002: Go Language Choice](docs/adr/0002-go-language-choice.md) -- why Go over Rust and Node
 - [ADR-003: DevTools Positioning](docs/adr/0003-devtools-positioning.md) -- "Browser DevTools for MCP" product strategy
+- [ADR-006: Performance Observability](docs/adr/0006-performance-observability.md) -- benchmarks, kiosk dashboard and MCP queries that never slow requests; see also [docs/performance.md](docs/performance.md)
 
 ## License
 
