@@ -145,7 +145,7 @@ type-check:
 script-check: tools
 	"$(ACTIONLINT)" .github/workflows/*.yml
 	node scripts/check-js-syntax.mjs internal/web/ui/ds.js internal/web/ui/performance.js internal/web/ui/index.html
-	node --test internal/web/testdata/
+	node --test internal/web/testdata/*.test.mjs
 	zsh -n scripts/*.sh
 	zsh scripts/deploy-canonical-runtime.test
 	sh scripts/rotate-launchd-logs.test
