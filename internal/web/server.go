@@ -276,8 +276,9 @@ func (s *Server) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Restore only once the server can run, and stop it when Start returns,
-	// so it never reads a store the caller has already closed.
+	// Restore only once the server can run, and stop waiting for it when Start
+	// returns. A load already in progress may still finish against a store the
+	// caller has closed; its error is logged and ignored.
 	restoreCtx, stopRestore := context.WithCancel(ctx)
 	restored := make(chan struct{})
 	go func() {
