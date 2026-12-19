@@ -571,6 +571,9 @@ func restartBackoff(crashCount int) time.Duration {
 // captureMessage parses a JSON-RPC message and queues it for storage. It never
 // waits for the store: a slow disk or database must not delay the traffic.
 func (p *Proxy) captureMessage(raw []byte, direction string, ts time.Time) {
+	if p.store == nil { // capture disabled
+		return
+	}
 	var msg jsonRPCMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		slog.Debug("non-JSON message captured", "direction", direction, "error", err)

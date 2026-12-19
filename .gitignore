@@ -20,6 +20,9 @@ dist/
 /node_modules/
 /.tools/
 
+# `make bench` output (the committed baseline is docs/performance/baseline.txt)
+/.bench/
+
 # Wails build output
 cmd/shipyard/build/
 internal/web/ui/wailsjs/

@@ -1,0 +1,60 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/sloik/shipyard/internal/performance
+cpu: Apple M1 Max
+BenchmarkRecorderRecordRPC-10    	12213190	        95.97 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRecorderRecordRPC-10    	11577153	        92.07 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRecorderRecordRPC-10    	16307569	       100.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRecorderRecordRPC-10    	10898130	       101.9 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRecorderRecordRPC-10    	11770335	       110.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRecorderRecordRPC-10    	11152645	       100.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRecorderSnapshot-10     	  303933	      3571 ns/op	   27264 B/op	       1 allocs/op
+BenchmarkRecorderSnapshot-10     	  328675	      3801 ns/op	   27264 B/op	       1 allocs/op
+BenchmarkRecorderSnapshot-10     	  275832	      4497 ns/op	   27264 B/op	       1 allocs/op
+BenchmarkRecorderSnapshot-10     	  253507	      5622 ns/op	   27264 B/op	       1 allocs/op
+BenchmarkRecorderSnapshot-10     	  336714	      3752 ns/op	   27264 B/op	       1 allocs/op
+BenchmarkRecorderSnapshot-10     	  386698	      3590 ns/op	   27264 B/op	       1 allocs/op
+PASS
+ok  	github.com/sloik/shipyard/internal/performance	16.104s
+goos: darwin
+goarch: arm64
+pkg: github.com/sloik/shipyard/internal/proxy
+cpu: Apple M1 Max
+BenchmarkChildDirect-10           	   54342	     29107 ns/op	     312 B/op	       2 allocs/op
+BenchmarkChildDirect-10           	   44318	     28791 ns/op	     312 B/op	       2 allocs/op
+BenchmarkChildDirect-10           	   44822	     23484 ns/op	     312 B/op	       2 allocs/op
+BenchmarkChildDirect-10           	   46250	     29243 ns/op	     312 B/op	       2 allocs/op
+BenchmarkChildDirect-10           	   48844	     30035 ns/op	     312 B/op	       2 allocs/op
+BenchmarkChildDirect-10           	   40345	     25890 ns/op	     312 B/op	       2 allocs/op
+BenchmarkManagerSendRequest/capture=off-10         	   31191	     41898 ns/op	    1613 B/op	      31 allocs/op
+BenchmarkManagerSendRequest/capture=off-10         	   27921	     49420 ns/op	    1613 B/op	      31 allocs/op
+BenchmarkManagerSendRequest/capture=off-10         	   10000	    105814 ns/op	    1613 B/op	      31 allocs/op
+BenchmarkManagerSendRequest/capture=off-10         	   10296	    101050 ns/op	    1617 B/op	      31 allocs/op
+BenchmarkManagerSendRequest/capture=off-10         	   16976	     59085 ns/op	    1620 B/op	      31 allocs/op
+BenchmarkManagerSendRequest/capture=off-10         	   31543	     34762 ns/op	    1621 B/op	      31 allocs/op
+BenchmarkManagerSendRequest/capture=on-10          	   26295	     43189 ns/op	    4456 B/op	      68 allocs/op
+BenchmarkManagerSendRequest/capture=on-10          	   33696	     49563 ns/op	    4616 B/op	      70 allocs/op
+BenchmarkManagerSendRequest/capture=on-10          	   26073	     45893 ns/op	    4550 B/op	      69 allocs/op
+BenchmarkManagerSendRequest/capture=on-10          	   30890	     44143 ns/op	    4467 B/op	      68 allocs/op
+BenchmarkManagerSendRequest/capture=on-10          	   30834	     44745 ns/op	    4452 B/op	      68 allocs/op
+BenchmarkManagerSendRequest/capture=on-10          	   28752	     48049 ns/op	    4535 B/op	      69 allocs/op
+BenchmarkManagerSendRequest/capture=full_queue-10  	   28587	     44954 ns/op	    2933 B/op	      44 allocs/op
+BenchmarkManagerSendRequest/capture=full_queue-10  	   31515	     52701 ns/op	    2936 B/op	      44 allocs/op
+BenchmarkManagerSendRequest/capture=full_queue-10  	   29053	     40856 ns/op	    2937 B/op	      44 allocs/op
+BenchmarkManagerSendRequest/capture=full_queue-10  	   24186	     44594 ns/op	    2933 B/op	      44 allocs/op
+BenchmarkManagerSendRequest/capture=full_queue-10  	   25995	     50772 ns/op	    2933 B/op	      44 allocs/op
+BenchmarkManagerSendRequest/capture=full_queue-10  	   19599	     52491 ns/op	    2935 B/op	      44 allocs/op
+BenchmarkJSONRPCParse/request-10                   	 1872034	       642.8 ns/op	 186.67 MB/s	     120 B/op	       2 allocs/op
+BenchmarkJSONRPCParse/request-10                   	 1838606	       649.4 ns/op	 184.80 MB/s	     120 B/op	       2 allocs/op
+BenchmarkJSONRPCParse/request-10                   	 1870752	       677.6 ns/op	 177.09 MB/s	     120 B/op	       2 allocs/op
+BenchmarkJSONRPCParse/request-10                   	 1705335	       719.7 ns/op	 166.74 MB/s	     120 B/op	       2 allocs/op
+BenchmarkJSONRPCParse/request-10                   	 1684382	       702.5 ns/op	 170.81 MB/s	     120 B/op	       2 allocs/op
+BenchmarkJSONRPCParse/request-10                   	 1839752	       652.8 ns/op	 183.82 MB/s	     120 B/op	       2 allocs/op
+BenchmarkJSONRPCParse/response-10                  	 1880654	       616.8 ns/op	 238.35 MB/s	     232 B/op	       3 allocs/op
+BenchmarkJSONRPCParse/response-10                  	 1934658	       619.0 ns/op	 237.49 MB/s	     232 B/op	       3 allocs/op
+BenchmarkJSONRPCParse/response-10                  	 1913344	       622.8 ns/op	 236.04 MB/s	     232 B/op	       3 allocs/op
+BenchmarkJSONRPCParse/response-10                  	 1914084	       618.4 ns/op	 237.70 MB/s	     232 B/op	       3 allocs/op
+BenchmarkJSONRPCParse/response-10                  	 1946031	       624.3 ns/op	 235.45 MB/s	     232 B/op	       3 allocs/op
+BenchmarkJSONRPCParse/response-10                  	 1888035	       624.3 ns/op	 235.45 MB/s	     232 B/op	       3 allocs/op
+PASS
+ok  	github.com/sloik/shipyard/internal/proxy	120.962s

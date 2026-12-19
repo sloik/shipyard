@@ -1,8 +1,9 @@
-.PHONY: build test race mcp-gap mcp-conformance coverage coverage-check coverage-check-probe format-check lint type-check script-check security-config-check security security-tools security-run security-govulncheck security-govulncheck-offline-fixture security-gosec security-self-test quality quality-self-test tools smoke smoke-build smoke-full deploy-runtime snapshot release wails-dev wails-build wails-build-server package-macos sign-macos notarize-macos build-mcp install-mcp
+.PHONY: build test race bench bench-baseline bench-tools mcp-gap mcp-conformance coverage coverage-check coverage-check-probe format-check lint type-check script-check security-config-check security security-tools security-run security-govulncheck security-govulncheck-offline-fixture security-gosec security-self-test quality quality-self-test tools smoke smoke-build smoke-full deploy-runtime snapshot release wails-dev wails-build wails-build-server package-macos sign-macos notarize-macos build-mcp install-mcp
 
 TOOLS_BIN := $(CURDIR)/.tools/bin
 STATICCHECK := $(TOOLS_BIN)/staticcheck
 ACTIONLINT := $(TOOLS_BIN)/actionlint
+BENCHSTAT := $(TOOLS_BIN)/benchstat
 GOVULNCHECK := $(TOOLS_BIN)/govulncheck
 GOSEC := $(TOOLS_BIN)/gosec
 GOVULNCHECK_OFFLINE_FIXTURE := $(CURDIR)/test/security-fixtures/govulncheck-offline
@@ -85,6 +86,28 @@ test:
 
 race:
 	go test -race -count=1 -timeout 5m ./...
+
+# Performance benchmarks (docs/performance.md). Deliberately NOT part of
+# `quality`, `test`, or CI: timings on shared machines are too noisy to gate on.
+# The non-interference gate is a deterministic test that runs with `make test`.
+BENCH_PKGS ?= ./internal/performance ./internal/proxy
+BENCH_COUNT ?= 6
+BENCH_TIME ?= 1s
+BENCH_BASELINE := docs/performance/baseline.txt
+
+bench-tools:
+	@mkdir -p "$(TOOLS_BIN)"
+	GOBIN="$(TOOLS_BIN)" go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
+
+bench: bench-tools
+	@mkdir -p .bench
+	go test -run '^$$' -bench . -benchmem -benchtime $(BENCH_TIME) -count $(BENCH_COUNT) $(BENCH_PKGS) | tee .bench/latest.txt
+	"$(BENCHSTAT)" $(BENCH_BASELINE) .bench/latest.txt
+
+# Replace the committed baseline with the latest `make bench` run.
+bench-baseline:
+	@test -s .bench/latest.txt || { echo "run 'make bench' first"; exit 1; }
+	cp .bench/latest.txt $(BENCH_BASELINE)
 
 # SPEC-BUG-181: MCP 2026 migration harnesses. Deliberately NOT part of
 # `quality`, `test`, or CI. `mcp-gap` reports the known gaps G1-G7, which stay

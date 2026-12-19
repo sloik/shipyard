@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+- Benchmarks for the proxy round trip (stub child alone, through Shipyard with capture off, on, and with a full capture queue), the JSON-RPC parse and runtime sample recording. Run them with `make bench`, which compares against `docs/performance/baseline.txt`. See `docs/performance.md`. They are not a CI gate.
+- ADR-006 records the decisions for performance observability (benchmarks, dashboard, MCP queries).
+
 ### Changed
 - Capture retention policy (SPEC-SHIPYD-001): `traffic` rows older than 60 days are pruned at startup and every 6 hours in bounded batches; session-linked rows, `sessions`, `schema_snapshots` and `schema_changes` are never pruned.
 - `shipyard.jsonl` is no longer append-only forever: it rotates at 100 MiB keeping 3 rotated files. An existing oversized file is trimmed to its tail on first start.
