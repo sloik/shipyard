@@ -23,7 +23,7 @@ import (
 )
 
 // SDKVersion is the pinned go-sdk version the fixtures and waivers track.
-const SDKVersion = "v1.8.0"
+const SDKVersion = "v1.9.1"
 
 // Fixture-specific tool names (in addition to the conformance surface).
 const (
