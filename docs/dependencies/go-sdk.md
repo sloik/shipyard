@@ -7,9 +7,9 @@ Recorded by SPEC-BUG-181 (R6 / AC5) on 2026-10-03.
 | Field | Value |
 | --- | --- |
 | Module | `github.com/modelcontextprotocol/go-sdk` |
-| Version | `v1.8.0` (tag `refs/tags/v1.8.0`, published 2026-09-04) |
-| Upstream commit | `3f3b699b2b67e1ed033a63d6651671dab53c2d32` |
-| `go.sum` | `h1:KIvahhYqwtbeniWVPs3TcXEA7b8jEtwfBpOTAI+Urx4=` |
+| Version | `v1.9.1` (tag `refs/tags/v1.9.1`, published 2026-12-07) |
+| Upstream commit | `028bb33f610e482a2effb03dc6e7cc5584638fc1` |
+| `go.sum` | `h1:rNIV7/c0NLIZpknHmxmdQsl8APoJOUpH/L+vf0NChvI=` |
 | Protocol versions | `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` (`mcp/shared.go`) |
 
 Packages imported by Shipyard: `mcp`, `jsonrpc`, `auth` and `oauthex`. The
