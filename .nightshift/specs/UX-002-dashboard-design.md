@@ -2,13 +2,21 @@
 id: UX-002
 priority: 2
 type: main
-status: active
+status: retired
 supersedes: UX-001
 after: [SPEC-BUG-001, SPEC-001]
 created: 2026-04-04
 ---
 
-# UX-002: Dashboard Design — Pencil Source of Truth
+# UX-002: Dashboard Design — Pencil Source of Truth (RETIRED 2026-12-19)
+
+> **Retired by the owner on 2026-12-19** (Pencil is being sunset; see
+> `docs/adr/0006-performance-observability.md`, decision 2). The `.pen` file is no
+> longer the source of truth and new UI does not need a Pencil design. The design
+> system is `internal/web/ui/ds.css` and `ds.js`, plus the layout tests in
+> `internal/web/ui_layout_test.go`. Values that earlier specs took from the `.pen`
+> file stay as they are, protected by those tests. The `.pen` file is kept for
+> reference only.
 
 ## Principle
 

@@ -21,10 +21,12 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 1. **No Nightshift for this work.** The owner is retiring Nightshift. The work is done directly in one
    session without specs, a spec board or worker/verifier agents. Commits use the no-spec form of
    `e6e7a1b`: a `feat:`/`chore:` subject, and a body that says the owner asked for it without a spec.
-2. **No Pencil source of truth for this view.** UX-002 ("the `.pen` file is the single source of truth
-   for dashboard UI") is still marked active, but the owner is retiring Pencil (2026-12-19). The
-   Performance view is built only from the existing `ds.css`/`ds.js` tokens and components. It is not
-   in `UX-002-dashboard-design.pen`. Formally retiring UX-002 is still open (see Open items).
+2. **No Pencil source of truth.** The owner is retiring Pencil (2026-12-19). The Performance view is
+   built only from the existing `ds.css`/`ds.js` tokens and components and is not in
+   `UX-002-dashboard-design.pen`. On 2026-12-19 the owner also asked for UX-002 itself to be retired: it
+   is marked `retired`, pointing to this ADR. The design system is now `ds.css`/`ds.js` plus the layout
+   tests; values earlier specs took from the `.pen` file stay, protected by those tests. The `.pen`
+   file is kept for reference.
 
 3a. **Commit sign-off.** The repo's pre-commit hook rejects commits adding more than 500 lines
     unless `NIGHTSHIFT_ESCALATION_SIGNOFF=1` is set after the owner's sign-off. On 2026-12-19 the
@@ -146,8 +148,6 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 
 ## Open items
 
-- Formally retire UX-002 / the `.pen` file (owner decision pending; this ADR only exempts the
-  Performance view).
 - Whether to merge Profiling into Performance. Recommendation: merge. Keep Profiling's request-level
   history (slowest requests, per-request breakdown) as a "Requests" panel under Performance, move its
   store and runtime stats into the Performance tiles, then retire the separate tab and keep
