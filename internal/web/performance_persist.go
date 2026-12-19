@@ -54,6 +54,30 @@ func (s *Server) persistPerformance(b performance.PersistBatch) {
 	s.scheduleRollupFlushLocked()
 }
 
+// requeuePerformance puts back what a failed flush could not write, ahead of
+// anything queued since. A setting queued since is newer and wins. The queue
+// bound still applies; the oldest batches go first.
+func (s *Server) requeuePerformance(series []capture.PerformanceSeriesBatch, settings map[string]string) {
+	rb := &s.rollups
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	merged := append(series, rb.series...)
+	if over := len(merged) - maxQueuedPerformanceBatches; over > 0 {
+		merged = merged[over:]
+		rb.seriesDropped += uint64(over)
+	}
+	rb.series = merged
+	for k, v := range settings {
+		if rb.settings == nil {
+			rb.settings = make(map[string]string)
+		}
+		if _, newer := rb.settings[k]; !newer {
+			rb.settings[k] = v
+		}
+	}
+	s.scheduleRollupFlushLocked()
+}
+
 // saveAlertRules queues the current alert rules for the background writer
 // and marks them as changed in this run.
 func (s *Server) saveAlertRules() {

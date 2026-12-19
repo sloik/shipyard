@@ -95,11 +95,22 @@ func (s *Server) flushPerformanceRollups() error {
 	b.mu.Unlock()
 
 	var errs []error
+	var failedSeries []capture.PerformanceSeriesBatch
+	failedSettings := map[string]string{}
 	for _, batch := range series {
-		errs = append(errs, s.store.ApplyPerformanceSeries(batch, time.Now()))
+		if err := s.store.ApplyPerformanceSeries(batch, time.Now()); err != nil {
+			errs = append(errs, err)
+			failedSeries = append(failedSeries, batch)
+		}
 	}
 	for key, value := range settings {
-		errs = append(errs, s.store.SetPerformanceSetting(key, value))
+		if err := s.store.SetPerformanceSetting(key, value); err != nil {
+			errs = append(errs, err)
+			failedSettings[key] = value
+		}
+	}
+	if len(failedSeries) > 0 || len(failedSettings) > 0 {
+		s.requeuePerformance(failedSeries, failedSettings)
 	}
 	if len(pending) == 0 {
 		return errors.Join(errs...)

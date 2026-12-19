@@ -66,7 +66,8 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
    calls. Alert transitions are handed out when they happen. The web server queues them (at most
    120 batches; the oldest is dropped and counted when the store is slow) for the existing 5-second
    background rollup writer, which stores them in `performance_series` and
-   `performance_alert_history`. The existing `performance_rollups` table could not serve: it has no
+   `performance_alert_history`; a batch or setting that fails to write is queued again for the next
+   flush. The existing `performance_rollups` table could not serve: it has no
    percentiles and nothing per tool. At startup the saved data is loaded in the background and merged
    into the rings, so the 1 h and 24 h trends, tool stats and the alert history continue. The
    monitor saves nothing until that load finishes, because an earlier write could replace a saved

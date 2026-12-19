@@ -134,3 +134,22 @@ func TestPerformancePersistQueueIsBoundedWhileStoreStalled(t *testing.T) {
 		t.Fatalf("queued %d (max %d), dropped %d", queued, maxQueuedPerformanceBatches, dropped)
 	}
 }
+
+// A failed write keeps the queued batches and settings for the next flush.
+func TestPerformanceFlushRequeuesOnStoreError(t *testing.T) {
+	srv := newTestServer(t)
+	srv.persistPerformance(performance.PersistBatch{Rows: []performance.PersistRow{
+		{Step: 60, Start: time.Now().Unix() / 60 * 60, Scope: "process", Data: json.RawMessage(`{}`)},
+	}})
+	srv.saveAlertRules()
+	srv.store.Close() // every write now fails
+
+	if err := srv.flushPerformanceRollups(); err == nil {
+		t.Fatal("flush against a closed store reported success")
+	}
+	srv.rollups.mu.Lock()
+	defer srv.rollups.mu.Unlock()
+	if len(srv.rollups.series) != 1 || srv.rollups.settings[alertRulesSetting] == "" {
+		t.Fatalf("after a failed write: %d batches, settings %v; want them kept", len(srv.rollups.series), srv.rollups.settings)
+	}
+}
