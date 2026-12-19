@@ -302,7 +302,6 @@ body {
 #timeline:target ~ #app-chrome #view-history,
 #timeline:target ~ #app-chrome #view-servers,
 #timeline:target ~ #app-chrome #view-sessions,
-#timeline:target ~ #app-chrome #view-profiling,
 #timeline:target ~ #app-chrome #view-schema,
 #timeline:target ~ #app-chrome #view-performance {
   display: none !important;
@@ -316,7 +315,6 @@ body {
 #tools:target ~ #app-chrome #view-history,
 #tools:target ~ #app-chrome #view-servers,
 #tools:target ~ #app-chrome #view-sessions,
-#tools:target ~ #app-chrome #view-profiling,
 #tools:target ~ #app-chrome #view-schema,
 #tools:target ~ #app-chrome #view-performance {
   display: none !important;
@@ -329,7 +327,6 @@ body {
 #history:target ~ #app-chrome #view-tools,
 #history:target ~ #app-chrome #view-servers,
 #history:target ~ #app-chrome #view-sessions,
-#history:target ~ #app-chrome #view-profiling,
 #history:target ~ #app-chrome #view-schema,
 #history:target ~ #app-chrome #view-performance {
   display: none !important;
@@ -342,7 +339,6 @@ body {
 #servers:target ~ #app-chrome #view-tools,
 #servers:target ~ #app-chrome #view-history,
 #servers:target ~ #app-chrome #view-sessions,
-#servers:target ~ #app-chrome #view-profiling,
 #servers:target ~ #app-chrome #view-schema,
 #servers:target ~ #app-chrome #view-performance {
   display: none !important;
@@ -355,22 +351,8 @@ body {
 #sessions:target ~ #app-chrome #view-tools,
 #sessions:target ~ #app-chrome #view-history,
 #sessions:target ~ #app-chrome #view-servers,
-#sessions:target ~ #app-chrome #view-profiling,
 #sessions:target ~ #app-chrome #view-schema,
 #sessions:target ~ #app-chrome #view-performance {
-  display: none !important;
-}
-
-#profiling:target ~ #app-chrome #view-profiling {
-  display: block !important;
-}
-#profiling:target ~ #app-chrome #view-timeline,
-#profiling:target ~ #app-chrome #view-tools,
-#profiling:target ~ #app-chrome #view-history,
-#profiling:target ~ #app-chrome #view-servers,
-#profiling:target ~ #app-chrome #view-sessions,
-#profiling:target ~ #app-chrome #view-schema,
-#profiling:target ~ #app-chrome #view-performance {
   display: none !important;
 }
 
@@ -382,7 +364,6 @@ body {
 #schema:target ~ #app-chrome #view-history,
 #schema:target ~ #app-chrome #view-servers,
 #schema:target ~ #app-chrome #view-sessions,
-#schema:target ~ #app-chrome #view-profiling,
 #schema:target ~ #app-chrome #view-performance {
   display: none !important;
 }
@@ -395,7 +376,6 @@ body {
 #performance:target ~ #app-chrome #view-history,
 #performance:target ~ #app-chrome #view-servers,
 #performance:target ~ #app-chrome #view-sessions,
-#performance:target ~ #app-chrome #view-profiling,
 #performance:target ~ #app-chrome #view-schema {
   display: none !important;
 }
@@ -2604,12 +2584,29 @@ textarea {
 .pv-history { list-style: none; margin: 0; padding: 0; font-size: var(--font-size-sm); }
 .pv-history li { padding: 4px 0; border-bottom: 1px solid var(--border-muted); }
 .pv-foot { margin: 0; font-size: var(--font-size-xs); }
+.pv-history-section {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-l);
+  padding: 10px 0 4px;
+  overflow: hidden;
+}
+.pv-history-section > .pv-panel-title { padding: 0 12px; }
+#perf-stats { display: grid; }
+.pv-stat-card {
+  padding: 12px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-m);
+}
+.pv-history-section .pv-muted { font-weight: 400; }
 
 /* Kiosk: the view alone, larger, for a wall screen. Leaving the route removes
    the class (performance.js hide()). */
 body.pv-kiosk header.app-bar,
 body.pv-kiosk #global-banners,
-body.pv-kiosk .pv-hide-in-kiosk { display: none !important; }
+body.pv-kiosk .pv-hide-in-kiosk,
+body.pv-kiosk #pv-history-section { display: none !important; }
 body.pv-kiosk #pv-exit-kiosk { display: inline-flex; }
 body.pv-kiosk .pv { padding: 20px 28px; gap: 16px; }
 body.pv-kiosk .pv-title { font-size: var(--font-size-2xl); }

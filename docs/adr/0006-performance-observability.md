@@ -33,8 +33,8 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
     owner gave blanket sign-off for this work in this project. Slice 1 had already been split into
     three commits; the later slices are one commit each. The secrets/PII scan, lint and vet still run.
 3b. **`#/performance` is the new view.** `#performance` used to be an alias for the Profiling view.
-    It now opens the Performance view. `#history/performance` still opens Profiling, so old links
-    keep working.
+    It now opens the Performance view. Since decision 20, `#profiling` and `#history/performance`
+    open it too.
 
 ### Architecture: observation never waits
 
@@ -110,9 +110,9 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 
 ### UI
 
-14. **Profiling stays.** The new Performance view (`#/performance`, kiosk mode `#/performance?kiosk=1`)
-    is added next to the existing Profiling view and links to it. Whether to merge or retire Profiling
-    is a separate decision for the owner.
+14. **Profiling stays (superseded by decision 20).** The new Performance view (`#/performance`, kiosk
+    mode `#/performance?kiosk=1`) was added next to the existing Profiling view, and merging was left to
+    the owner.
 15. **No chart library.** Sparklines and trend charts are hand-drawn SVG, so the embedded binary does
     not grow.
 16. **How the view is built.** `internal/web/ui/performance.js` renders the view; `index.html` only
@@ -134,6 +134,13 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 19. **A percentile never exceeds the maximum.** A percentile is the upper bound of its histogram
     bucket, capped at the largest value seen, so a single slow call does not read up to 50 % higher
     than it was.
+20. **Profiling is part of Performance.** (Owner, 2026-12-19: "follow your recommendations", which
+    lifted decision 14.) The Profiling tab and view are gone. Everything they had moved unchanged, ids
+    included, into a "History" section of the Performance view: ranges up to 30 days from the capture
+    database, the server filter, the stat cards, the sortable per-tool table, App Health and the debug
+    bundle. `#profiling` and `#history/performance` open Performance. Because this section reads the
+    capture database, it loads when the view opens and when its filters change, never on the
+    live-refresh timer, and it is hidden and not loaded in kiosk mode. `/api/profiling/*` stays.
 
 ## Consequences
 
@@ -148,10 +155,6 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 
 ## Open items
 
-- Whether to merge Profiling into Performance. Recommendation: merge. Keep Profiling's request-level
-  history (slowest requests, per-request breakdown) as a "Requests" panel under Performance, move its
-  store and runtime stats into the Performance tiles, then retire the separate tab and keep
-  `#profiling` as an alias for a release.
 - `events_query` and the live tiles read the monitor's snapshot, which is published once a second, so
   a call shows up there up to a second after it ends.
 - Calls in wrap mode (`shipyard -- <child>`) do not pass through the manager and are not yet

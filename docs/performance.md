@@ -39,7 +39,7 @@ are wide. The non-interference gate is a deterministic test that runs with `make
 | `ManagerSendRequest/capture=on` | The same with capture to SQLite (the normal mode). |
 | `ManagerSendRequest/capture=full_queue` | The same while the database is locked and the capture queue is full, so every capture is dropped. Calls must not slow down. |
 | `JSONRPCParse/{request,response}` | The JSON parse that capture does for every proxied line. |
-| `RecorderRecordRPC` | Recording one sample in the older 256-sample recorder (used by the Profiling view and debug bundle), with parallel callers. |
+| `RecorderRecordRPC` | Recording one sample in the older 256-sample recorder (used by the History section of the Performance view and the debug bundle), with parallel callers. |
 | `RecorderSnapshot` | A reader copying that recorder's full ring. |
 | `MonitorRecordCall` | What a tool call pays to report itself to the performance monitor: one non-blocking channel send, from parallel callers. |
 | `MonitorTick` | The monitor goroutine's once-a-second work with 500 tracked keys: drain, sample `runtime/metrics`, evaluate alerts, publish a snapshot. |

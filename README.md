@@ -33,7 +33,7 @@ Shipyard is a traffic-inspecting proxy and web dashboard for the [Model Context 
 - **Multi-Server Management** -- run multiple MCP servers from a single config file
 - **Auto-Import** -- discover servers from Claude Desktop, Claude Code, and Cursor configs
 - **Session Recording** -- VCR-like cassettes for CI test fixtures (start/stop/export)
-- **Latency Profiling** -- P50/P95 stats per tool and server, color-coded in the dashboard
+- **Performance dashboard** -- live health, memory, goroutines, call rate, p50/p95/p99 latency, error rate and alerts, with 15 min / 1 h / 24 h trends and a kiosk view for a wall screen (`#/performance?kiosk=1`). Its History section keeps the per-tool latency stats (up to 30 days), app health and the debug bundle. The same data is available to MCP clients through the `shipyard__performance_*` tools
 - **Schema Change Detection** -- automatic polling alerts when a server's `tools/list` changes
 - **Server Lifecycle** -- start, stop, restart servers from the dashboard; auto-restart on crash
 - **Tool Conflict Detection** -- identifies duplicate tool names across servers

@@ -62,16 +62,16 @@ func TestPerformanceViewIsATopLevelRoute(t *testing.T) {
 			t.Errorf("missing %q", needle)
 		}
 	}
-	// The tab sits before Profiling.
-	if strings.Index(content, `data-route="performance"`) > strings.Index(content, `data-route="profiling"`) {
-		t.Error("the Performance tab should come before the Profiling tab")
+	// Profiling was merged into Performance (owner, 2026-12-19; ADR-006
+	// decision 20). Its old addresses open Performance; nothing routes to a
+	// separate Profiling view any more.
+	if !strings.Contains(content, `if (hash === 'history/performance' || hash === 'profiling') return 'performance';`) {
+		t.Error("#profiling and #history/performance should open Performance")
 	}
-	// #performance is no longer an alias of Profiling; the old nested route still is.
-	if strings.Contains(content, `hash === 'performance') return 'profiling'`) {
-		t.Error("#performance still opens Profiling")
-	}
-	if !strings.Contains(content, `if (hash === 'history/performance') return 'profiling';`) {
-		t.Error("#history/performance should still open Profiling")
+	for _, gone := range []string{`return 'profiling'`, `baseRoute = 'profiling'`, `navigateRoute('profiling')`, `profiling: document.getElementById`} {
+		if strings.Contains(content, gone) {
+			t.Errorf("still routes to a separate Profiling view: %q", gone)
+		}
 	}
 	// Query parameters (kiosk=1, window=…) do not change the route.
 	if !strings.Contains(content, `location.hash.replace(/^#\/?/, '').split('?')[0]`) {
@@ -139,8 +139,44 @@ func TestPerformanceViewMarkup(t *testing.T) {
 			t.Errorf("window selector: missing %s", w)
 		}
 	}
-	if !strings.Contains(view, `href="#profiling"`) {
-		t.Error("the Performance view should link to Profiling")
+	// The former Profiling view is the "History" section: long ranges from the
+	// capture database, the per-tool table, App Health and the debug bundle.
+	for _, id := range []string{
+		`id="pv-history-section"`, `id="history-performance-view"`, `id="perf-range"`, `id="perf-server"`,
+		`id="perf-debug-bundle-btn"`, `id="perf-app-health"`, `id="perf-table-body"`, `value="30d"`,
+	} {
+		if !strings.Contains(view, id) {
+			t.Errorf("Performance view: missing the former Profiling element %s", id)
+		}
+	}
+	if strings.Contains(view, `href="#profiling"`) {
+		t.Error("the Performance view links to a Profiling view that no longer exists")
+	}
+}
+
+// The history section reads the capture database, so it loads when the view
+// opens (and when its filters change), never on a timer and never in kiosk
+// mode, where a wall screen would query it all day.
+func TestPerformanceHistoryLoadsOnDemandOnly(t *testing.T) {
+	content := readIndexHTML(t)
+	start := strings.Index(content, "function navigateRoute(route)")
+	body := content[start:]
+	if end := strings.Index(body[1:], "\n  function "); end > 0 {
+		body = body[:end+1]
+	}
+	if !strings.Contains(body, `if (!/[?&]kiosk=1(&|$)/.test(location.hash)) loadPerformance();`) {
+		t.Error("navigateRoute should load the history section when Performance opens, except in kiosk mode")
+	}
+	css := readUIFile(t, "ds.css")
+	if !strings.Contains(css, "body.pv-kiosk #pv-history-section") {
+		t.Error("kiosk mode should hide the history section")
+	}
+	js, err := uiFS.ReadFile("ui/performance.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(js), "loadPerformance") || strings.Contains(string(js), "/api/profiling") {
+		t.Error("performance.js refreshes on a timer and must not load the capture-database history")
 	}
 }
 
@@ -177,5 +213,34 @@ func TestPerformanceScriptIsServed(t *testing.T) {
 	}
 	if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
 		t.Fatalf("Content-Type = %q", ct)
+	}
+}
+
+// The History section's four range stat cards (Total Calls, Avg Latency,
+// P95, Error Rate) used the .detail-panel class, which ds.css hides (it is
+// the Traffic detail drawer), so they never showed, in the old Profiling
+// view either.
+func TestPerformanceHistoryStatCardsAreVisible(t *testing.T) {
+	content := readIndexHTML(t)
+	start := strings.Index(content, `<div id="perf-stats"`)
+	if start == -1 {
+		t.Fatal("perf-stats not found")
+	}
+	block := content[start:]
+	block = block[:strings.Index(block, `<!-- Color Legend -->`)]
+	if strings.Contains(block, `class="detail-panel"`) {
+		t.Error("perf-stats cards use .detail-panel, which is display:none")
+	}
+	if n := strings.Count(block, `class="pv-stat-card"`); n != 4 {
+		t.Errorf("perf-stats: %d pv-stat-card cards, want 4", n)
+	}
+	css := readUIFile(t, "ds.css")
+	if !strings.Contains(css, ".pv-stat-card {") {
+		t.Error("ds.css: missing .pv-stat-card")
+	}
+	// loadPerformance shows the cards by clearing the inline display, which
+	// also dropped the intended grid; the grid has to come from ds.css.
+	if !strings.Contains(css, "#perf-stats { display: grid; }") {
+		t.Error("ds.css: #perf-stats must be a grid when shown")
 	}
 }

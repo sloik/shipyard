@@ -5036,7 +5036,9 @@ func TestSPECBUG133_Phase4TabsAreTopLevelAndTokensExcluded(t *testing.T) {
 		label string
 	}{
 		{`data-route="sessions"`, "Sessions"},
-		{`data-route="profiling"`, "Profiling"},
+		// Profiling was merged into Performance at the owner's request
+		// (2026-12-19, ADR-006 decision 20).
+		{`data-route="performance"`, "Performance"},
 		{`data-route="schema"`, "Schema"},
 	} {
 		if !strings.Contains(nav, tab.route) {
@@ -5049,6 +5051,9 @@ func TestSPECBUG133_Phase4TabsAreTopLevelAndTokensExcluded(t *testing.T) {
 	if strings.Contains(nav, `data-route="tokens"`) || strings.Contains(nav, `>Tokens<`) {
 		t.Error("SPEC-BUG-133 FAIL (AC 6): Tokens must not return to the top-level nav")
 	}
+	if strings.Contains(nav, `data-route="profiling"`) {
+		t.Error("ADR-006 decision 20: Profiling is part of Performance and has no tab of its own")
+	}
 }
 
 func TestSPECBUG133_Phase4RoutesRenderExistingViews(t *testing.T) {
@@ -5060,10 +5065,10 @@ func TestSPECBUG133_Phase4RoutesRenderExistingViews(t *testing.T) {
 
 	required := []string{
 		`id="sessions" class="route-target"`,
-		`id="profiling" class="route-target"`,
+		`id="performance" class="route-target"`,
 		`id="schema" class="route-target"`,
 		`id="view-sessions" class="route-view"`,
-		`id="view-profiling" class="route-view"`,
+		`id="view-performance" class="route-view"`,
 		`id="view-schema" class="route-view"`,
 		`id="history-sessions-view"`,
 		`id="history-performance-view"`,
@@ -5073,6 +5078,19 @@ func TestSPECBUG133_Phase4RoutesRenderExistingViews(t *testing.T) {
 		if !strings.Contains(content, needle) {
 			t.Errorf("SPEC-BUG-133 FAIL (AC 2): missing %q", needle)
 		}
+	}
+
+	// ADR-006 decision 20: the former Profiling view is a section of the
+	// Performance view, with its ids unchanged.
+	for _, gone := range []string{`id="view-profiling"`, `id="profiling" class="route-target"`} {
+		if strings.Contains(content, gone) {
+			t.Errorf("ADR-006 decision 20: %q should be gone (Profiling is part of Performance)", gone)
+		}
+	}
+	perfStart := strings.Index(content, `<main id="view-performance"`)
+	perfEnd := perfStart + strings.Index(content[perfStart:], `</main>`)
+	if hist := strings.Index(content, `id="history-performance-view"`); perfStart == -1 || hist < perfStart || hist > perfEnd {
+		t.Error("ADR-006 decision 20: history-performance-view must be inside view-performance")
 	}
 
 	if strings.Index(content, `<main id="view-history"`) > strings.Index(content, `<main id="view-sessions"`) {
@@ -5093,9 +5111,9 @@ func TestSPECBUG133_OldNestedRouteAliasesResolveCleanly(t *testing.T) {
 
 	aliases := []string{
 		`if (hash === 'history/sessions') return 'sessions';`,
-		// #performance opens the Performance view since ADR-006 (decision 3b);
-		// the old nested route still opens Profiling.
-		`if (hash === 'history/performance') return 'profiling';`,
+		// Profiling was merged into Performance (ADR-006 decision 20): both
+		// old addresses open the Performance view.
+		`if (hash === 'history/performance' || hash === 'profiling') return 'performance';`,
 		`if (hash === 'servers/schema') return 'schema';`,
 	}
 	for _, alias := range aliases {
@@ -5106,7 +5124,7 @@ func TestSPECBUG133_OldNestedRouteAliasesResolveCleanly(t *testing.T) {
 	for _, loader := range []string{
 		`if (baseRoute === 'sessions')`,
 		`loadSessions();`,
-		`if (baseRoute === 'profiling')`,
+		`if (baseRoute === 'performance')`,
 		`loadPerformance();`,
 		`if (baseRoute === 'schema')`,
 		`showSchemaView();`,
