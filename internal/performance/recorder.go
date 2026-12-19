@@ -29,19 +29,23 @@ type RPCSample struct {
 	DurationMs int64     `json:"duration_ms"`
 }
 
-// Recorder keeps bounded, redacted runtime performance samples.
+// Recorder keeps bounded, redacted runtime performance samples. Recording runs
+// on the request path, so it is O(1) and does not allocate: each kind of sample
+// is kept in a fixed-size ring that overwrites its oldest entry.
 type Recorder struct {
-	mu         sync.RWMutex
-	maxSamples int
-	http       []HTTPSample
-	rpc        []RPCSample
+	mu   sync.RWMutex
+	http ring[HTTPSample]
+	rpc  ring[RPCSample]
 }
 
 func NewRecorder(maxSamples int) *Recorder {
 	if maxSamples <= 0 {
 		maxSamples = DefaultMaxSamples
 	}
-	return &Recorder{maxSamples: maxSamples}
+	return &Recorder{
+		http: newRing[HTTPSample](maxSamples),
+		rpc:  newRing[RPCSample](maxSamples),
+	}
 }
 
 func (r *Recorder) RecordHTTP(sample HTTPSample) {
@@ -52,8 +56,8 @@ func (r *Recorder) RecordHTTP(sample HTTPSample) {
 		sample.Timestamp = time.Now().UTC()
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.http = appendBounded(r.http, sample, r.maxSamples)
+	r.http.add(sample)
+	r.mu.Unlock()
 }
 
 func (r *Recorder) RecordRPC(sample RPCSample) {
@@ -64,36 +68,59 @@ func (r *Recorder) RecordRPC(sample RPCSample) {
 		sample.Timestamp = time.Now().UTC()
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.rpc = appendBounded(r.rpc, sample, r.maxSamples)
+	r.rpc.add(sample)
+	r.mu.Unlock()
 }
 
+// HTTP returns a copy of the HTTP samples, oldest first.
 func (r *Recorder) HTTP() []HTTPSample {
 	if r == nil {
 		return nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return append([]HTTPSample(nil), r.http...)
+	return r.http.snapshot()
 }
 
+// RPC returns a copy of the RPC samples, oldest first.
 func (r *Recorder) RPC() []RPCSample {
 	if r == nil {
 		return nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return append([]RPCSample(nil), r.rpc...)
+	return r.rpc.snapshot()
 }
 
-func appendBounded[T any](items []T, item T, limit int) []T {
-	items = append(items, item)
-	if len(items) <= limit {
-		return items
+// ring is a fixed-capacity buffer that overwrites its oldest item. It is not
+// safe for concurrent use.
+type ring[T any] struct {
+	items []T
+	next  int // index the next item is written to
+	full  bool
+}
+
+func newRing[T any](capacity int) ring[T] {
+	return ring[T]{items: make([]T, capacity)}
+}
+
+func (r *ring[T]) add(item T) {
+	r.items[r.next] = item
+	r.next++
+	if r.next == len(r.items) {
+		r.next = 0
+		r.full = true
 	}
-	out := make([]T, limit)
-	copy(out, items[len(items)-limit:])
-	return out
+}
+
+// snapshot returns a copy of the items, oldest first.
+func (r *ring[T]) snapshot() []T {
+	if !r.full {
+		return append([]T(nil), r.items[:r.next]...)
+	}
+	out := make([]T, 0, len(r.items))
+	out = append(out, r.items[r.next:]...)
+	return append(out, r.items[:r.next]...)
 }
 
 // ResponseRecorder captures status and byte count without observing payloads.

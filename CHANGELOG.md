@@ -11,6 +11,7 @@
 - `/api/performance/runtime` store stats now include `jsonl_total_bytes`, `last_prune_at` and `last_prune_rows_deleted`.
 
 ### Fixed
+- Recording a runtime performance sample no longer copies the whole 256-sample buffer once it is full. Every tool call and HTTP request used to allocate about 70 KB for this; recording is now O(1) with no allocation.
 - A slow or locked capture database no longer delays tool calls or HTTP responses. Traffic entries are stored by one bounded background writer (10,000 entries, 64 MiB; overflow is dropped and counted), and performance samples are merged in memory and written every 5 seconds. `/api/performance/runtime` store stats now include `capture_queued` and `capture_dropped`.
 
 ### Tests

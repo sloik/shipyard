@@ -58,3 +58,39 @@ func TestRPCResultFromResponse_DetectsJSONRPCErrorWithoutPayload(t *testing.T) {
 		t.Fatalf("result = %q, want error", got)
 	}
 }
+
+// Recording runs on the request path of every tool call and HTTP request, so it
+// must cost O(1) and allocate nothing, even once the buffer is full. It used to
+// copy the whole buffer (about 68 KB) on every sample.
+func TestRecorder_RecordingAtCapacityDoesNotAllocate(t *testing.T) {
+	rec := NewRecorder(DefaultMaxSamples)
+	rpc := RPCSample{Timestamp: time.Now(), Server: "s", Method: "tools/call", Result: "ok"}
+	httpSample := HTTPSample{Timestamp: time.Now(), Method: http.MethodGet, Route: "/x"}
+	for i := 0; i < 2*DefaultMaxSamples; i++ {
+		rec.RecordRPC(rpc)
+		rec.RecordHTTP(httpSample)
+	}
+	if allocs := testing.AllocsPerRun(1000, func() { rec.RecordRPC(rpc) }); allocs != 0 {
+		t.Errorf("RecordRPC allocates %.1f times per call at capacity, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(1000, func() { rec.RecordHTTP(httpSample) }); allocs != 0 {
+		t.Errorf("RecordHTTP allocates %.1f times per call at capacity, want 0", allocs)
+	}
+}
+
+// Snapshots stay oldest-first after the ring wraps many times.
+func TestRecorder_SnapshotOrderAfterWrap(t *testing.T) {
+	rec := NewRecorder(3)
+	for i := 1; i <= 10; i++ {
+		rec.RecordRPC(RPCSample{DurationMs: int64(i)})
+	}
+	got := rec.RPC()
+	if len(got) != 3 || got[0].DurationMs != 8 || got[1].DurationMs != 9 || got[2].DurationMs != 10 {
+		t.Fatalf("got %+v, want durations 8, 9, 10", got)
+	}
+	// The snapshot is a copy: later samples do not change it.
+	rec.RecordRPC(RPCSample{DurationMs: 11})
+	if got[0].DurationMs != 8 {
+		t.Fatalf("snapshot changed after a later record: %+v", got)
+	}
+}
