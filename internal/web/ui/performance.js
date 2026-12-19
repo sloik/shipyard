@@ -352,7 +352,7 @@
       { metric: 'latency_p50_ms', label: 'p50', cls: 'pv-s1' },
       { metric: 'latency_p95_ms', label: 'p95', cls: 'pv-s2' },
       { metric: 'latency_p99_ms', label: 'p99', cls: 'pv-s3' }] },
-    { id: 'traffic', title: 'Calls and errors per second', format: fmtRate, series: [
+    { id: 'traffic', title: 'Call and error rate', format: fmtRate, series: [
       { metric: 'calls_per_s', label: 'calls', cls: 'pv-s1' },
       { metric: 'errors_per_s', label: 'errors', cls: 'pv-s2' }] },
     { id: 'memory', title: 'Memory', format: fmtBytes, series: [

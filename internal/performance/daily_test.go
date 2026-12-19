@@ -230,3 +230,24 @@ func TestSeries_CurrentSlotRateUsesElapsedTime(t *testing.T) {
 		t.Fatalf("today's errors/s = %v, want %v", v, 108/elapsed)
 	}
 }
+
+// Early in a slot the elapsed time is tiny; dividing by it would turn one
+// call into a spike. The divisor is at least a quarter of the step.
+func TestSeries_CurrentSlotRateHasNoEarlySpike(t *testing.T) {
+	m := monitorFrom(dayT0)
+	m.RecordCall(call("alpha", "search", time.Millisecond, false))
+	m.Tick(dayT0.Add(2 * time.Second))
+	for _, w := range []struct {
+		window  string
+		divisor float64
+	}{{"7d", 86400 / 4}, {"1h", 60 / 4}} {
+		r := mustSeries(t, m.Snapshot(), SeriesQuery{Metric: "calls_per_s", Window: w.window})
+		last := r.Points[len(r.Points)-1]
+		if last.V == nil || *last.V > 1/w.divisor*1.001 {
+			t.Errorf("%s: one call 2 s into the slot reads %v/s, want at most 1/%v", w.window, last.V, w.divisor)
+		}
+		if float64(r.LastSeconds) != w.divisor {
+			t.Errorf("%s: last_seconds = %d, want the divisor %v", w.window, r.LastSeconds, w.divisor)
+		}
+	}
+}

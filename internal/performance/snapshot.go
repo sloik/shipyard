@@ -197,8 +197,9 @@ type SeriesResult struct {
 	Tool        string `json:"tool,omitempty"`
 	Window      string `json:"window"`
 	StepSeconds int64  `json:"step_seconds"`
-	// LastSeconds is how much of the last point's step has passed; rates in
-	// that point are per second of this time (it is the current slot).
+	// LastSeconds is what rates in the last point (the current slot) are
+	// divided by: the seconds that have passed, but at least a quarter of
+	// the step, so one early call does not read as a spike.
 	LastSeconds int64         `json:"last_seconds"`
 	Points      []SeriesPoint `json:"points"`
 }
@@ -381,7 +382,7 @@ func (s *Snapshot) Series(q SeriesQuery) (SeriesResult, error) {
 		Window: window, StepSeconds: step, Points: make([]SeriesPoint, 0, n)}
 	last := s.sec - mod(s.sec, step)
 	first := last - (n-1)*step
-	res.LastSeconds = s.sec - last + 1
+	res.LastSeconds = currentSlotDivisor(s.sec, last, step)
 	if def.source == srcGauge {
 		res.Points = gaugePoints(gauges, def.gauge, first, n, step)
 		return res, nil
@@ -390,12 +391,19 @@ func (s *Snapshot) Series(q SeriesQuery) (SeriesResult, error) {
 		c := sumCalls(calls, t, t+step-1)
 		p := SeriesPoint{T: t}
 		// The current slot is not over: a rate is per second of it so far.
-		if v, ok := def.calls(&c, min(step, s.sec-t+1)); ok {
+		if v, ok := def.calls(&c, currentSlotDivisor(s.sec, t, step)); ok {
 			p.V = &v
 		}
 		res.Points = append(res.Points, p)
 	}
 	return res, nil
+}
+
+// currentSlotDivisor is the time a rate in the slot starting at t is per:
+// the whole step for a finished slot; for the current one the seconds that
+// have passed, but at least a quarter of the step.
+func currentSlotDivisor(now, t, step int64) int64 {
+	return min(step, max(now-t+1, step/4, 1))
 }
 
 // mergeKeyViews sums several keys into one ring view (for a tool name shared

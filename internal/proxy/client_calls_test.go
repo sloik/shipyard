@@ -144,14 +144,24 @@ func TestWrapModeClientCallsAreCounted(t *testing.T) {
 		t.Fatalf("dashboard call: %v", err)
 	}
 
-	mon.Tick(now.Add(time.Second))
-	stats, err := mon.Snapshot().ToolStats(performance.ToolStatsQuery{Window: "15m"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := map[string]performance.ToolStat{}
-	for _, s := range stats {
-		got[s.Method+" "+s.Tool] = s
+	// A client call is recorded just after the client gets its reply, so
+	// wait (briefly) until the expected calls are in.
+	var stats []performance.ToolStat
+	var got map[string]performance.ToolStat
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		mon.Tick(now.Add(time.Second))
+		var err error
+		if stats, err = mon.Snapshot().ToolStats(performance.ToolStatsQuery{Window: "15m"}); err != nil {
+			t.Fatal(err)
+		}
+		got = map[string]performance.ToolStat{}
+		for _, s := range stats {
+			got[s.Method+" "+s.Tool] = s
+		}
+		if got["tools/call fail"].Calls >= 1 && got["tools/call echo"].Calls >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if s := got["tools/call echo"]; s.Calls != 2 {
 		t.Errorf("echo: %d calls, want 2 (one from the client, one from the dashboard): %+v", s.Calls, stats)

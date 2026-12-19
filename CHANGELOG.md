@@ -28,7 +28,7 @@
 - `/api/performance/runtime` store stats now include `jsonl_total_bytes`, `last_prune_at` and `last_prune_rows_deleted`.
 
 ### Fixed
-- A rate in the time slot still in progress (calls/s, errors/s, HTTP requests/s) is now per second of the slot so far; before, the current minute (and now today) showed as a dip. Series include `last_seconds`.
+- A rate in the time slot still in progress (calls/s, errors/s, HTTP requests/s) is now per second of the slot so far (at least a quarter of the step, so an early call is no spike); before, the current minute (and now today) showed as a dip. Series include `last_seconds`.
 - If the saved performance history cannot be read at startup, Shipyard retries (1 s, doubling, at most 1 min) and saves nothing until it works. Before, it restored nothing and started saving, which could replace stored rows with only the current run's data.
 - The four range stat cards of the latency history (Total Calls, Avg Latency, P95 Latency, Error Rate) were never visible: they used the Traffic drawer's hidden `.detail-panel` class. They now show, in a grid.
 - Data race between a child starting and the first request to it: the managed proxy's stdin writer is now attached and read atomically. It dated from the first Tool Browser version and showed up once a test ran a real child under `-race`.

@@ -352,19 +352,14 @@ func (p *Proxy) pipeAndTap(ctx context.Context, src io.Reader, dst io.Writer, di
 		// If managed and this is from the child (server→client), check if it's
 		// a response to a manager-initiated request. If so, route it to the
 		// response tracker instead of the parent client's stdout.
+		var receivedAt time.Time // set for a child message bound for the client
 		if p.managed != nil && direction == capture.DirectionServerToClient {
 			ts := time.Now()
 			p.captureMessage(raw, direction, ts)
 			if p.managed.HandleChildOutput(raw) {
 				continue
 			}
-			// Not the Manager's: a response to the client on stdin (wrap mode).
-			if mon := p.monitor(); mon != nil {
-				if ev, ok := p.clientCalls.response(raw, ts); ok {
-					ev.Server = p.name
-					mon.RecordCall(ev)
-				}
-			}
+			receivedAt = ts
 		}
 
 		// Write to destination first (don't delay the proxy)
@@ -388,6 +383,18 @@ func (p *Proxy) pipeAndTap(ctx context.Context, src io.Reader, dst io.Writer, di
 		// before the response tracker observed them.
 		if p.managed == nil || direction != capture.DirectionServerToClient {
 			p.captureMessage(raw, direction, time.Now())
+		}
+
+		// Not the Manager's: maybe the response to a call the client made on
+		// stdin (wrap mode). Paired after the client has it, so the decode
+		// does not delay it; the duration ends when the child answered.
+		if !receivedAt.IsZero() {
+			if mon := p.monitor(); mon != nil {
+				if ev, ok := p.clientCalls.response(raw, receivedAt); ok {
+					ev.Server = p.name
+					mon.RecordCall(ev)
+				}
+			}
 		}
 	}
 

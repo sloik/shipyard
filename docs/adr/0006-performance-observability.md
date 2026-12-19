@@ -171,8 +171,9 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
       servers × 90 days ≈ 23 MB if every key had calls on every day; typical use is far less, as
       slots are allocated only for days with calls. Storage: one row per key per day.
     - *The current slot is a rate so far.* A per-second rate in the slot still in progress is
-      divided by the seconds that have passed, not the full step, so today never shows as a dip;
-      `last_seconds` in a series says how much of the last point has passed. Daily charts label
+      divided by the seconds that have passed, not the full step, so today does not show as a dip.
+      The divisor is at least a quarter of the step, so one call just after midnight UTC (or at the
+      start of a minute) is not a spike; `last_seconds` in a series is that divisor. Daily charts label
       points with UTC dates, the tooltip marks today "(so far)", and rates under 0.01/s read per
       hour. The "Calls" column compares the last 24 hours with the average baseline day.
     - *Known gap:* versions before this one saved no day rows, so daily history starts on the day
@@ -188,8 +189,11 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
     nothing is counted twice). Notifications, the client's answers to the child and requests from
     the child are ignored. The pending map is bounded (1,024 calls; when full, unanswered calls
     older than 10 minutes are dropped and further requests go untracked) and is only touched by the
-    client and child readers. Costs one small JSON decode per message in each direction, and only
-    when a monitor is set. A call that never gets a response is not counted (no timeout event).
+    client and child readers. Cost, only when a monitor is set: one JSON decode of each line in
+    each direction (about 0.6 µs for a small message, growing with its size). The request side runs
+    before the line is forwarded, because the request must be tracked before its response can
+    arrive; the response side runs after the client has the line. A call that never gets a
+    response is not counted (no timeout event).
 
 ## Consequences
 
