@@ -18,6 +18,8 @@ type Snapshot struct {
 	calls1s, calls1m   ringView[callStats]
 	http1s, http1m     ringView[callStats]
 	gauges1s, gauges1m ringView[gaugeStats]
+	calls1d, http1d    ringView[callStats]
+	gauges1d           ringView[gaugeStats]
 	tools              []*keyView
 	servers            map[string]*keyView
 	events             []Event
@@ -78,6 +80,7 @@ type keyView struct {
 	key      toolKey
 	minute   ringView[callStats]
 	hour     ringView[callStats]
+	day      ringView[callStats]
 	lastSeen int64
 }
 
@@ -95,6 +98,9 @@ func (m *Monitor) buildSnapshotLocked(now time.Time) *Snapshot {
 		http1m:   st.http1m.view(sec),
 		gauges1s: st.gauges1s.view(sec),
 		gauges1m: st.gauges1m.view(sec),
+		calls1d:  st.calls1d.view(sec),
+		http1d:   st.http1d.view(sec),
+		gauges1d: st.gauges1d.view(sec),
 		tools:    make([]*keyView, 0, len(st.tools)),
 		servers:  make(map[string]*keyView, len(st.servers)),
 		events:   st.events[:len(st.events):len(st.events)],
@@ -160,7 +166,7 @@ func (m *Monitor) buildSnapshotLocked(now time.Time) *Snapshot {
 // viewLocked rebuilds the key's view only when it changed since the last one.
 func (k *keyState) viewLocked(sec int64) *keyView {
 	if k.dirty || k.view == nil {
-		k.view = &keyView{key: k.key, minute: k.minute.view(sec), hour: k.hour.view(sec), lastSeen: k.lastSeen}
+		k.view = &keyView{key: k.key, minute: k.minute.view(sec), hour: k.hour.view(sec), day: k.day.view(sec), lastSeen: k.lastSeen}
 		k.dirty = false
 	}
 	return k.view
@@ -265,7 +271,16 @@ var windows = map[string]windowSpec{
 	"15m": {900, 5},
 	"1h":  {3600, 60},
 	"24h": {86400, 300},
+	// Daily windows, one point per UTC day, kept for DayRetention days.
+	"7d":  {7 * daySeconds, daySeconds},
+	"30d": {30 * daySeconds, daySeconds},
+	"90d": {90 * daySeconds, daySeconds},
 }
+
+// WindowNames lists the accepted windows, shortest first.
+var WindowNames = []string{"15m", "1h", "24h", "7d", "30d", "90d"}
+
+func isDaily(spec windowSpec) bool { return spec.defaultStep == daySeconds }
 
 func parseWindow(w string) (string, windowSpec, error) {
 	if w == "" {
@@ -273,7 +288,7 @@ func parseWindow(w string) (string, windowSpec, error) {
 	}
 	spec, ok := windows[w]
 	if !ok {
-		return "", windowSpec{}, fmt.Errorf("unknown window %q (use 15m, 1h or 24h)", w)
+		return "", windowSpec{}, fmt.Errorf("unknown window %q (use 15m, 1h, 24h, 7d, 30d or 90d)", w)
 	}
 	return w, spec, nil
 }
@@ -311,15 +326,25 @@ func (s *Snapshot) Series(q SeriesQuery) (SeriesResult, error) {
 				}
 			}
 		}
-		base = 60
-		if window == "24h" {
-			base = 3600
+		switch {
+		case isDaily(spec):
+			base, calls = daySeconds, mergeKeyViews(views, func(v *keyView) ringView[callStats] { return v.day }, daySeconds)
+		case window == "24h":
+			base, calls = 3600, mergeKeyViews(views, func(v *keyView) ringView[callStats] { return v.hour }, 3600)
+		default:
+			base, calls = 60, mergeKeyViews(views, func(v *keyView) ringView[callStats] { return v.minute }, 60)
 		}
-		calls = mergeKeyViews(views, window == "24h")
+	case def.source == srcGauge && isDaily(spec):
+		gauges, base = s.gauges1d, daySeconds
 	case def.source == srcGauge:
 		gauges, base = s.gauges1s, 1
 		if window != "15m" {
 			gauges, base = s.gauges1m, 60
+		}
+	case isDaily(spec):
+		calls, base = s.calls1d, daySeconds
+		if def.source == srcHTTP {
+			calls = s.http1d
 		}
 	default:
 		calls, base = s.calls1s, 1
@@ -370,18 +395,9 @@ func (s *Snapshot) Series(q SeriesQuery) (SeriesResult, error) {
 
 // mergeKeyViews sums several keys into one ring view (for a tool name shared
 // by several servers). A single key is returned as it is.
-func mergeKeyViews(views []*keyView, hourly bool) ringView[callStats] {
-	pick := func(v *keyView) ringView[callStats] {
-		if hourly {
-			return v.hour
-		}
-		return v.minute
-	}
+func mergeKeyViews(views []*keyView, pick func(*keyView) ringView[callStats], step int64) ringView[callStats] {
 	if len(views) == 0 {
-		if hourly {
-			return ringView[callStats]{step: 3600}
-		}
-		return ringView[callStats]{step: 60}
+		return ringView[callStats]{step: step}
 	}
 	if len(views) == 1 {
 		return pick(views[0])
@@ -469,7 +485,7 @@ func gaugePoints(v ringView[gaugeStats], g int, first, n, step int64) []SeriesPo
 type ToolStatsQuery struct {
 	Server string
 	Tool   string
-	Window string // 15m, 1h (default), 24h
+	Window string // 15m, 1h (default), 24h, 7d, 30d, 90d
 	Sort   string // calls (default), errors, error_rate, p95, max
 	Limit  int    // default 20, at most 200
 }
@@ -523,9 +539,13 @@ func (s *Snapshot) ToolStats(q ToolStatsQuery) ([]ToolStat, error) {
 			continue
 		}
 		var c callStats
-		if window == "24h" {
+		switch {
+		case isDaily(spec): // whole days, today included, like the series
+			today := s.sec - mod(s.sec, daySeconds)
+			c = sumCalls(v.day, today-(spec.span/daySeconds-1)*daySeconds, s.sec)
+		case window == "24h":
 			c = sumCalls(v.hour, s.sec-spec.span+1, s.sec)
-		} else {
+		default:
 			c = sumCalls(v.minute, s.sec-spec.span+1, s.sec)
 		}
 		if c.count == 0 {

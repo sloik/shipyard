@@ -99,36 +99,65 @@ func (s *Server) saveAlertRules() {
 	s.scheduleRollupFlushLocked()
 }
 
+// loadPerformanceHistoryFromStore reads the saved trends (daily rows back
+// DayRetention days), alert history and alert rules.
+func (s *Server) loadPerformanceHistoryFromStore() (capture.PerformanceSeriesBatch, string, error) {
+	now := time.Now()
+	batch, err := s.store.LoadPerformanceSeries(now.Add(-25*time.Hour),
+		now.Add(-performance.DayRetention*24*time.Hour), performance.DefaultAlertHistory)
+	if err != nil {
+		return batch, "", err
+	}
+	rules, _, err := s.store.PerformanceSetting(alertRulesSetting)
+	return batch, rules, err
+}
+
 // restorePerformance loads saved trends, alert history and alert rules into
 // the monitor. Start runs it in the background; until it finishes the
-// monitor does not save anything (a write could replace a saved row).
+// monitor does not save anything (a write could replace a saved row). A
+// failed load is retried until it works or ctx ends: restoring nothing would
+// let the monitor save today's daily rows over the stored ones.
 func (s *Server) restorePerformance(ctx context.Context) {
 	if s.store == nil {
 		s.monitor.Restore(performance.PersistBatch{})
 		return
+	}
+	load := s.loadPerformanceHistory
+	if load == nil {
+		load = s.loadPerformanceHistoryFromStore
 	}
 	type loaded struct {
 		batch capture.PerformanceSeriesBatch
 		rules string
 		err   error
 	}
-	done := make(chan loaded, 1)
-	go func() {
-		var l loaded
-		l.batch, l.err = s.store.LoadPerformanceSeries(time.Now().Add(-25*time.Hour), performance.DefaultAlertHistory)
-		if l.err == nil {
-			l.rules, _, l.err = s.store.PerformanceSetting(alertRulesSetting)
-		}
-		done <- l
-	}()
-	var l loaded
-	select {
-	case l = <-done:
-	case <-ctx.Done():
-		return
+	delay := s.restoreRetryDelay
+	if delay <= 0 {
+		delay = time.Second
 	}
-	if l.err != nil {
-		slog.Warn("performance history not restored", "error", l.err)
+	var l loaded
+	for {
+		done := make(chan loaded, 1)
+		go func() {
+			var r loaded
+			r.batch, r.rules, r.err = load()
+			done <- r
+		}()
+		select {
+		case l = <-done:
+		case <-ctx.Done():
+			return
+		}
+		if l.err == nil {
+			break
+		}
+		slog.Warn("performance history not loaded yet; retrying", "error", l.err, "retry_in", delay)
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return
+		}
+		delay = min(2*delay, time.Minute)
 	}
 
 	saved := performance.PersistBatch{Rows: make([]performance.PersistRow, 0, len(l.batch.Rows))}

@@ -649,9 +649,9 @@ func TestSPECBUG042_GatewayCatalogUsesSnapshotNotLiveRPC(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	// 9 Shipyard built-in tools (4 management + 5 performance, ADR-006) + 2 alpha snapshot tools = 11 total.
-	if len(resp.Tools) != 11 {
-		t.Fatalf("SPEC-BUG-042 FAIL (AC 1): expected 11 tools (9 shipyard + 2 from snapshot), got %d — gatewayCatalog may be using live RPC instead of snapshot cache", len(resp.Tools))
+	// 10 Shipyard built-in tools (4 management + 6 performance, ADR-006) + 2 alpha snapshot tools = 12 total.
+	if len(resp.Tools) != 12 {
+		t.Fatalf("SPEC-BUG-042 FAIL (AC 1): expected 12 tools (10 shipyard + 2 from snapshot), got %d — gatewayCatalog may be using live RPC instead of snapshot cache", len(resp.Tools))
 	}
 	names := make(map[string]bool, len(resp.Tools))
 	for _, tool := range resp.Tools {
@@ -767,10 +767,10 @@ func TestHandleGatewayTools_FiltersDisabledEntries(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	// 9 Shipyard built-in tools (always enabled; 4 management + 5 performance, ADR-006)
-	// + 1 alpha__read_file (write_file disabled, beta server disabled) = 10.
-	if len(resp.Tools) != 10 {
-		t.Fatalf("expected 10 enabled tools (9 shipyard + alpha__read_file), got %d", len(resp.Tools))
+	// 10 Shipyard built-in tools (always enabled; 4 management + 6 performance, ADR-006)
+	// + 1 alpha__read_file (write_file disabled, beta server disabled) = 11.
+	if len(resp.Tools) != 11 {
+		t.Fatalf("expected 11 enabled tools (10 shipyard + alpha__read_file), got %d", len(resp.Tools))
 	}
 	// The last tool should be alpha__read_file.
 	lastTool := resp.Tools[len(resp.Tools)-1]
@@ -793,10 +793,10 @@ func TestHandleGatewayTools_FiltersDisabledEntries(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal include_disabled: %v", err)
 	}
-	// 9 Shipyard built-in tools (4 management + 5 performance, ADR-006) + 3 child tools
-	// (alpha__read_file, alpha__write_file disabled, beta__chat server-disabled) = 12.
-	if len(resp.Tools) != 12 {
-		t.Fatalf("expected 12 tools with disabled included (9 shipyard + 3 child), got %d", len(resp.Tools))
+	// 10 Shipyard built-in tools (4 management + 6 performance, ADR-006) + 3 child tools
+	// (alpha__read_file, alpha__write_file disabled, beta__chat server-disabled) = 13.
+	if len(resp.Tools) != 13 {
+		t.Fatalf("expected 13 tools with disabled included (10 shipyard + 3 child), got %d", len(resp.Tools))
 	}
 	var foundDisabledTool, foundDisabledServer bool
 	for _, item := range resp.Tools {
@@ -880,8 +880,8 @@ func TestSPEC044_ServersFirstEntryIsShipyard(t *testing.T) {
 	if !first.IsSelf {
 		t.Errorf("AC 1: expected first entry is_self=true")
 	}
-	if first.ToolCount != 9 { // 4 management + 5 performance tools (ADR-006)
-		t.Errorf("AC 1: expected 9 tools in self-entry, got %d", first.ToolCount)
+	if first.ToolCount != 10 { // 4 management + 6 performance tools (ADR-006)
+		t.Errorf("AC 1: expected 10 tools in self-entry, got %d", first.ToolCount)
 	}
 }
 

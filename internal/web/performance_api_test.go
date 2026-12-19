@@ -197,3 +197,17 @@ func TestMonitorPublishesToWebSocketHub(t *testing.T) {
 		t.Fatal("no performance message published")
 	}
 }
+
+func TestPerformanceCompareEndpoint(t *testing.T) {
+	srv := newTestServer(t)
+	srv.Monitor().RecordCall(perfCall("alpha", "search", 10*time.Millisecond, false))
+	srv.Monitor().Tick(time.Now())
+
+	var res performance.CompareResult
+	getJSON(t, srv.handlePerformanceCompare, "/api/performance/compare?baseline_days=14&min_calls=1&server=alpha", http.StatusOK, &res)
+	if res.BaselineDays != 14 || len(res.Tools) != 1 || res.Tools[0].Verdict == "" {
+		t.Fatalf("compare = %+v", res)
+	}
+	getJSON(t, srv.handlePerformanceCompare, "/api/performance/compare?baseline_days=abc", http.StatusBadRequest, nil)
+	getJSON(t, srv.handlePerformanceCompare, "/api/performance/compare?baseline_days=400", http.StatusBadRequest, nil)
+}

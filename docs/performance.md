@@ -13,8 +13,18 @@ a few times with a low p95 threshold. `TestSlowStubToolFiresLatencyAlertSeenThro
 same.
 
 The same data is available to MCP clients through the `shipyard__performance_summary`,
-`shipyard__performance_metrics`, `shipyard__performance_alerts`, `shipyard__tool_stats` and
-`shipyard__events_query` tools (see the README).
+`shipyard__performance_metrics`, `shipyard__performance_alerts`, `shipyard__tool_stats`,
+`shipyard__performance_compare` and `shipyard__events_query` tools (see the README).
+
+### Long-term history: is performance going up or down?
+
+Besides the 15m/1h/24h trends, Shipyard keeps one summary per UTC day for 90 days, for itself and
+for each server and tool: calls, errors, average, p50/p95/p99 and maximum latency, and Shipyard's
+daily peak memory and goroutines. Pick 7d, 30d or 90d on the dashboard, or pass `window=30d` to
+`performance_metrics` and `tool_stats`. The "Up or down?" panel (and `performance_compare`,
+`GET /api/performance/compare?baseline_days=7`) compares each tool's last 24 hours with the days
+before and flags tools that got slower or fail more often. Daily history starts on the day this
+version was installed.
 
 ## Benchmarks
 

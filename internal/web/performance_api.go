@@ -150,6 +150,29 @@ func (s *Server) handlePerformanceTools(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"tools": stats})
 }
 
+// GET /api/performance/compare?server=&tool=&baseline_days=&min_calls=&limit=
+func (s *Server) handlePerformanceCompare(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var cq performance.CompareQuery
+	var err error
+	for _, p := range []struct {
+		name string
+		dst  *int
+	}{{"baseline_days", &cq.BaselineDays}, {"min_calls", &cq.MinCalls}, {"limit", &cq.Limit}} {
+		if *p.dst, err = intParam(q, p.name, 0); err != nil {
+			writeJSONError(w, err, nil)
+			return
+		}
+	}
+	cq.Server, cq.Tool = q.Get("server"), q.Get("tool")
+	res, err := s.monitor.Snapshot().Compare(cq)
+	if err != nil {
+		writeJSONError(w, err, nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 // GET /api/performance/events?kind=&server=&tool=&status=&since=&until=&limit=&cursor=
 func (s *Server) handlePerformanceEvents(w http.ResponseWriter, r *http.Request) {
 	eq, err := eventQueryFromValues(r.URL.Query())

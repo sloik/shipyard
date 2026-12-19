@@ -104,10 +104,17 @@ type monitorEvent struct {
 
 type toolKey struct{ server, method, tool string }
 
+// DayRetention is how many days of daily history the monitor keeps (and
+// saves) per process, server and tool.
+const DayRetention = 90
+
+const daySeconds = 86400
+
 type keyState struct {
 	key      toolKey
 	minute   tsRing[callStats] // 1 min x 60
 	hour     tsRing[callStats] // 1 h x 24
+	day      tsRing[callStats] // 1 day x DayRetention (UTC days)
 	lastSeen int64
 	dirty    bool
 	view     *keyView
@@ -118,6 +125,7 @@ func newKeyState(k toolKey) *keyState {
 		key:    k,
 		minute: newTSRing[callStats](60, 60),
 		hour:   newTSRing[callStats](3600, 24),
+		day:    newTSRing[callStats](daySeconds, DayRetention),
 		dirty:  true,
 	}
 }
@@ -125,6 +133,7 @@ func newKeyState(k toolKey) *keyState {
 func (k *keyState) add(sec, ns int64, failed bool) {
 	k.minute.at(sec).add(ns, failed)
 	k.hour.at(sec).add(ns, failed)
+	k.day.at(sec).add(ns, failed)
 	k.lastSeen = sec
 	k.dirty = true
 }
@@ -135,6 +144,8 @@ type state struct {
 	calls1s, calls1m   tsRing[callStats]
 	http1s, http1m     tsRing[callStats]
 	gauges1s, gauges1m tsRing[gaugeStats]
+	calls1d, http1d    tsRing[callStats]  // 1 day x DayRetention
+	gauges1d           tsRing[gaugeStats] // daily peak and latest value
 	gaugeNow           [numGauges]float64
 
 	tools   map[toolKey]*keyState
@@ -192,6 +203,9 @@ func NewMonitor(cfg MonitorConfig) *Monitor {
 	m.st = state{
 		calls1s:  newTSRing[callStats](1, 900),
 		calls1m:  newTSRing[callStats](60, 1440),
+		calls1d:  newTSRing[callStats](daySeconds, DayRetention),
+		http1d:   newTSRing[callStats](daySeconds, DayRetention),
+		gauges1d: newTSRing[gaugeStats](daySeconds, DayRetention),
 		http1s:   newTSRing[callStats](1, 900),
 		http1m:   newTSRing[callStats](60, 1440),
 		gauges1s: newTSRing[gaugeStats](1, 900),
@@ -391,10 +405,12 @@ func (m *Monitor) applyLocked(ev monitorEvent, sec int64, now time.Time) {
 	if c.Kind == CallHTTP {
 		st.http1s.at(sec).add(ns, c.Failed)
 		st.http1m.at(sec).add(ns, c.Failed)
+		st.http1d.at(sec).add(ns, c.Failed)
 		return
 	}
 	st.calls1s.at(sec).add(ns, c.Failed)
 	st.calls1m.at(sec).add(ns, c.Failed)
+	st.calls1d.at(sec).add(ns, c.Failed)
 	m.serverKeyLocked(c.Server).add(sec, ns, c.Failed)
 	m.toolKeyLocked(toolKey{c.Server, c.Method, c.Tool}).add(sec, ns, c.Failed)
 	m.appendEventLocked(Event{Time: now, Kind: "call", Server: c.Server, Method: c.Method, Tool: c.Tool,
@@ -484,6 +500,7 @@ func (m *Monitor) sampleLocked(sec int64) {
 	st.gaugeNow = v
 	st.gauges1s.at(sec).observe(&v)
 	st.gauges1m.at(sec).observe(&v)
+	st.gauges1d.at(sec).observe(&v)
 }
 
 func sampleValue(s metrics.Sample) float64 {

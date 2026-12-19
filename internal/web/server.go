@@ -181,10 +181,15 @@ type Server struct {
 	monitor       *performance.Monitor // dashboard + MCP performance data (ADR-006)
 
 	alertRulesChanged atomic.Bool // set in this run; a late restore keeps them
-	payloadLookupBusy atomic.Bool // one events_query payload lookup at a time
-	buildInfo         DiagnosticBuildInfo
-	configPath        string
-	configShape       DiagnosticConfigShape
+	// loadPerformanceHistory reads the saved history (tests replace it);
+	// nil means loadPerformanceHistoryFromStore. A failed load is retried
+	// after restoreRetryDelay, doubling up to a minute.
+	loadPerformanceHistory func() (capture.PerformanceSeriesBatch, string, error)
+	restoreRetryDelay      time.Duration
+	payloadLookupBusy      atomic.Bool // one events_query payload lookup at a time
+	buildInfo              DiagnosticBuildInfo
+	configPath             string
+	configShape            DiagnosticConfigShape
 }
 
 // NewServer creates a new web server.
@@ -368,6 +373,7 @@ func (s *Server) Handler() (http.Handler, error) {
 	mux.HandleFunc("GET /api/performance/tools", s.handlePerformanceTools)
 	mux.HandleFunc("GET /api/performance/events", s.handlePerformanceEvents)
 	mux.HandleFunc("GET /api/performance/alerts", s.handlePerformanceAlerts)
+	mux.HandleFunc("GET /api/performance/compare", s.handlePerformanceCompare)
 	mux.HandleFunc("PUT /api/performance/alerts/rules", s.handlePerformanceAlertRulesPut)
 	mux.HandleFunc("GET /ws", s.handleWebSocket)
 

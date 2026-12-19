@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -151,5 +152,75 @@ func TestPerformanceFlushRequeuesOnStoreError(t *testing.T) {
 	defer srv.rollups.mu.Unlock()
 	if len(srv.rollups.series) != 1 || srv.rollups.settings[alertRulesSetting] == "" {
 		t.Fatalf("after a failed write: %d batches, settings %v; want them kept", len(srv.rollups.series), srv.rollups.settings)
+	}
+}
+
+// When the saved history cannot be read, the monitor must not start saving:
+// today's daily row would be written with only this run's calls and replace
+// the stored one. The load is retried until it works.
+func TestPerformanceRestoreRetriesAndDoesNotSaveAfterLoadError(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	storeA := openStoreAt(t, dir)
+	a := NewServer(9999, storeA, NewHub())
+	a.restorePerformance(ctx)
+	now := time.Now()
+	for i := 0; i < 5; i++ {
+		a.Monitor().RecordCall(perfCall("alpha", "search", 10*time.Millisecond, false))
+	}
+	a.Monitor().Tick(now)
+	a.Monitor().Tick(now.Add(61 * time.Second))
+	if err := a.flushPerformanceRollups(); err != nil {
+		t.Fatal(err)
+	}
+	storeA.Close()
+
+	storeB := openStoreAt(t, dir)
+	t.Cleanup(func() { storeB.Close() })
+	b := NewServer(9999, storeB, NewHub())
+	b.restoreRetryDelay = time.Millisecond
+	failures := 3
+	b.loadPerformanceHistory = func() (capture.PerformanceSeriesBatch, string, error) {
+		if failures > 0 {
+			failures--
+			// While the load fails, calls in this run must not be saved.
+			b.Monitor().RecordCall(perfCall("alpha", "search", 10*time.Millisecond, false))
+			b.Monitor().Tick(now.Add(2 * time.Minute))
+			b.Monitor().Tick(now.Add(4 * time.Minute))
+			if err := b.flushPerformanceRollups(); err != nil {
+				t.Fatal(err)
+			}
+			return capture.PerformanceSeriesBatch{}, "", errors.New("database is locked")
+		}
+		return b.loadPerformanceHistoryFromStore()
+	}
+	b.restorePerformance(ctx)
+	if failures != 0 {
+		t.Fatalf("the load was not retried: %d failures left", failures)
+	}
+	stats, _ := b.Monitor().Snapshot().ToolStats(performance.ToolStatsQuery{Window: "7d"})
+	if len(stats) != 1 || stats[0].Calls != 5+3 {
+		t.Fatalf("7d after a retried restore = %+v, want the 5 saved calls plus 3 from this run", stats)
+	}
+
+	// Cancelled while the load keeps failing: nothing is restored, nothing saved.
+	c := NewServer(9999, storeB, NewHub())
+	c.restoreRetryDelay = time.Millisecond
+	cctx, cancel := context.WithCancel(ctx)
+	tries := 0
+	c.loadPerformanceHistory = func() (capture.PerformanceSeriesBatch, string, error) {
+		if tries++; tries == 3 {
+			cancel()
+		}
+		return capture.PerformanceSeriesBatch{}, "", errors.New("database is locked")
+	}
+	c.restorePerformance(cctx)
+	saved := 0
+	c.Monitor().OnPersist(func(performance.PersistBatch) { saved++ })
+	c.Monitor().RecordCall(perfCall("alpha", "search", 10*time.Millisecond, false))
+	c.Monitor().Tick(now.Add(10 * time.Minute))
+	c.Monitor().Tick(now.Add(12 * time.Minute))
+	if saved != 0 {
+		t.Fatal("the monitor saved history after the restore gave up")
 	}
 }

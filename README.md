@@ -94,9 +94,10 @@ Shipyard also exposes its own tools, under the `shipyard__` prefix:
 |---|---|
 | `status`, `list_servers`, `restart`, `stop` | Manage the child servers |
 | `performance_summary` | Health, call rate, error rate, p50/p95/p99 latency, memory, goroutines, GC pauses, capture queue and drops, active alerts |
-| `performance_metrics` | One metric's series over 15m, 1h or 24h, optionally for one server or tool |
+| `performance_metrics` | One metric's series over 15m, 1h, 24h, 7d, 30d or 90d (daily points, kept 90 days), optionally for one server or tool |
 | `performance_alerts` | Active alerts, recent firing/resolved transitions and the alert rules |
 | `tool_stats` | Calls, errors and latency percentiles per server and tool, sorted and limited |
+| `performance_compare` | Up or down? Each tool's last 24 hours against its previous days (default 7): slower, faster, more or fewer errors, steady |
 | `events_query` | Recent calls, child status changes and alert transitions, paginated; payloads only with `include_payload` (cut to 4 KiB, following each tool's `log_level`) |
 
 The performance tools are read-only and answer from an in-memory snapshot, so they never slow

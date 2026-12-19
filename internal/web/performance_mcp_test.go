@@ -15,6 +15,7 @@ import (
 
 var performanceToolNames = []string{
 	"performance_summary", "performance_metrics", "performance_alerts", "tool_stats", "events_query",
+	"performance_compare",
 }
 
 // callSelf runs a Shipyard MCP tool and decodes its structuredContent.
@@ -290,5 +291,39 @@ func TestMCPPerformanceToolsGoThroughTokenScopes(t *testing.T) {
 	errObj, _ := denied["error"].(map[string]any)
 	if errObj == nil || errObj["code"] != float64(-32001) {
 		t.Fatalf("out-of-scope call was not refused with -32001: %v", denied)
+	}
+}
+
+func TestMCPPerformanceCompare(t *testing.T) {
+	srv := newTestServer(t)
+	srv.Monitor().RecordCall(perfCall("alpha", "search", 10*time.Millisecond, false))
+	srv.Monitor().Tick(time.Now())
+
+	var res performance.CompareResult
+	call := callSelf(t, srv, "performance_compare", `{"baseline_days":3,"min_calls":1}`, &res)
+	if res.BaselineDays != 3 || len(res.Tools) != 1 || res.Tools[0].Tool != "search" || res.Tools[0].Current.Calls != 1 {
+		t.Fatalf("compare = %+v", res)
+	}
+	text := call["content"].([]map[string]string)[0]["text"]
+	if !strings.Contains(text, "search") {
+		t.Fatalf("text should name the tool: %q", text)
+	}
+	for _, bad := range []string{`{"baseline_days":0.5}`, `{"baseline_days":400}`, `{"extra":1}`} {
+		if _, err := srv.DispatchSelf(context.Background(), "performance_compare", json.RawMessage(bad)); err == nil {
+			t.Fatalf("arguments %s accepted", bad)
+		}
+	}
+	// The daily windows are accepted by the other tools too.
+	var stats struct {
+		Tools []performance.ToolStat `json:"tools"`
+	}
+	callSelf(t, srv, "tool_stats", `{"window":"30d"}`, &stats)
+	if len(stats.Tools) != 1 {
+		t.Fatalf("tool_stats 30d = %+v", stats.Tools)
+	}
+	var series performance.SeriesResult
+	callSelf(t, srv, "performance_metrics", `{"metric":"heap_bytes","window":"90d"}`, &series)
+	if len(series.Points) != 90 {
+		t.Fatalf("90d heap series has %d points", len(series.Points))
 	}
 }

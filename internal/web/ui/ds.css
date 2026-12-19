@@ -2575,6 +2575,9 @@ textarea {
   grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
   gap: 8px;
 }
+.pv-compare-panel { margin-top: 8px; overflow-x: auto; }
+.pv-compare-note { margin: 0 0 6px; font-size: var(--font-size-sm); }
+.pv-table th.num, .pv-table td.num { text-align: right; }
 .pv-panel-title { margin: 0 0 6px; font-size: var(--font-size-sm); font-weight: 600; color: var(--text-primary); }
 .pv-empty { padding: 8px 0; font-size: var(--font-size-sm); color: var(--text-muted); }
 .pv-table { width: 100%; border-collapse: collapse; font-size: var(--font-size-sm); font-variant-numeric: tabular-nums; }

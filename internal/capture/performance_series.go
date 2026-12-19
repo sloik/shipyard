@@ -13,6 +13,10 @@ import (
 // this package: the monitor encodes it. Only the background rollup writer
 // writes here, never the request path.
 
+// PerformanceDayRetention is how long daily rows (step 86400) are kept: the
+// monitor's DayRetention plus a day.
+const PerformanceDayRetention = 91 * 24 * time.Hour
+
 // PerformanceAlertRetention is how many alert transitions are kept.
 const PerformanceAlertRetention = 1000
 
@@ -101,9 +105,13 @@ func (s *Store) ApplyPerformanceSeries(b PerformanceSeriesBatch, now time.Time) 
 		}
 	}
 
-	if _, err := tx.Exec(`DELETE FROM performance_series WHERE start < ?`,
+	if _, err := tx.Exec(`DELETE FROM performance_series WHERE step <> 86400 AND start < ?`,
 		now.Add(-perfSeriesRetention).Unix()); err != nil {
 		return fmt.Errorf("prune series: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM performance_series WHERE step = 86400 AND start < ?`,
+		now.Add(-PerformanceDayRetention).Unix()); err != nil {
+		return fmt.Errorf("prune daily series: %w", err)
 	}
 	if _, err := tx.Exec(`DELETE FROM performance_series WHERE step = 60 AND scope <> 'process' AND start < ?`,
 		now.Add(-perfKeyMinuteRetention).Unix()); err != nil {
@@ -120,11 +128,13 @@ func (s *Store) ApplyPerformanceSeries(b PerformanceSeriesBatch, now time.Time) 
 }
 
 // LoadPerformanceSeries returns the rows whose slot starts at or after since
-// and the newest maxAlerts alert transitions, oldest first.
-func (s *Store) LoadPerformanceSeries(since time.Time, maxAlerts int) (PerformanceSeriesBatch, error) {
+// (daily rows: at or after daySince) and the newest maxAlerts alert
+// transitions, oldest first.
+func (s *Store) LoadPerformanceSeries(since, daySince time.Time, maxAlerts int) (PerformanceSeriesBatch, error) {
 	var out PerformanceSeriesBatch
 	rows, err := s.db.Query(`SELECT step, start, scope, server, method, tool, data
-		FROM performance_series WHERE start >= ? ORDER BY start, step`, since.Unix())
+		FROM performance_series WHERE (step <> 86400 AND start >= ?) OR (step = 86400 AND start >= ?)
+		ORDER BY start, step`, since.Unix(), daySince.Unix())
 	if err != nil {
 		return out, fmt.Errorf("load series: %w", err)
 	}

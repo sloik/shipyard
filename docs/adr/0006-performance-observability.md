@@ -141,6 +141,37 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
     bundle. `#profiling` and `#history/performance` open Performance. Because this section reads the
     capture database, it loads when the view opens and when its filters change, never on the
     live-refresh timer, and it is hidden and not loaded in kiosk mode. `/api/profiling/*` stays.
+21. **Daily history for 90 days, and "up or down?".** (Owner, 2026-12-19: keep "some time slot" of
+    averages, not every log, to see whether performance goes up or down and what each tool
+    averages.) No question was needed; the design follows from decisions 6–8.
+    - *What is kept:* one slot per UTC day, 90 days, for the process (calls, HTTP, gauges with the
+      daily peak and last value) and for each server and tool (calls, errors, total and max
+      duration and the full latency histogram, so averages and p50/p95/p99 over any set of days
+      are exact merges, not averages of percentiles). The same `callStats` slots as the minute and
+      hour rings, filled by the same monitor goroutine; nothing new on the request path.
+    - *Saving:* a day row (step 86400) is saved like an hour row: rewritten every minute in which
+      its key had calls, and the store keeps day rows 91 days (other rows still 25 h). At startup
+      day rows are loaded from 91 days back and restored newest first, so with more than 512 tools
+      the recent ones keep their own keys. Day rows older than 90 days are ignored on restore.
+    - *A failed load no longer restores nothing.* Before, a load error restored an empty batch,
+      which also let the monitor start saving; with day rows that would replace the stored day
+      with this run's calls only. Now the load is retried (1 s, doubling, at most 1 min) until it
+      works or Shipyard stops, and nothing is saved meanwhile.
+    - *Windows 7d, 30d and 90d* in `/api/performance/series` and `/tools`, the dashboard and the
+      `performance_metrics` and `tool_stats` tools: one point per day, today included.
+    - *Comparison:* `Snapshot.Compare`, `GET /api/performance/compare` and the MCP tool
+      `performance_compare` set each tool's last 24 hours (hour ring) against the previous
+      `baseline_days` whole days (default 7, at most 88) that end before the day the 24 hours start
+      in, so no call counts on both sides. Verdicts: `slower` when p95 rose by at least 50 % and
+      5 ms; `faster` when it fell by a third and 5 ms; `more_errors`/`fewer_errors` at ±5 error-rate
+      points; `steady` otherwise; `not_enough_data` below `min_calls` (default 20) on either side.
+      Regressions sort first. Shipyard itself: calls, HTTP, peak heap and goroutines against the
+      average daily peak. The dashboard shows it as an "Up or down?" panel, refreshed once a minute.
+    - *Cost:* a day slot holds a 44-bucket histogram (about 400 B). Worst case 512 tools + 128
+      servers × 90 days ≈ 23 MB if every key had calls on every day; typical use is far less, as
+      slots are allocated only for days with calls. Storage: one row per key per day.
+    - *Known gap:* versions before this one saved no day rows, so daily history starts on the day
+      of the upgrade; that first day counts only calls made after it.
 
 ## Consequences
 
@@ -151,7 +182,8 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 - Percentiles are approximate.
 - The 1 h and 24 h trends survive restarts; up to a minute of data before a crash or shutdown is
   lost, as is the 15-minute window at 1-second resolution.
-- Metrics older than 24 h exist only in the older per-minute `performance_rollups`.
+- Beyond 24 h only daily slots are kept (90 days): no hourly detail for older days. The older
+  per-minute `performance_rollups` (30 days, no percentiles, nothing per tool) remain for History.
 
 ## Open items
 

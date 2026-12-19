@@ -476,6 +476,9 @@
           <button type="button" class="seg-inactive" data-window="15m" title="This run only, 5-second steps">15m</button>
           <button type="button" class="seg-active" data-window="1h" title="Survives restarts">1h</button>
           <button type="button" class="seg-inactive" data-window="24h" title="Survives restarts">24h</button>
+          <button type="button" class="seg-inactive" data-window="7d" title="One point per day, kept 90 days">7d</button>
+          <button type="button" class="seg-inactive" data-window="30d" title="One point per day, kept 90 days">30d</button>
+          <button type="button" class="seg-inactive" data-window="90d" title="One point per day, kept 90 days">90d</button>
         </div>
         <button type="button" class="btn btn-default btn-sm pv-hide-in-kiosk" id="pv-kiosk-btn" title="Full-screen dashboard; share its address">Kiosk</button>
         <button type="button" class="btn btn-default btn-sm" id="pv-fullscreen" hidden>Full screen</button>
@@ -490,6 +493,7 @@
       <section class="pv-panel"><h3 class="pv-panel-title">Most errors</h3><div id="pv-error-tools"></div></section>
       <section class="pv-panel"><h3 class="pv-panel-title">Alert history</h3><div id="pv-alert-history"></div></section>
     </div>
+    <section class="pv-panel pv-compare-panel"><h3 class="pv-panel-title">Up or down? Last 24 hours vs the days before</h3><div id="pv-compare"><p class="pv-empty">Loading…</p></div></section>
     <!-- History (formerly the Profiling view, SPEC-006-002 / SPEC-BUG-137; merged
          into Performance by ADR-006 decision 20). It reads the capture database,
          so it loads when the view opens or its filters change, never on a timer,
@@ -605,7 +609,7 @@
 
     </div><!-- /history-performance-view -->
     </section>
-    <p class="pv-foot pv-muted">Trends: the 15m window covers this run; 1h and 24h survive restarts. History: stored traffic, up to 30 days. Thresholds are in Settings.</p>
+    <p class="pv-foot pv-muted">Trends: the 15m window covers this run; 1h and 24h survive restarts; 7d, 30d and 90d keep one point per day for 90 days. History: stored traffic, up to 30 days. Thresholds are in Settings.</p>
   </div>
 </main>
 

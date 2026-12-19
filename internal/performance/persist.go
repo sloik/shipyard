@@ -92,12 +92,17 @@ func (m *Monitor) collectPersistLocked(sec int64) *rawBatch {
 		key   toolKey
 		hour  int64
 	}
+	// Hour and day rows cover periods that may still be going; they are
+	// saved again (replacing the stored row) every minute something changed.
 	hours := map[hourKey]*keyState{}
+	days := map[hourKey]*keyState{}
+	processDays := map[int64]bool{}
 	keyRows := func(scope string, keys func(yield func(*keyState) bool), p int64) {
 		for ks := range keys {
 			if s := ks.minute.peek(p); s != nil {
 				b.rows = append(b.rows, rawRow{step: 60, start: p, scope: scope, key: ks.key, calls: copyOf(s)})
 				hours[hourKey{scope, ks.key, p - mod(p, 3600)}] = ks
+				days[hourKey{scope, ks.key, p - mod(p, daySeconds)}] = ks
 			}
 		}
 	}
@@ -106,6 +111,7 @@ func (m *Monitor) collectPersistLocked(sec int64) *rawBatch {
 		if calls != nil || http != nil || gauges != nil {
 			b.rows = append(b.rows, rawRow{step: 60, start: p, scope: scopeProcess,
 				calls: copyOf(calls), http: copyOf(http), gauges: copyOf(gauges)})
+			processDays[p-mod(p, daySeconds)] = true
 		}
 		keyRows(scopeServer, mapValues(st.servers), p)
 		keyRows(scopeTool, mapValues(st.tools), p)
@@ -114,6 +120,16 @@ func (m *Monitor) collectPersistLocked(sec int64) *rawBatch {
 		if s := ks.hour.peek(hk.hour); s != nil {
 			b.rows = append(b.rows, rawRow{step: 3600, start: hk.hour, scope: hk.scope, key: hk.key, calls: copyOf(s)})
 		}
+	}
+	for dk, ks := range days {
+		if s := ks.day.peek(dk.hour); s != nil {
+			b.rows = append(b.rows, rawRow{step: daySeconds, start: dk.hour, scope: dk.scope, key: dk.key, calls: copyOf(s)})
+		}
+	}
+	for d := range processDays {
+		calls, http, gauges := st.calls1d.peek(d), st.http1d.peek(d), st.gauges1d.peek(d)
+		b.rows = append(b.rows, rawRow{step: daySeconds, start: d, scope: scopeProcess,
+			calls: copyOf(calls), http: copyOf(http), gauges: copyOf(gauges)})
 	}
 	if from < cur {
 		st.persistedMinute = cur - 60
@@ -219,7 +235,7 @@ func decodeRow(r PersistRow) (rawRow, error) {
 	raw := rawRow{step: r.Step, start: r.Start, scope: r.Scope, key: toolKey{r.Server, r.Method, r.Tool}}
 	switch r.Scope {
 	case scopeProcess:
-		if r.Step != 60 {
+		if r.Step != 60 && r.Step != daySeconds {
 			return raw, fmt.Errorf("process row with step %d", r.Step)
 		}
 		var p processJSON
@@ -237,7 +253,7 @@ func decodeRow(r PersistRow) (rawRow, error) {
 			raw.gauges = g
 		}
 	case scopeServer, scopeTool:
-		if r.Step != 60 && r.Step != 3600 {
+		if r.Step != 60 && r.Step != 3600 && r.Step != daySeconds {
 			return raw, fmt.Errorf("%s row with step %d", r.Scope, r.Step)
 		}
 		var c callStatsJSON
@@ -272,6 +288,10 @@ func (m *Monitor) Restore(b PersistBatch) error {
 		}
 		rows = append(rows, raw)
 	}
+	// Newest first: when there are more tools than MaxTrackedTools, the ones
+	// seen most recently get their own keys and older ones fold into
+	// OtherKey (daily rows reach back DayRetention days).
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].start > rows[j].start })
 	alerts := slices.Clone(b.Alerts)
 	sort.SliceStable(alerts, func(i, j int) bool { return alerts[i].Time.Before(alerts[j].Time) })
 
@@ -280,9 +300,25 @@ func (m *Monitor) Restore(b PersistBatch) error {
 	st := &m.st
 	now := m.now()
 	sec := m.clockLocked(now)
-	minute, hour := sec-mod(sec, 60), sec-mod(sec, 3600)
+	minute, hour, day := sec-mod(sec, 60), sec-mod(sec, 3600), sec-mod(sec, daySeconds)
+	oldestDay := day - (DayRetention-1)*daySeconds
 	for _, r := range rows {
 		if r.start > sec {
+			continue
+		}
+		if r.step == daySeconds && r.start < oldestDay {
+			continue
+		}
+		if r.scope == scopeProcess && r.step == daySeconds {
+			if r.calls != nil {
+				restoreSlot(&st.calls1d, r.start, *r.calls, mergeCalls)
+			}
+			if r.http != nil {
+				restoreSlot(&st.http1d, r.start, *r.http, mergeCalls)
+			}
+			if r.gauges != nil {
+				restoreSlot(&st.gauges1d, r.start, *r.gauges, mergeGauges)
+			}
 			continue
 		}
 		if r.scope == scopeProcess {
@@ -309,10 +345,15 @@ func (m *Monitor) Restore(b PersistBatch) error {
 		} else {
 			ks = m.toolKeyLocked(r.key)
 		}
-		if r.step == 60 {
+		switch r.step {
+		case 60:
 			restoreSlot(&ks.minute, r.start, *r.calls, mergeCalls)
-		} else {
+		case 3600:
 			restoreSlot(&ks.hour, r.start, *r.calls, mergeCalls)
+		case daySeconds:
+			restoreSlot(&ks.day, r.start, *r.calls, mergeCalls)
+		default:
+			continue
 		}
 		ks.lastSeen = max(ks.lastSeen, min(r.start+r.step-1, sec))
 		ks.dirty = true

@@ -35,6 +35,7 @@ test('parseHash reads kiosk, window and theme from the hash query', () => {
   assert.deepEqual({ ...T.parseHash('#/performance?kiosk=1') }, { kiosk: true, window: '1h', theme: '' });
   assert.deepEqual({ ...T.parseHash('#/performance?kiosk=1&window=24h&theme=light') },
     { kiosk: true, window: '24h', theme: 'light' });
+  assert.deepEqual({ ...T.parseHash('#/performance?window=30d') }, { kiosk: false, window: '30d', theme: '' });
   assert.deepEqual({ ...T.parseHash('#/performance?window=2d&theme=pink&kiosk=0') },
     { kiosk: false, window: '1h', theme: '' }, 'unknown values fall back to defaults');
 });
@@ -135,4 +136,42 @@ test('a tile takes the tone of its firing alert', () => {
   assert.equal(T.tileTone('errors', [{ rule_id: 'error_rate', severity: 'warning', state: 'pending' }]), '',
     'a pending alert does not color the tile yet');
   assert.equal(T.tileTone('calls', [firing('latency_p95', 'warning')]), '');
+});
+
+test('compareHTML puts a labelled verdict on every tool, problems as status badges', () => {
+  const res = {
+    baseline_days: 7, baseline_from: '2026-12-10T00:00:00Z', baseline_to: '2026-12-16T23:59:59Z',
+    process: { current: { calls: 120, p95_ms: 30 }, baseline: { calls: 900, p95_ms: 20 },
+      peak_heap_bytes: 8 << 20, baseline_peak_heap_bytes: 6 << 20, peak_goroutines: 40, baseline_peak_goroutines: 35 },
+    tools: [
+      { server: 'alpha', tool: '<b>x</b>', verdict: 'slower', p95_change: 1.5,
+        current: { calls: 50, p95_ms: 75, error_rate: 0 }, baseline: { calls: 300, p95_ms: 30, error_rate: 0 } },
+      { server: 'beta', tool: 'y', verdict: 'steady', p95_change: 0,
+        current: { calls: 50, p95_ms: 10, error_rate: 0 }, baseline: { calls: 300, p95_ms: 10, error_rate: 0 } },
+      { server: 'beta', tool: 'z', verdict: 'not_enough_data', p95_change: 0,
+        current: { calls: 1, p95_ms: 10, error_rate: 0 }, baseline: { calls: 0, p95_ms: 0, error_rate: 0 } }
+    ]
+  };
+  const html = T.compareHTML(res);
+  assert.match(html, /badge-warning[^>]*>[^<]*Slower/);
+  assert.match(html, /\+150%/);
+  assert.match(html, /Steady/);
+  assert.match(html, /Not enough data/);
+  assert.ok(!html.includes('<b>x</b>'), 'tool names are escaped');
+  assert.match(html, /previous 7 days/);
+  assert.match(T.compareHTML({ tools: [], process: {}, baseline_days: 7 }), /No tool calls/);
+  assert.equal(T.compareHTML(null), '');
+});
+
+test('compareHTML shows a missing baseline as missing, not as zero', () => {
+  const html = T.compareHTML({
+    baseline_days: 7,
+    process: { current: { calls: 5, p95_ms: 12 }, baseline: { calls: 0, p95_ms: 0 }, peak_heap_bytes: 1 << 20,
+      baseline_peak_heap_bytes: 0, peak_goroutines: 20, baseline_peak_goroutines: 0, baseline_days_with_activity: 0 },
+    tools: [{ server: 'a', tool: 't', verdict: 'not_enough_data', current: { calls: 5, p95_ms: 12, error_rate: 0 },
+      baseline: { calls: 0, p95_ms: 0, error_rate: 0 } }]
+  });
+  assert.ok(!/was 0/.test(html), 'no "was 0 ms" for days without data');
+  assert.match(html, /No data from the previous 7 days yet/);
+  assert.match(html, /<td class="num">—<\/td>/, 'p95 and errors before show a dash');
 });

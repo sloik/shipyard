@@ -46,7 +46,7 @@ func TestPerformanceSeries_ApplyLoadReplaceAndPrune(t *testing.T) {
 		t.Fatalf("apply: %v", err)
 	}
 
-	got, err := s.LoadPerformanceSeries(now.Add(-25*time.Hour), 2)
+	got, err := s.LoadPerformanceSeries(now.Add(-25*time.Hour), now.Add(-PerformanceDayRetention), 2)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestPerformanceSeries_AlertHistoryIsBounded(t *testing.T) {
 	if err := s.ApplyPerformanceSeries(b, now); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.LoadPerformanceSeries(time.Time{}, PerformanceAlertRetention+100)
+	got, err := s.LoadPerformanceSeries(time.Time{}, time.Time{}, PerformanceAlertRetention+100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,5 +107,51 @@ func TestPerformanceSettings(t *testing.T) {
 		if err != nil || !ok || got != v {
 			t.Fatalf("setting = %q %v %v, want %q", got, ok, err, v)
 		}
+	}
+}
+
+// Daily rows (step 86400) are kept for PerformanceDayRetention, not 25 hours,
+// and are loaded from their own, longer cutoff.
+func TestPerformanceSeries_DailyRowsKeepNinetyDays(t *testing.T) {
+	s := newTestStore(t)
+	now := time.Unix(1_800_000_000, 0)
+	day := now.Unix() - now.Unix()%86400
+	b := PerformanceSeriesBatch{Rows: []PerformanceSeriesRow{
+		{Step: 86400, Start: day - 89*86400, Scope: "tool", Server: "alpha", Method: "tools/call", Tool: "search", Data: `{"d":89}`},
+		{Step: 86400, Start: day - 89*86400, Scope: "process", Data: `{"d":"p89"}`},
+		{Step: 86400, Start: day - 92*86400, Scope: "tool", Server: "alpha", Method: "tools/call", Tool: "search", Data: `{"d":92}`},
+		{Step: 3600, Start: day - 3*86400, Scope: "tool", Server: "alpha", Method: "tools/call", Tool: "search", Data: `{"h":"old"}`},
+		{Step: 60, Start: now.Unix() - 60, Scope: "process", Data: `{"m":1}`},
+	}}
+	if err := s.ApplyPerformanceSeries(b, now); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadPerformanceSeries(now.Add(-25*time.Hour), now.Add(-PerformanceDayRetention), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]string{}
+	for _, r := range got.Rows {
+		keys[seriesKey(r)] = r.Data
+	}
+	want := []string{`{"d":89}`, `{"d":"p89"}`, `{"m":1}`}
+	if len(got.Rows) != len(want) {
+		t.Fatalf("loaded %d rows %v, want %v", len(got.Rows), keys, want)
+	}
+	for _, w := range want {
+		found := false
+		for _, d := range keys {
+			found = found || d == w
+		}
+		if !found {
+			t.Errorf("missing row %s in %v", w, keys)
+		}
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM performance_series`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Fatalf("%d rows stored after pruning, want 3 (92-day and 3-day-old hourly rows deleted)", n)
 	}
 }

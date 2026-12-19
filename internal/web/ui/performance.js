@@ -11,7 +11,9 @@
 (function (root) {
   'use strict';
 
-  var WINDOWS = { '15m': 5000, '1h': 15000, '24h': 60000 }; // refresh interval per window
+  // Refresh interval per window. 7d, 30d and 90d have one point per UTC day.
+  var WINDOWS = { '15m': 5000, '1h': 15000, '24h': 60000, '7d': 300000, '30d': 300000, '90d': 300000 };
+  var COMPARE_MS = 60000; // the comparison changes slowly
   var DEFAULT_WINDOW = '1h'; // 15m covers only the current run; 1h and 24h survive restarts
   var STALE_MS = 5000;       // no live frame for this long: say updates are paused
   var SUMMARY_POLL_MS = 2000; // poll the summary while live frames are missing
@@ -225,6 +227,47 @@
         '<td>' + esc(fmtMs(r.p95_ms)) + '</td><td>' + esc(fmtMs(r.max_ms)) + '</td></tr>';
     });
     return html + '</tbody></table>';
+  }
+
+  // compareHTML renders the last 24 h against the previous whole days
+  // (GET /api/performance/compare). Verdicts carry a text label, never colour
+  // alone; status colours mark only the problems.
+  var VERDICTS = {
+    more_errors: ['badge-error', 'More errors'], slower: ['badge-warning', 'Slower'],
+    faster: ['badge-success', 'Faster'], fewer_errors: ['badge-success', 'Fewer errors'],
+    steady: ['badge-neutral', 'Steady'], not_enough_data: ['badge-neutral', 'Not enough data']
+  };
+  function signedPct(r) {
+    if (!isNum(r) || r === 0) return '';
+    return (r > 0 ? '+' : '−') + Math.round(Math.abs(r) * 100) + '%';
+  }
+  function compareHTML(res) {
+    if (!res) return '';
+    var days = res.baseline_days || 7;
+    var p = res.process || {}, cur = p.current || {}, base = p.baseline || {};
+    var hasBase = !!(base.calls || p.baseline_days_with_activity);
+    function was(text) { return hasBase ? ' (was ' + esc(text) + ')' : ''; }
+    var out = '<p class="pv-muted pv-compare-note">Last 24 hours vs the daily average of the previous ' + days +
+      ' days. Shipyard: p95 ' + esc(fmtMs(cur.p95_ms)) + was(fmtMs(base.p95_ms)) + ', peak heap ' +
+      esc(fmtBytes(p.peak_heap_bytes)) + was(fmtBytes(p.baseline_peak_heap_bytes)) + ', peak goroutines ' +
+      esc(fmtCount(p.peak_goroutines)) + was(fmtCount(p.baseline_peak_goroutines)) + '.' +
+      (hasBase ? '' : ' No data from the previous ' + days + ' days yet: daily history builds up from now.') + '</p>';
+    var tools = res.tools || [];
+    if (!tools.length) return out + '<p class="pv-empty">No tool calls in the last 24 hours or the days before</p>';
+    out += '<table class="pv-table"><thead><tr><th>Change</th><th>Tool</th><th class="num">p95 now</th>' +
+      '<th class="num">p95 before</th><th class="num">Errors now</th><th class="num">Errors before</th><th class="num">Calls</th></tr></thead><tbody>';
+    tools.forEach(function (t) {
+      var v = VERDICTS[t.verdict] || ['badge-neutral', t.verdict];
+      var c = t.current || {}, b = t.baseline || {};
+      var before = function (text) { return b.calls ? esc(text) : '—'; };
+      var change = t.verdict === 'slower' || t.verdict === 'faster' ? ' ' + signedPct(t.p95_change) : '';
+      out += '<tr><td><span class="badge ' + v[0] + '">' + esc(v[1] + change) + '</span></td>' +
+        '<td><span class="pv-muted">' + esc(t.server) + '</span> ' + esc(t.tool || t.method) + '</td>' +
+        '<td class="num">' + esc(fmtMs(c.p95_ms)) + '</td><td class="num">' + before(fmtMs(b.p95_ms)) + '</td>' +
+        '<td class="num">' + esc(fmtPct(c.error_rate)) + '</td><td class="num">' + before(fmtPct(b.error_rate)) + '</td>' +
+        '<td class="num">' + esc(fmtCount(c.calls)) + ' / ' + esc(fmtCount(b.calls)) + '</td></tr>';
+    });
+    return out + '</tbody></table>';
   }
 
   function severityClass(sev) { return sev === 'critical' ? 'danger' : 'warning'; }
@@ -462,6 +505,20 @@
     if (errs) errs.innerHTML = toolsTableHTML(state.erroring.filter(function (r) { return r.errors > 0; }), 'No errors in this window');
     var hist = el('pv-alert-history');
     if (hist) hist.innerHTML = alertHistoryHTML(state.recent);
+    var cmp = el('pv-compare');
+    if (cmp && state.compare) cmp.innerHTML = compareHTML(state.compare);
+  }
+
+  function fetchCompare() {
+    if (state.compareInFlight) return;
+    state.compareInFlight = true;
+    getJSON('/api/performance/compare?limit=12').then(function (body) {
+      state.compare = body;
+      if (state.active) renderTrends();
+    }).catch(function () { /* shown by the next refresh's error, if any */ }).then(function () {
+      state.compareInFlight = false;
+      state.nextCompare = Date.now() + COMPARE_MS;
+    });
   }
 
   function renderWindowButtons() {
@@ -528,6 +585,7 @@
     var now = Date.now();
     if (now - state.liveAt > SUMMARY_POLL_MS && now - state.summaryAt > SUMMARY_POLL_MS) fetchSummary();
     if (now >= state.nextRefresh) refresh();
+    if (now >= (state.nextCompare || 0)) fetchCompare();
   }
 
   function setWindow(win) {
@@ -660,7 +718,8 @@
       parseHash: parseHash, sparkPath: sparkPath, chartSVG: chartSVG, nearestIndex: nearestIndex,
       fmtBytes: fmtBytes, fmtMs: fmtMs, fmtPct: fmtPct, fmtRate: fmtRate, fmtDuration: fmtDuration,
       esc: esc, toolsTableHTML: toolsTableHTML, alertsStripHTML: alertsStripHTML,
-      alertHistoryHTML: alertHistoryHTML, tileTone: tileTone, metricsToFetch: metricsToFetch
+      alertHistoryHTML: alertHistoryHTML, tileTone: tileTone, metricsToFetch: metricsToFetch,
+      compareHTML: compareHTML
     }
   };
 })(window);

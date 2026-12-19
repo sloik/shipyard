@@ -26,7 +26,7 @@ const (
 	payloadLookupTimeout = 2 * time.Second // waiting for the capture store
 )
 
-const windowSchema = `"window":{"type":"string","enum":["15m","1h","24h"],"description":"Time window (default 15m; tool_stats default 1h)"}`
+const windowSchema = `"window":{"type":"string","enum":["15m","1h","24h","7d","30d","90d"],"description":"Time window (default 15m; tool_stats default 1h). 7d, 30d and 90d have one point per UTC day and survive restarts."}`
 
 var performanceMCPTools = []shipyardManagementTool{
 	{
@@ -36,7 +36,7 @@ var performanceMCPTools = []shipyardManagementTool{
 	},
 	{
 		Name:        "performance_metrics",
-		Description: "Time series of one performance metric over 15m, 1h or 24h. Call metrics (calls_per_s, errors_per_s, error_rate, latency_*) accept server and tool filters; the others describe the whole process.",
+		Description: "Time series of one performance metric over 15m, 1h, 24h, 7d, 30d or 90d. Call metrics (calls_per_s, errors_per_s, error_rate, latency_*) accept server and tool filters; the others describe the whole process.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{` +
 			`"metric":{"type":"string","enum":` + mustJSON(performance.MetricNames()) + `},` +
 			`"server":{"type":"string","description":"Only calls to this child server"},` +
@@ -75,6 +75,18 @@ var performanceMCPTools = []shipyardManagementTool{
 			`"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Events to return (default 50; at most 20 with include_payload)"},` +
 			`"cursor":{"type":"integer","minimum":1,"description":"next_cursor from the previous page"},` +
 			`"include_payload":{"type":"boolean","description":"Add request and response payloads from the capture store"}` +
+			`},"additionalProperties":false}`),
+	},
+	{
+		Name: "performance_compare",
+		Description: "Is performance up or down? Compares each tool's last 24 hours with its average over the previous whole days (default 7) " +
+			"and flags tools that got slower (p95 up 50% and 5 ms), faster, or more or less error-prone (5 points); also Shipyard's own calls, memory and goroutine peaks. " +
+			"Regressions come first.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{` +
+			`"server":{"type":"string"},"tool":{"type":"string"},` +
+			`"baseline_days":{"type":"integer","minimum":1,"maximum":` + strconv.Itoa(performance.MaxBaselineDays) + `,"description":"Whole days before the last 24 hours to compare with (default 7)"},` +
+			`"min_calls":{"type":"integer","minimum":1,"description":"Calls each period needs for a verdict (default 20)"},` +
+			`"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Tools to return (default 50)"}` +
 			`},"additionalProperties":false}`),
 	},
 }
@@ -197,6 +209,24 @@ func (s *Server) dispatchPerformanceTool(ctx context.Context, name string, argum
 				t.Server, t.Method, t.Tool, t.Calls, t.Errors, t.ErrorRate*100, t.P50Ms, t.P95Ms, t.MaxMs)
 		}
 		return toolResult(b.String(), map[string]any{"tools": stats}), nil
+
+	case "performance_compare":
+		var args struct {
+			Server       string `json:"server"`
+			Tool         string `json:"tool"`
+			BaselineDays int    `json:"baseline_days"`
+			MinCalls     int    `json:"min_calls"`
+			Limit        int    `json:"limit"`
+		}
+		if err := decodeArgs(arguments, &args); err != nil {
+			return nil, err
+		}
+		res, err := snap.Compare(performance.CompareQuery{Server: args.Server, Tool: args.Tool,
+			BaselineDays: args.BaselineDays, MinCalls: args.MinCalls, Limit: args.Limit})
+		if err != nil {
+			return nil, err
+		}
+		return toolResult(compareText(res), res), nil
 
 	case "events_query":
 		var args struct {
@@ -424,4 +454,19 @@ func capPayload(p string) (string, bool) {
 		cut = cut[:len(cut)-1]
 	}
 	return cut + "…[truncated]", true
+}
+
+func compareText(res performance.CompareResult) string {
+	var b strings.Builder
+	p := res.Process
+	fmt.Fprintf(&b, "Last 24 h vs the %d day(s) before (%s to %s). Shipyard: %d calls, p95 %.1f ms (baseline %d calls, p95 %.1f ms); peak heap %.1f MiB (baseline daily peak %.1f MiB).",
+		res.BaselineDays, res.BaselineFrom.Format("2006-01-02"), res.BaselineTo.Format("2006-01-02"),
+		p.Current.Calls, p.Current.P95Ms, p.Baseline.Calls, p.Baseline.P95Ms,
+		p.PeakHeapBytes/(1<<20), p.BaselinePeakHeapBytes/(1<<20))
+	for _, t := range res.Tools {
+		fmt.Fprintf(&b, "\n- %s: %s %s: p95 %.1f ms vs %.1f ms, errors %.1f%% vs %.1f%%, %d vs %d calls",
+			t.Verdict, t.Server, t.Tool, t.Current.P95Ms, t.Baseline.P95Ms,
+			t.Current.ErrorRate*100, t.Baseline.ErrorRate*100, t.Current.Calls, t.Baseline.Calls)
+	}
+	return b.String()
 }

@@ -127,14 +127,15 @@ func TestPerformanceViewMarkup(t *testing.T) {
 	view = view[:strings.Index(view, "</main>")]
 	for _, id := range []string{
 		`id="pv-health"`, `id="pv-updated"`, `id="pv-alerts"`, `id="pv-tiles"`, `id="pv-charts"`,
-		`id="pv-slow-tools"`, `id="pv-error-tools"`, `id="pv-alert-history"`,
+		`id="pv-slow-tools"`, `id="pv-error-tools"`, `id="pv-alert-history"`, `id="pv-compare"`,
 		`id="pv-window"`, `id="pv-kiosk-btn"`, `id="pv-exit-kiosk"`,
 	} {
 		if !strings.Contains(view, id) {
 			t.Errorf("Performance view: missing %s", id)
 		}
 	}
-	for _, w := range []string{`data-window="15m"`, `data-window="1h"`, `data-window="24h"`} {
+	for _, w := range []string{`data-window="15m"`, `data-window="1h"`, `data-window="24h"`,
+		`data-window="7d"`, `data-window="30d"`, `data-window="90d"`} {
 		if !strings.Contains(view, w) {
 			t.Errorf("window selector: missing %s", w)
 		}
