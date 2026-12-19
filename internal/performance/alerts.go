@@ -202,6 +202,10 @@ func (m *Monitor) transitionLocked(now time.Time, r AlertRule, to string, value 
 		st.alertHistory = kept
 	}
 	st.alertHistory = append(st.alertHistory, t)
+	if len(st.pendingAlerts) >= m.cfg.AlertHistory { // not handed out yet: keep the newest
+		st.pendingAlerts = st.pendingAlerts[1:]
+	}
+	st.pendingAlerts = append(st.pendingAlerts, t)
 	m.appendEventLocked(Event{Time: now, Kind: "alert", Status: to, Message: msg, Severity: r.Severity, Rule: r.ID})
 }
 

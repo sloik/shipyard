@@ -427,7 +427,7 @@ func gaugePoints(v ringView[gaugeStats], g int, first, n, step int64) []SeriesPo
 	}
 	for t := first; t < first+n*step; t += step {
 		p := SeriesPoint{T: t}
-		var peak, end float64
+		var peak, inc float64
 		found := false
 		for b := t; b < t+step; b += v.step {
 			s := v.get(b)
@@ -437,21 +437,27 @@ func gaugePoints(v ringView[gaugeStats], g int, first, n, step int64) []SeriesPo
 			if !found || s.max[g] > peak {
 				peak = s.max[g]
 			}
-			end, found = s.last[g], true
+			found = true
+			if counter {
+				// A total that went down was reset (Shipyard restarted), so
+				// the new total is the increase since then.
+				cur := s.last[g]
+				if havePrev {
+					if d := cur - prev; d >= 0 {
+						inc += d
+					} else {
+						inc += cur
+					}
+				}
+				prev, havePrev = cur, true
+			}
 		}
 		switch {
 		case !found:
-		case counter && havePrev:
-			inc := max(end-prev, 0)
-			p.V = &inc
 		case counter:
-			zero := 0.0
-			p.V = &zero
+			p.V = &inc
 		default:
 			p.V = &peak
-		}
-		if found {
-			prev, havePrev = end, true
 		}
 		points = append(points, p)
 	}

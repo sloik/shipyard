@@ -23,6 +23,11 @@ type rollupBuffer struct {
 	pending   map[time.Time]*capture.PerformanceRollupDelta // keyed by bucket start
 	scheduled bool
 
+	// The performance monitor's saved trends and settings (performance_persist.go).
+	series        []capture.PerformanceSeriesBatch
+	seriesDropped uint64
+	settings      map[string]string
+
 	flushMu sync.Mutex // serialises flushes; never held while recording
 }
 
@@ -68,7 +73,7 @@ func (s *Server) scheduleRollupFlushLocked() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.scheduled = false
-		if len(b.pending) > 0 {
+		if len(b.pending) > 0 || len(b.series) > 0 || len(b.settings) > 0 {
 			s.scheduleRollupFlushLocked()
 		}
 	})
@@ -85,23 +90,30 @@ func (s *Server) flushPerformanceRollups() error {
 	defer b.flushMu.Unlock()
 
 	b.mu.Lock()
-	pending := b.pending
-	b.pending = nil
+	pending, series, settings := b.pending, b.series, b.settings
+	b.pending, b.series, b.settings = nil, nil, nil
 	b.mu.Unlock()
+
+	var errs []error
+	for _, batch := range series {
+		errs = append(errs, s.store.ApplyPerformanceSeries(batch, time.Now()))
+	}
+	for key, value := range settings {
+		errs = append(errs, s.store.SetPerformanceSetting(key, value))
+	}
 	if len(pending) == 0 {
-		return nil
+		return errors.Join(errs...)
 	}
 
 	current, err := s.currentRuntimePerformance()
 	if err != nil {
-		return err
+		return errors.Join(append(errs, err)...)
 	}
 	// Clamp instead of wrapping: heap size is uint64, the rollup column int64.
 	heap := int64(math.MaxInt64)
 	if h := current.Memory.HeapAllocBytes; h <= math.MaxInt64 {
 		heap = int64(h)
 	}
-	var errs []error
 	for _, delta := range pending {
 		delta.Goroutines = int64(current.Goroutines)
 		delta.HeapAllocBytes = heap

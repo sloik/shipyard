@@ -187,6 +187,18 @@ func (r *tsRing[S]) at(sec int64) *S {
 	return &s.v
 }
 
+// peek returns the slot that starts at start, or nil.
+func (r *tsRing[S]) peek(start int64) *S {
+	if len(r.slots) == 0 {
+		return nil
+	}
+	s := r.slots[int(mod(start/r.step, int64(len(r.slots))))]
+	if s == nil || s.start != start {
+		return nil
+	}
+	return &s.v
+}
+
 // view returns an immutable view as of sec: a copy of the slot pointers with
 // the current (still mutable) slot cloned.
 func (r *tsRing[S]) view(sec int64) ringView[S] {

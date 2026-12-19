@@ -59,9 +59,22 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 7. **Percentiles from fixed log-bucket histograms.** Latency percentiles (p50/p95/p99) come from
    fixed histograms with log-spaced buckets (growth factor 1.5). Values are approximate (within one
    bucket, about ±25 %), and recording costs O(1).
-8. **Persistence stays as it is.** The new rings are in memory only. Long-term history continues to use
-   the existing 5-second background rollup writer (`internal/web/performance_rollup.go`). After a
-   restart the 24 h rings start empty.
+8. **Trends survive restarts.** (Changed 2026-12-19 at the owner's request: the first version kept
+   the rings in memory only, so every restart emptied the charts.) Once a minute the monitor
+   goroutine hands out the minute that just ended: the process-wide call, HTTP and gauge slots, each
+   server's and tool's minute slot, and the running hour slot of each server and tool that had
+   calls. Alert transitions are handed out when they happen. The web server queues them (at most
+   120 batches; the oldest is dropped and counted when the store is slow) for the existing 5-second
+   background rollup writer, which stores them in `performance_series` and
+   `performance_alert_history`. The existing `performance_rollups` table could not serve: it has no
+   percentiles and nothing per tool. At startup the saved data is loaded in the background and merged
+   into the rings, so the 1 h and 24 h trends, tool stats and the alert history continue. The
+   monitor saves nothing until that load finishes, because an earlier write could replace a saved
+   row for the same minute. The 1-second ring is not saved: the 15-minute window shows only the
+   current run. Active alerts are not restored; they are evaluated again from live data.
+   Retention: 25 h, except per-tool minute rows (2 h, as they back only the last hour), and the
+   newest 1,000 alert transitions. A counter total that went down (a restart) counts as a reset,
+   so drop and restart series never show negative values.
 9. **Live push at 1 Hz.** The dashboard gets one `performance` WebSocket message a second through the
    existing hub, whose `Broadcast` already skips slow clients. Pushes are never sent per event.
 10. **Alerts are evaluated by the monitor goroutine only.** The rules cover p95 latency, error rate, heap,
@@ -74,9 +87,11 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 
 ### Benchmarks
 
-12. **Settings live in memory.** Alert thresholds can be changed through `/api/settings`
-    (`performance_alerts`) or `PUT /api/performance/alerts/rules`. Like the secrets backend setting,
-    they reset to the defaults when Shipyard restarts. Persisting them is left open.
+12. **Alert thresholds are saved.** They can be changed through `/api/settings`
+    (`performance_alerts`) or `PUT /api/performance/alerts/rules`. Each change is saved in
+    `performance_settings` by the same background writer and restored at startup. A change made in
+    the current run before the saved rules load wins over them, and saved rules this version no
+    longer has are ignored. (The first version kept them in memory only.)
 13. **Benchmarks are not a CI gate.** Timing on shared CI runners is too noisy to fail builds on. `make
     bench` runs them and `docs/performance/baseline.txt` stores a benchstat-format baseline to compare
     against. The CI gate for non-interference is a deterministic test: tool calls keep their latency
@@ -100,14 +115,15 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 - Under extreme load the dashboard can lose events (counted as telemetry drops and shown as such),
   but requests are never slowed by it.
 - Percentiles are approximate.
-- Metrics older than the in-memory windows exist only in the persisted rollups.
+- The 1 h and 24 h trends survive restarts; up to a minute of data before a crash or shutdown is
+  lost, as is the 15-minute window at 1-second resolution.
+- Metrics older than 24 h exist only in the older per-minute `performance_rollups`.
 
 ## Open items
 
 - Formally retire UX-002 / the `.pen` file (owner decision pending; this ADR only exempts the
   Performance view).
 - Whether to merge Profiling into Performance (recommendation in the final report).
-- Persisting alert rule changes across restarts (decision 12).
 - Calls in wrap mode (`shipyard -- <child>`) do not pass through the manager and are not yet
   counted. The gateway and `--config` mode cover them.
 

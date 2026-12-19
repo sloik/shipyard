@@ -25,6 +25,7 @@ func (s *Server) Monitor() *performance.Monitor {
 // server. Providers run on the monitor goroutine once a second.
 func (s *Server) newMonitor() *performance.Monitor {
 	m := performance.NewMonitor(performance.MonitorConfig{})
+	m.OnPersist(s.persistPerformance)
 	m.SetProviders(performance.Providers{
 		CaptureQueue: func() (int64, uint64) {
 			if s.store == nil {
@@ -209,6 +210,7 @@ func (s *Server) handlePerformanceAlertRulesPut(w http.ResponseWriter, r *http.R
 		writeJSONError(w, err, nil)
 		return
 	}
+	s.saveAlertRules()
 	writeJSON(w, http.StatusOK, map[string]any{"rules": s.monitor.AlertRules()})
 }
 

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -176,9 +177,11 @@ type Server struct {
 	startedAt     time.Time
 	perf          *performance.Recorder
 	monitor       *performance.Monitor // dashboard + MCP performance data (ADR-006)
-	buildInfo     DiagnosticBuildInfo
-	configPath    string
-	configShape   DiagnosticConfigShape
+
+	alertRulesChanged atomic.Bool // set in this run; a late restore keeps them
+	buildInfo         DiagnosticBuildInfo
+	configPath        string
+	configShape       DiagnosticConfigShape
 }
 
 // NewServer creates a new web server.
@@ -266,6 +269,7 @@ func (s *Server) SetDiagnostics(build DiagnosticBuildInfo, configPath string, co
 // Start runs the HTTP server. It blocks until the context is cancelled.
 func (s *Server) Start(ctx context.Context) error {
 	s.monitor.Start(ctx)
+	go s.restorePerformance(ctx)
 	handler, err := s.Handler()
 	if err != nil {
 		return err
@@ -2720,6 +2724,7 @@ func (s *Server) handleSettingsPost(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		s.saveAlertRules()
 	}
 
 	if req.Secrets != nil && s.settingsStore != nil {

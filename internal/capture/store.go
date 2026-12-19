@@ -481,6 +481,10 @@ func NewStoreWithConfig(dbPath, jsonlPath string, cfg Config) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("create performance rollup schema: %w", err)
 	}
+	if err := tempStore.createPerformanceSeriesSchema(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("create performance series schema: %w", err)
+	}
 
 	// Ensure user_version is set for fresh databases
 	_, _ = db.Exec(fmt.Sprintf("PRAGMA user_version = %d", currentSchemaVersion))

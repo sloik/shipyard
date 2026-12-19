@@ -63,6 +63,13 @@ queues, and SQLite writes happen on a background writer.
 The monitor costs a tool call about 50 ns, against the 15–25 µs Shipyard already adds. Reads work
 on an immutable snapshot and never touch the request path.
 
+### Saved history
+
+The monitor's 1 h and 24 h trends, tool stats, alert history and alert thresholds are saved once a
+minute by the 5-second background writer and loaded in the background at startup, so they survive a
+restart. The 15-minute window (1-second resolution) covers only the current run. See ADR-006
+decision 8.
+
 ## Non-interference gate
 
 `TestObservabilityDoesNotInterfereWithToolCalls` (`internal/proxy/interference_test.go`) runs with

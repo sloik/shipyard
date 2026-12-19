@@ -33,6 +33,7 @@ type Monitor struct {
 	mu        sync.Mutex
 	providers Providers
 	onPublish func(*Snapshot)
+	onPersist func(PersistBatch)
 	st        state
 }
 
@@ -84,6 +85,9 @@ type MonitorConfig struct {
 
 // OtherKey replaces server and tool names beyond the tracked-key limits.
 const OtherKey = "(other)"
+
+// DefaultAlertHistory is how many alert transitions a monitor keeps by default.
+const DefaultAlertHistory = 200
 
 type evKind uint8
 
@@ -146,6 +150,11 @@ type state struct {
 	rtSamples   []metrics.Sample
 	pausePrev   []uint64
 	pauseBounds []float64
+
+	// Saving (persist.go): nothing is handed out before Restore.
+	persistReady    bool
+	persistedMinute int64             // start of the last minute handed out
+	pendingAlerts   []AlertTransition // transitions not yet handed out
 }
 
 const (
@@ -172,7 +181,7 @@ func NewMonitor(cfg MonitorConfig) *Monitor {
 		cfg.EventHistory = 5000
 	}
 	if cfg.AlertHistory <= 0 {
-		cfg.AlertHistory = 200
+		cfg.AlertHistory = DefaultAlertHistory
 	}
 	m := &Monitor{
 		now:    cfg.Now,
@@ -193,6 +202,7 @@ func NewMonitor(cfg MonitorConfig) *Monitor {
 		alerts:   make(map[string]*Alert),
 		sec:      m.start.Unix(),
 	}
+	m.st.persistedMinute = m.st.sec - mod(m.st.sec, 60) - 60
 	m.st.rtSamples = runtimeSamples()
 	m.mu.Lock()
 	m.snap.Store(m.buildSnapshotLocked(m.start))
@@ -341,10 +351,12 @@ func (m *Monitor) Tick(now time.Time) {
 	snap := m.buildSnapshotLocked(now)
 	m.snap.Store(snap)
 	publish := m.onPublish
+	persist, toPersist := m.onPersist, m.collectPersistLocked(sec)
 	m.mu.Unlock()
 	if publish != nil {
 		publish(snap)
 	}
+	publishPersist(persist, toPersist)
 }
 
 func (m *Monitor) clockLocked(now time.Time) int64 {
