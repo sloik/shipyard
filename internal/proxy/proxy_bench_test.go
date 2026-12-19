@@ -25,7 +25,7 @@ const benchToolCall = `{"name":"echo","arguments":{"text":"hello from the benchm
 
 // buildStubChild compiles internal/teststubchild, a minimal MCP child that
 // answers every request immediately.
-func buildStubChild(b *testing.B) string {
+func buildStubChild(b testing.TB) string {
 	b.Helper()
 	quietLogs(b)
 	out := filepath.Join(b.TempDir(), "stubchild")
@@ -38,13 +38,13 @@ func buildStubChild(b *testing.B) string {
 
 // quietLogs discards log output, which would otherwise interleave with the
 // benchmark lines that benchstat parses.
-func quietLogs(b *testing.B) {
+func quietLogs(b testing.TB) {
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	b.Cleanup(func() { slog.SetDefault(prev) })
 }
 
-func newBenchStore(b *testing.B) (*capture.Store, string) {
+func newBenchStore(b testing.TB) (*capture.Store, string) {
 	b.Helper()
 	dir := b.TempDir()
 	dbPath := filepath.Join(dir, "bench.db")
@@ -60,7 +60,7 @@ func newBenchStore(b *testing.B) (*capture.Store, string) {
 
 // startManagedStub runs the stub child behind a Manager, as `shipyard --config`
 // does, and waits until it answers.
-func startManagedStub(b *testing.B, bin string, store *capture.Store) *Manager {
+func startManagedStub(b testing.TB, bin string, store *capture.Store) *Manager {
 	b.Helper()
 	m := NewManager()
 	p := NewProxy("stub", bin, nil, nil, "", store, web.NewHub())

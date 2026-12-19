@@ -303,7 +303,8 @@ body {
 #timeline:target ~ #app-chrome #view-servers,
 #timeline:target ~ #app-chrome #view-sessions,
 #timeline:target ~ #app-chrome #view-profiling,
-#timeline:target ~ #app-chrome #view-schema {
+#timeline:target ~ #app-chrome #view-schema,
+#timeline:target ~ #app-chrome #view-performance {
   display: none !important;
 }
 
@@ -316,7 +317,8 @@ body {
 #tools:target ~ #app-chrome #view-servers,
 #tools:target ~ #app-chrome #view-sessions,
 #tools:target ~ #app-chrome #view-profiling,
-#tools:target ~ #app-chrome #view-schema {
+#tools:target ~ #app-chrome #view-schema,
+#tools:target ~ #app-chrome #view-performance {
   display: none !important;
 }
 
@@ -328,7 +330,8 @@ body {
 #history:target ~ #app-chrome #view-servers,
 #history:target ~ #app-chrome #view-sessions,
 #history:target ~ #app-chrome #view-profiling,
-#history:target ~ #app-chrome #view-schema {
+#history:target ~ #app-chrome #view-schema,
+#history:target ~ #app-chrome #view-performance {
   display: none !important;
 }
 
@@ -340,7 +343,8 @@ body {
 #servers:target ~ #app-chrome #view-history,
 #servers:target ~ #app-chrome #view-sessions,
 #servers:target ~ #app-chrome #view-profiling,
-#servers:target ~ #app-chrome #view-schema {
+#servers:target ~ #app-chrome #view-schema,
+#servers:target ~ #app-chrome #view-performance {
   display: none !important;
 }
 
@@ -352,7 +356,8 @@ body {
 #sessions:target ~ #app-chrome #view-history,
 #sessions:target ~ #app-chrome #view-servers,
 #sessions:target ~ #app-chrome #view-profiling,
-#sessions:target ~ #app-chrome #view-schema {
+#sessions:target ~ #app-chrome #view-schema,
+#sessions:target ~ #app-chrome #view-performance {
   display: none !important;
 }
 
@@ -364,7 +369,8 @@ body {
 #profiling:target ~ #app-chrome #view-history,
 #profiling:target ~ #app-chrome #view-servers,
 #profiling:target ~ #app-chrome #view-sessions,
-#profiling:target ~ #app-chrome #view-schema {
+#profiling:target ~ #app-chrome #view-schema,
+#profiling:target ~ #app-chrome #view-performance {
   display: none !important;
 }
 
@@ -376,7 +382,21 @@ body {
 #schema:target ~ #app-chrome #view-history,
 #schema:target ~ #app-chrome #view-servers,
 #schema:target ~ #app-chrome #view-sessions,
-#schema:target ~ #app-chrome #view-profiling {
+#schema:target ~ #app-chrome #view-profiling,
+#schema:target ~ #app-chrome #view-performance {
+  display: none !important;
+}
+
+#performance:target ~ #app-chrome #view-performance {
+  display: block !important;
+}
+#performance:target ~ #app-chrome #view-timeline,
+#performance:target ~ #app-chrome #view-tools,
+#performance:target ~ #app-chrome #view-history,
+#performance:target ~ #app-chrome #view-servers,
+#performance:target ~ #app-chrome #view-sessions,
+#performance:target ~ #app-chrome #view-profiling,
+#performance:target ~ #app-chrome #view-schema {
   display: none !important;
 }
 
@@ -2429,3 +2449,176 @@ textarea {
   font-weight: 500;
   color: var(--warning-fg);
 }
+
+
+/* ==========================================================================
+   Performance view (#/performance) and kiosk mode (#/performance?kiosk=1)
+   ADR-006. Chart series use the first three categorical slots of the
+   dataviz reference palette, validated (lightness, chroma, CVD separation,
+   contrast) on --bg-surface in both themes; each chart has a legend with
+   values and a hover tooltip, so identity never rests on color alone.
+   ========================================================================== */
+:root, [data-theme="dark"] {
+  --pv-series-1: #338ced;
+  --pv-series-2: #e76624;
+  --pv-series-3: #00a888;
+}
+[data-theme="light"] {
+  --pv-series-1: #257de0;
+  --pv-series-2: #f47230;
+  --pv-series-3: #00b894;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --pv-series-1: #257de0;
+    --pv-series-2: #f47230;
+    --pv-series-3: #00b894;
+  }
+}
+
+.pv {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 16px 16px;
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+}
+.pv-muted { color: var(--text-muted); }
+.pv [hidden] { display: none !important; } /* .btn sets display, which would override hidden */
+.pv-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.pv-head-left, .pv-head-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: var(--font-size-sm);
+}
+.pv-title { font-size: var(--font-size-lg); font-weight: 600; }
+#pv-updated.pv-stale { color: var(--warning-fg); }
+#pv-exit-kiosk { display: none; }
+
+.pv-alerts { display: flex; flex-wrap: wrap; gap: 8px; }
+.pv-alert {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-full);
+  background: var(--bg-surface);
+  font-size: var(--font-size-sm);
+}
+.pv-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0; }
+.pv-alert-ok .pv-dot { background: var(--success-fg); }
+.pv-alert-warning { border-color: var(--warning-fg); background: var(--warning-subtle); }
+.pv-alert-warning .pv-dot { background: var(--warning-fg); }
+.pv-alert-danger { border-color: var(--danger-fg); background: var(--danger-subtle); }
+.pv-alert-danger .pv-dot { background: var(--danger-fg); }
+.pv-alert-pending { border-style: dashed; background: var(--bg-surface); }
+
+.pv-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+.pv-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-l);
+  min-width: 0;
+}
+.pv-tile.pv-tone-warning { border-color: var(--warning-fg); box-shadow: inset 3px 0 0 var(--warning-fg); }
+.pv-tile.pv-tone-danger { border-color: var(--danger-fg); box-shadow: inset 3px 0 0 var(--danger-fg); }
+.pv-tile-label { font-size: var(--font-size-xs); color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.pv-tile-value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.pv-tile-sub { font-size: var(--font-size-xs); color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pv-spark { width: 100%; height: 28px; margin-top: 4px; overflow: visible; }
+
+.pv-line { fill: none; stroke-width: 2px; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.pv-line.pv-s1 { stroke: var(--pv-series-1); }
+.pv-line.pv-s2 { stroke: var(--pv-series-2); }
+.pv-line.pv-s3 { stroke: var(--pv-series-3); }
+.pv-swatch { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+.pv-swatch.pv-s1 { background: var(--pv-series-1); }
+.pv-swatch.pv-s2 { background: var(--pv-series-2); }
+.pv-swatch.pv-s3 { background: var(--pv-series-3); }
+
+.pv-charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 8px;
+}
+.pv-chart, .pv-panel {
+  position: relative;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-l);
+  min-width: 0;
+}
+.pv-chart-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; margin-bottom: 6px; }
+.pv-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: var(--font-size-xs); color: var(--text-secondary); }
+.pv-legend strong { color: var(--text-primary); font-weight: 600; font-variant-numeric: tabular-nums; }
+.pv-chart-body { position: relative; height: 180px; cursor: crosshair; }
+.pv-chart-svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.pv-grid { stroke: var(--border-muted); stroke-width: 1px; vector-effect: non-scaling-stroke; }
+.pv-grid.pv-baseline { stroke: var(--border-default); }
+.pv-crosshair { stroke: var(--text-muted); stroke-width: 1px; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
+.pv-axis-label { fill: var(--text-muted); font-size: 10px; font-family: var(--font-sans); }
+.pv-tooltip {
+  position: absolute;
+  top: 34px;
+  z-index: 2;
+  padding: 6px 8px;
+  background: var(--bg-overlay);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-m);
+  font-size: var(--font-size-xs);
+  pointer-events: none;
+  white-space: nowrap;
+}
+.pv-tooltip strong { font-variant-numeric: tabular-nums; }
+
+.pv-panels {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 8px;
+}
+.pv-panel-title { margin: 0 0 6px; font-size: var(--font-size-sm); font-weight: 600; color: var(--text-primary); }
+.pv-empty { padding: 8px 0; font-size: var(--font-size-sm); color: var(--text-muted); }
+.pv-table { width: 100%; border-collapse: collapse; font-size: var(--font-size-sm); font-variant-numeric: tabular-nums; }
+.pv-table th { text-align: left; font-weight: 500; color: var(--text-muted); font-size: var(--font-size-xs); padding: 4px 6px; border-bottom: 1px solid var(--border-muted); }
+.pv-table td { padding: 4px 6px; border-bottom: 1px solid var(--border-muted); white-space: nowrap; }
+.pv-table td.pv-tool { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.pv-history { list-style: none; margin: 0; padding: 0; font-size: var(--font-size-sm); }
+.pv-history li { padding: 4px 0; border-bottom: 1px solid var(--border-muted); }
+.pv-foot { margin: 0; font-size: var(--font-size-xs); }
+
+/* Kiosk: the view alone, larger, for a wall screen. Leaving the route removes
+   the class (performance.js hide()). */
+body.pv-kiosk header.app-bar,
+body.pv-kiosk #global-banners,
+body.pv-kiosk .pv-hide-in-kiosk { display: none !important; }
+body.pv-kiosk #pv-exit-kiosk { display: inline-flex; }
+body.pv-kiosk .pv { padding: 20px 28px; gap: 16px; }
+body.pv-kiosk .pv-title { font-size: var(--font-size-2xl); }
+body.pv-kiosk .pv-head-left { font-size: var(--font-size-md); }
+body.pv-kiosk .pv-tiles { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+body.pv-kiosk .pv-tile { padding: 14px 16px 10px; }
+body.pv-kiosk .pv-tile-label { font-size: var(--font-size-sm); }
+body.pv-kiosk .pv-tile-value { font-size: clamp(28px, 3.2vw, 48px); }
+body.pv-kiosk .pv-tile-sub { font-size: var(--font-size-sm); }
+body.pv-kiosk .pv-spark { height: 40px; }
+body.pv-kiosk .pv-chart-body { height: clamp(180px, 24vh, 320px); }
+body.pv-kiosk .pv-alert { font-size: var(--font-size-md); padding: 6px 12px; }

@@ -3,6 +3,8 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -242,5 +244,51 @@ func TestMCPEventsQuery_IncludePayloadWithStalledStore(t *testing.T) {
 	}
 	if len(page.Events) != 1 || !strings.HasPrefix(page.Events[0]["payload_status"].(string), "unavailable") {
 		t.Fatalf("events = %+v", page.Events)
+	}
+}
+
+// Through the real /mcp endpoint with auth on: a token scoped to the tool can
+// call it, a token scoped to another shipyard tool cannot.
+func TestMCPPerformanceToolsGoThroughTokenScopes(t *testing.T) {
+	srv, authStore := newTestServerWithAuth(t)
+	srv.SetProxyManager(&mockProxyManager{})
+	srv.Monitor().RecordCall(perfCall("alpha", "search", time.Millisecond, false))
+	srv.Monitor().Tick(time.Now())
+	handler, err := srv.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed, _, err := authStore.GenerateToken("perf", 0, []string{"shipyard:performance_summary"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := authStore.GenerateToken("status-only", 0, []string{"shipyard:status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(token string) map[string]any {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shipyard__performance_summary","arguments":{}}}`
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		var resp map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode %q: %v", w.Body.String(), err)
+		}
+		return resp
+	}
+
+	ok := call(allowed)
+	result, _ := ok["result"].(map[string]any)
+	sc, _ := result["structuredContent"].(map[string]any)
+	if sc == nil || sc["summary"] == nil {
+		t.Fatalf("in-scope call: %v", ok)
+	}
+	denied := call(other)
+	errObj, _ := denied["error"].(map[string]any)
+	if errObj == nil || errObj["code"] != float64(-32001) {
+		t.Fatalf("out-of-scope call was not refused with -32001: %v", denied)
 	}
 }

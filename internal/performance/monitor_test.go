@@ -328,3 +328,15 @@ func TestSnapshot_SeriesValidatesAndBounds(t *testing.T) {
 		t.Fatalf("keyed p95 = %+v", last)
 	}
 }
+
+// A percentile is a bucket's upper bound, which can be above every recorded
+// value; it must never exceed the largest one.
+func TestQuantileNeverExceedsMax(t *testing.T) {
+	var c callStats
+	for i := 0; i < 6; i++ {
+		c.add((400 * time.Millisecond).Nanoseconds(), false)
+	}
+	if p95, maxMs := c.quantileMs(0.95), float64(c.maxNs)/1e6; p95 > maxMs {
+		t.Fatalf("p95 %v ms > max %v ms", p95, maxMs)
+	}
+}

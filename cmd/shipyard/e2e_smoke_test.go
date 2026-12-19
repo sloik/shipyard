@@ -154,8 +154,19 @@ func TestShipyardE2E_ConfigMode_RealProcessFlow(t *testing.T) {
 		if err := json.Unmarshal(body, &tools); err != nil {
 			return false
 		}
+		// The stub child lists echo, plus slow and fail for the performance
+		// tests (ADR-006); the exact list, in order.
 		items, ok := tools["tools"].([]any)
-		return ok && len(items) == 1
+		if !ok || len(items) != 3 {
+			return false
+		}
+		for i, want := range []string{"echo", "slow", "fail"} {
+			item, _ := items[i].(map[string]any)
+			if item["name"] != want {
+				return false
+			}
+		}
+		return true
 	})
 
 	callBody := `{"server":"alpha","tool":"echo","arguments":{"message":"hello"}}`

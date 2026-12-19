@@ -3,6 +3,19 @@
 How fast Shipyard is, and how to measure it. Design decisions are in
 [ADR-006](adr/0006-performance-observability.md).
 
+## Dashboard
+
+Open the **Performance** tab (`#/performance`), or the kiosk view for a wall screen:
+`http://localhost:9417/#/performance?kiosk=1` (add `&theme=light` or `&window=24h` if needed).
+Alert thresholds are in Settings, or `PUT /api/performance/alerts/rules`. To see an alert fire
+during development, call the stub child's `slow` tool (`{"name":"slow","arguments":{"ms":400}}`)
+a few times with a low p95 threshold. `TestSlowStubToolFiresLatencyAlertSeenThroughMCP` does the
+same.
+
+The same data is available to MCP clients through the `shipyard__performance_summary`,
+`shipyard__performance_metrics`, `shipyard__performance_alerts`, `shipyard__tool_stats` and
+`shipyard__events_query` tools (see the README).
+
 ## Benchmarks
 
 ```sh

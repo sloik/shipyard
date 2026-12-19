@@ -97,8 +97,9 @@ func (c *callStats) merge(o *callStats) {
 	}
 }
 
+// quantileMs is the bucket's upper bound, capped at the largest value seen.
 func (c *callStats) quantileMs(q float64) float64 {
-	return float64(c.hist.quantileNs(q, c.count)) / 1e6
+	return float64(min(c.hist.quantileNs(q, c.count), c.maxNs)) / 1e6
 }
 
 func (c *callStats) errorRate() float64 {

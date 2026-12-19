@@ -113,6 +113,25 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
     is a separate decision for the owner.
 15. **No chart library.** Sparklines and trend charts are hand-drawn SVG, so the embedded binary does
     not grow.
+16. **How the view is built.** `internal/web/ui/performance.js` renders the view; `index.html` only
+    holds its markup and calls `show`/`hide` on route changes. Live tiles and the alert strip come from
+    the 1 Hz `performance` WebSocket message; when no message has arrived for 5 s the view says so and
+    polls `/api/performance/summary` every 2 s instead. Trends, tool tables and alert history are
+    fetched again every 5 s (15m window), 15 s (1h) or 60 s (24h), one request batch at a time, and
+    not at all while the tab is hidden. Styles use ds.css tokens only.
+17. **Chart colors.** Series use the first three categorical slots of the dataviz reference palette
+    (dark: `#338ced`, `#e76624`, `#00a888`; light: `#257de0`, `#f47230`, `#00b894`), checked with its
+    validator against `--bg-surface` in both themes. On white, orange and aqua have low contrast, so
+    every chart has a legend with current values and a hover tooltip; identity never rests on color
+    alone. Status colors (warning, danger) are used only for alerts and tile states, never for series.
+    Charts have one y axis starting at zero, and gaps where there is no data.
+18. **Kiosk mode.** `#/performance?kiosk=1` hides the app bar and banners and enlarges the tiles and
+    charts. Optional `theme=dark|light` (restored on exit) and `window=15m|1h|24h`. Esc or "Exit kiosk"
+    leaves it; "Full screen" appears only where the browser supports it. Changing the window in kiosk
+    mode updates the address, so a wall screen can be bookmarked.
+19. **A percentile never exceeds the maximum.** A percentile is the upper bound of its histogram
+    bucket, capped at the largest value seen, so a single slow call does not read up to 50 % higher
+    than it was.
 
 ## Consequences
 
@@ -129,7 +148,12 @@ and tool calls timed out. Observability is useful only if it cannot cause that a
 
 - Formally retire UX-002 / the `.pen` file (owner decision pending; this ADR only exempts the
   Performance view).
-- Whether to merge Profiling into Performance (recommendation in the final report).
+- Whether to merge Profiling into Performance. Recommendation: merge. Keep Profiling's request-level
+  history (slowest requests, per-request breakdown) as a "Requests" panel under Performance, move its
+  store and runtime stats into the Performance tiles, then retire the separate tab and keep
+  `#profiling` as an alias for a release.
+- `events_query` and the live tiles read the monitor's snapshot, which is published once a second, so
+  a call shows up there up to a second after it ends.
 - Calls in wrap mode (`shipyard -- <child>`) do not pass through the manager and are not yet
   counted. The gateway and `--config` mode cover them.
 

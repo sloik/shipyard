@@ -5093,7 +5093,9 @@ func TestSPECBUG133_OldNestedRouteAliasesResolveCleanly(t *testing.T) {
 
 	aliases := []string{
 		`if (hash === 'history/sessions') return 'sessions';`,
-		`if (hash === 'history/performance' || hash === 'performance') return 'profiling';`,
+		// #performance opens the Performance view since ADR-006 (decision 3b);
+		// the old nested route still opens Profiling.
+		`if (hash === 'history/performance') return 'profiling';`,
 		`if (hash === 'servers/schema') return 'schema';`,
 	}
 	for _, alias := range aliases {

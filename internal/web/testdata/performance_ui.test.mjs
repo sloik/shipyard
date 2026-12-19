@@ -1,0 +1,138 @@
+// Unit tests for internal/web/ui/performance.js (the Performance view).
+// Run: node --test internal/web/testdata/ (part of `make script-check`).
+// The file lives outside ui/ so it is not embedded into the binary.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import vm from 'node:vm';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const source = readFileSync(join(here, '..', 'ui', 'performance.js'), 'utf8');
+
+function load() {
+  const window = {};
+  vm.runInNewContext(source, { window });
+  assert.ok(window.ShipyardPerformance, 'performance.js must define window.ShipyardPerformance');
+  return window.ShipyardPerformance;
+}
+
+const P = load();
+const T = P.__test;
+
+test('loading the script touches no DOM and exposes show/hide/onLive', () => {
+  for (const fn of ['show', 'hide', 'onLive']) assert.equal(typeof P[fn], 'function', fn);
+});
+
+test('onLive before the view is shown stores the frame without throwing', () => {
+  const fresh = load();
+  fresh.onLive({ type: 'performance', summary: { health: 'ok' }, active_alerts: [] });
+});
+
+test('parseHash reads kiosk, window and theme from the hash query', () => {
+  assert.deepEqual({ ...T.parseHash('#performance') }, { kiosk: false, window: '1h', theme: '' });
+  assert.deepEqual({ ...T.parseHash('#/performance?kiosk=1') }, { kiosk: true, window: '1h', theme: '' });
+  assert.deepEqual({ ...T.parseHash('#/performance?kiosk=1&window=24h&theme=light') },
+    { kiosk: true, window: '24h', theme: 'light' });
+  assert.deepEqual({ ...T.parseHash('#/performance?window=2d&theme=pink&kiosk=0') },
+    { kiosk: false, window: '1h', theme: '' }, 'unknown values fall back to defaults');
+});
+
+test('sparkPath scales into the box and breaks the line at gaps', () => {
+  const d = T.sparkPath([0, 10, null, 5, 10], 40, 10);
+  const moves = d.match(/M/g) || [];
+  assert.equal(moves.length, 2, `a gap starts a new segment: ${d}`);
+  assert.ok(!/NaN|Infinity/.test(d), d);
+  const nums = d.match(/-?\d+(\.\d+)?/g).map(Number);
+  for (const n of nums) assert.ok(n >= -0.5 && n <= 40.5, `point ${n} outside the box: ${d}`);
+  assert.equal(T.sparkPath([null, null], 40, 10), '', 'no data, no path');
+  assert.equal(T.sparkPath([], 40, 10), '');
+});
+
+test('sparkPath draws an isolated point as a dot, and a flat line mid-height', () => {
+  const dot = T.sparkPath([null, 3, null], 40, 10);
+  assert.match(dot, /^M[\d.]+ [\d.]+l0\.01 0$/, dot);
+  const flat = T.sparkPath([2, 2, 2], 40, 10);
+  assert.ok(!/NaN/.test(flat), flat);
+});
+
+test('chartSVG draws one line per series with data, labels and no NaN', () => {
+  const pts = (vals) => vals.map((v, i) => ({ t: 1000 + i * 60, v }));
+  const svg = T.chartSVG({
+    title: 'Latency',
+    series: [
+      { label: 'p50', cls: 'pv-s1', points: pts([1, 2, null, 3]) },
+      { label: 'p95', cls: 'pv-s2', points: pts([5, 8, null, 9]) },
+      { label: 'p99', cls: 'pv-s3', points: pts([null, null, null, null]) },
+    ],
+    format: T.fmtMs,
+  });
+  assert.match(svg, /^<svg[^>]*role="img"/);
+  assert.match(svg, /aria-label="Latency[^"]*"/);
+  assert.equal((svg.match(/class="pv-line pv-s1"/g) || []).length, 1);
+  assert.equal((svg.match(/class="pv-line pv-s2"/g) || []).length, 1);
+  assert.equal((svg.match(/class="pv-line pv-s3"/g) || []).length, 0, 'a series without data draws no line');
+  assert.ok(svg.includes('9.0 ms') || svg.includes('9 ms'), 'the top gridline shows the maximum');
+  assert.ok(!/NaN|undefined|Infinity/.test(svg), svg);
+});
+
+test('chartSVG without any data says so', () => {
+  const svg = T.chartSVG({ title: 'Calls', series: [{ label: 'calls', cls: 'pv-s1', points: [] }], format: T.fmtRate });
+  assert.match(svg, /No data/);
+});
+
+test('formatters', () => {
+  assert.equal(T.fmtBytes(0), '0 B');
+  assert.equal(T.fmtBytes(1536), '1.5 KiB');
+  assert.equal(T.fmtBytes(3.5 * 1024 * 1024), '3.5 MiB');
+  assert.equal(T.fmtBytes(1024 ** 3), '1.0 GiB');
+  assert.equal(T.fmtMs(0.05), '50 µs');
+  assert.equal(T.fmtMs(1.234), '1.2 ms');
+  assert.equal(T.fmtMs(15), '15 ms');
+  assert.equal(T.fmtMs(2500), '2.5 s');
+  assert.equal(T.fmtPct(0), '0%');
+  assert.equal(T.fmtPct(0.0123), '1.2%');
+  assert.equal(T.fmtPct(0.5), '50%');
+  assert.equal(T.fmtRate(0.04), '0.04/s');
+  assert.equal(T.fmtRate(12.34), '12.3/s');
+  assert.equal(T.fmtRate(1234.5), '1235/s');
+  assert.equal(T.fmtDuration(59), '59s');
+  assert.equal(T.fmtDuration(3600), '1h 0m');
+  assert.equal(T.fmtDuration(90061), '1d 1h');
+  for (const f of [T.fmtBytes, T.fmtMs, T.fmtPct, T.fmtRate, T.fmtDuration]) {
+    assert.equal(f(undefined), '–');
+    assert.equal(f(null), '–');
+  }
+});
+
+test('names from child servers are escaped', () => {
+  assert.equal(T.esc('<img src=x onerror=alert(1)>&"\''), '&lt;img src=x onerror=alert(1)&gt;&amp;&quot;&#39;');
+  const html = T.toolsTableHTML([{ server: '<b>s</b>', tool: '<script>x</script>', method: 'tools/call',
+    calls: 3, errors: 1, error_rate: 1 / 3, p95_ms: 12, max_ms: 20 }], 'none');
+  assert.ok(!html.includes('<script>') && !html.includes('<b>'), html);
+  assert.ok(html.includes('&lt;script&gt;'), html);
+  const strip = T.alertsStripHTML([{ rule_id: 'error_rate', severity: 'warning', state: 'firing',
+    description: '<i>bad</i>', value: 0.5, threshold: 0.1, unit: 'ratio' }]);
+  assert.ok(!strip.includes('<i>'), strip);
+  const hist = T.alertHistoryHTML([{ time: '2026-12-19T10:00:00Z', rule_id: 'x', severity: 'critical',
+    to: 'firing', message: '<u>m</u>' }]);
+  assert.ok(!hist.includes('<u>'), hist);
+});
+
+test('tools table and alert strip have empty states', () => {
+  assert.match(T.toolsTableHTML([], 'No calls yet'), /No calls yet/);
+  assert.match(T.alertsStripHTML([]), /No active alerts/);
+  assert.match(T.alertHistoryHTML([]), /No alerts/);
+});
+
+test('a tile takes the tone of its firing alert', () => {
+  const firing = (rule, severity) => ({ rule_id: rule, severity, state: 'firing' });
+  assert.equal(T.tileTone('latency', [firing('latency_p95', 'warning')]), 'warning');
+  assert.equal(T.tileTone('memory', [firing('heap', 'critical')]), 'danger');
+  assert.equal(T.tileTone('goroutines', [firing('goroutines', 'critical')]), 'danger');
+  assert.equal(T.tileTone('capture', [firing('telemetry_drops', 'warning')]), 'warning');
+  assert.equal(T.tileTone('errors', [{ rule_id: 'error_rate', severity: 'warning', state: 'pending' }]), '',
+    'a pending alert does not color the tile yet');
+  assert.equal(T.tileTone('calls', [firing('latency_p95', 'warning')]), '');
+});

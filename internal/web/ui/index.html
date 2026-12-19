@@ -22,6 +22,7 @@
     <a class="tab tab-default" href="#history" data-route="history"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>History</a>
     <a class="tab tab-default" href="#servers" data-route="servers"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>Servers<span id="server-count-label"></span></a>
     <a class="tab tab-default" href="#sessions" data-route="sessions"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/><path d="M8 14h.01"/><path d="M12 14h.01"/><path d="M16 14h.01"/><path d="M8 18h.01"/><path d="M12 18h.01"/></svg>Sessions</a>
+    <a class="tab tab-default" href="#performance" data-route="performance"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>Performance</a>
     <a class="tab tab-default" href="#profiling" data-route="profiling"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>Profiling</a>
     <a class="tab tab-default" href="#schema" data-route="schema"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>Schema</a>
   </nav>
@@ -42,6 +43,7 @@
 <div id="history" class="route-target" aria-hidden="true"></div>
 <div id="servers" class="route-target" aria-hidden="true"></div>
 <div id="sessions" class="route-target" aria-hidden="true"></div>
+<div id="performance" class="route-target" aria-hidden="true"></div>
 <div id="profiling" class="route-target" aria-hidden="true"></div>
 <div id="schema" class="route-target" aria-hidden="true"></div>
 <div id="tokens" class="route-target" aria-hidden="true"></div>
@@ -460,6 +462,44 @@
 <!-- ================================================================
      View: Profiling (#/profiling)
      ================================================================ -->
+<!-- ================================================================
+     View: Performance (#/performance; kiosk: #/performance?kiosk=1) — ADR-006
+     Rendered by /performance.js; live values come from the "performance"
+     WebSocket frame, trends from /api/performance/*.
+     ================================================================ -->
+<main id="view-performance" class="route-view">
+  <div class="pv">
+    <div class="pv-head">
+      <div class="pv-head-left">
+        <span class="pv-title">Shipyard performance</span>
+        <span id="pv-health" class="badge badge-neutral">Loading…</span>
+        <span id="pv-uptime" class="pv-muted"></span>
+        <span id="pv-updated" class="pv-muted"></span>
+      </div>
+      <div class="pv-head-right">
+        <div id="pv-window" class="seg-toggle" role="group" aria-label="Time window">
+          <button type="button" class="seg-inactive" data-window="15m" title="This run only, 5-second steps">15m</button>
+          <button type="button" class="seg-active" data-window="1h" title="Survives restarts">1h</button>
+          <button type="button" class="seg-inactive" data-window="24h" title="Survives restarts">24h</button>
+        </div>
+        <a class="btn btn-default btn-sm pv-hide-in-kiosk" href="#profiling">Profiling</a>
+        <button type="button" class="btn btn-default btn-sm pv-hide-in-kiosk" id="pv-kiosk-btn" title="Full-screen dashboard; share its address">Kiosk</button>
+        <button type="button" class="btn btn-default btn-sm" id="pv-fullscreen" hidden>Full screen</button>
+        <button type="button" class="btn btn-default btn-sm" id="pv-exit-kiosk" title="Esc">Exit kiosk</button>
+      </div>
+    </div>
+    <div id="pv-alerts" class="pv-alerts" aria-live="polite"></div>
+    <div id="pv-tiles" class="pv-tiles"></div>
+    <div id="pv-charts" class="pv-charts"></div>
+    <div class="pv-panels">
+      <section class="pv-panel"><h3 class="pv-panel-title">Slowest tools (p95)</h3><div id="pv-slow-tools"></div></section>
+      <section class="pv-panel"><h3 class="pv-panel-title">Most errors</h3><div id="pv-error-tools"></div></section>
+      <section class="pv-panel"><h3 class="pv-panel-title">Alert history</h3><div id="pv-alert-history"></div></section>
+    </div>
+    <p class="pv-foot pv-muted">The 15m window covers this run; 1h and 24h survive restarts. Thresholds are in Settings.</p>
+  </div>
+</main>
+
 <main id="view-profiling" class="route-view">
 
   <!-- Profiling view (SPEC-006-002, formerly History Performance sub-view) -->
@@ -804,6 +844,7 @@
 </div><!-- /app-chrome -->
 
 <script src="/ds.js"></script>
+<script src="/performance.js"></script>
 <script>
 (function() {
   'use strict';
@@ -818,6 +859,7 @@
     history:  document.getElementById('view-history'),
     servers:  document.getElementById('view-servers'),
     sessions: document.getElementById('view-sessions'),
+    performance: document.getElementById('view-performance'),
     profiling: document.getElementById('view-profiling'),
     schema:   document.getElementById('view-schema'),
     tokens:   document.getElementById('view-tokens'),
@@ -912,9 +954,9 @@
      Routing
      ====================================================================== */
   function getRoute() {
-    var hash = location.hash.replace(/^#\/?/, '') || 'timeline';
+    var hash = location.hash.replace(/^#\/?/, '').split('?')[0] || 'timeline';
     if (hash === 'history/sessions') return 'sessions';
-    if (hash === 'history/performance' || hash === 'performance') return 'profiling';
+    if (hash === 'history/performance') return 'profiling';
     if (hash === 'servers/schema') return 'schema';
     if (hash === 'history') return 'history';
     if (!views[hash]) hash = 'timeline';
@@ -924,7 +966,7 @@
   function navigateRoute(route) {
     var baseRoute = route;
     if (baseRoute === 'history/sessions') baseRoute = 'sessions';
-    if (baseRoute === 'history/performance' || baseRoute === 'performance') baseRoute = 'profiling';
+    if (baseRoute === 'history/performance') baseRoute = 'profiling';
     if (baseRoute === 'servers/schema') baseRoute = 'schema';
     if (!views[baseRoute]) baseRoute = 'timeline';
 
@@ -942,6 +984,10 @@
     }
     if (baseRoute === 'profiling') {
       loadPerformance();
+    }
+    if (window.ShipyardPerformance) {
+      if (baseRoute === 'performance') window.ShipyardPerformance.show(location.hash);
+      else window.ShipyardPerformance.hide();
     }
     if (baseRoute === 'schema') {
       showSchemaView();

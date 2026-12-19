@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 )
 
 type rpcRequest struct {
@@ -42,9 +43,35 @@ func main() {
 						"name":        "echo",
 						"description": "echoes the supplied arguments",
 					},
+					{
+						"name":        "slow",
+						"description": "answers after arguments.ms milliseconds (default 300, at most 10000)",
+					},
+					{
+						"name":        "fail",
+						"description": "answers with a JSON-RPC error",
+					},
 				},
 			}
 		case "tools/call":
+			var call struct {
+				Name      string `json:"name"`
+				Arguments struct {
+					Ms int `json:"ms"`
+				} `json:"arguments"`
+			}
+			_ = json.Unmarshal(req.Params, &call)
+			if call.Name == "fail" {
+				reply(req.ID, nil, map[string]any{"code": -32000, "message": "stub child: fail tool"})
+				continue
+			}
+			if call.Name == "slow" {
+				ms := call.Arguments.Ms
+				if ms <= 0 {
+					ms = 300
+				}
+				time.Sleep(time.Duration(min(ms, 10000)) * time.Millisecond)
+			}
 			result = map[string]any{
 				"content": []map[string]any{
 					{
@@ -60,14 +87,21 @@ func main() {
 			}
 		}
 
-		payload, err := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      json.RawMessage(req.ID),
-			"result":  result,
-		})
-		if err != nil {
-			continue
-		}
-		fmt.Fprintln(os.Stdout, string(payload))
+		reply(req.ID, result, nil)
 	}
+}
+
+// reply writes one JSON-RPC response: a result, or an error when errObj is set.
+func reply(id json.RawMessage, result any, errObj map[string]any) {
+	msg := map[string]any{"jsonrpc": "2.0", "id": id}
+	if errObj != nil {
+		msg["error"] = errObj
+	} else {
+		msg["result"] = result
+	}
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	fmt.Fprintln(os.Stdout, string(payload))
 }

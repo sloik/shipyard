@@ -272,11 +272,22 @@ func (s *Server) SetDiagnostics(build DiagnosticBuildInfo, configPath string, co
 // Start runs the HTTP server. It blocks until the context is cancelled.
 func (s *Server) Start(ctx context.Context) error {
 	s.monitor.Start(ctx)
-	go s.restorePerformance(ctx)
 	handler, err := s.Handler()
 	if err != nil {
 		return err
 	}
+	// Restore only once the server can run, and stop it when Start returns,
+	// so it never reads a store the caller has already closed.
+	restoreCtx, stopRestore := context.WithCancel(ctx)
+	restored := make(chan struct{})
+	go func() {
+		defer close(restored)
+		s.restorePerformance(restoreCtx)
+	}()
+	defer func() {
+		stopRestore()
+		<-restored
+	}()
 
 	srv := &http.Server{
 		Addr:    fmt.Sprintf(":%d", s.port),

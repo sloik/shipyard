@@ -10,6 +10,9 @@
 - New endpoints: `GET /api/performance/summary`, `/series`, `/tools`, `/events` and `/alerts`. A `performance` WebSocket message is sent once a second while a dashboard is connected.
 - The performance trends (1 h and 24 h windows), tool stats, alert history and alert thresholds survive a restart. The minute that just ended is saved once a minute by the 5-second background writer (new tables `performance_series`, `performance_alert_history`, `performance_settings`) and loaded in the background at startup. The 15-minute window at 1-second resolution still covers only the current run.
 - Shipyard MCP tools for performance queries: `performance_summary`, `performance_metrics`, `performance_alerts`, `tool_stats` and `events_query`. They are read-only, answer from the monitor's snapshot and are paginated and bounded. `events_query` returns payloads only with `include_payload=true`: at most 20 events, cut to 4 KiB, following each tool's `log_level`, with a 2-second limit on waiting for the capture store.
+- Performance view (`#/performance`, new tab next to Profiling): health, KPI tiles with sparklines (memory, goroutines, calls per second, p95 latency, error rate, capture queue), trend charts for latency, traffic and memory over 15 min, 1 h or 24 h, active alerts, slowest and most-failing tools, and alert history. Live over the WebSocket, hand-drawn SVG, dark and light themes.
+- Kiosk mode for wall screens: `#/performance?kiosk=1` (optional `theme=dark|light`, `window=15m|1h|24h`). Esc leaves it.
+- The test stub child (`internal/teststubchild`) has two more tools: `slow` (answers after `arguments.ms`) and `fail` (answers with a JSON-RPC error).
 - Non-interference gate: `TestObservabilityDoesNotInterfereWithToolCalls` checks that tool calls keep their latency while the store is stalled and the dashboard and MCP queries are under load.
 
 ### Changed
@@ -21,6 +24,9 @@
 - `/api/performance/runtime` store stats now include `jsonl_total_bytes`, `last_prune_at` and `last_prune_rows_deleted`.
 
 ### Fixed
+- Data race between a child starting and the first request to it: the managed proxy's stdin writer is now attached and read atomically. It dated from the first Tool Browser version and showed up once a test ran a real child under `-race`.
+- Performance percentiles are capped at the largest call seen; before, one 400 ms call could show a p95 of 568 ms (the top of its histogram bucket).
+- The dashboard no longer starts restoring performance history when it fails to start, and stops the restore when it shuts down, so the restore never reads a closed database.
 - The dashboard's Traffic view no longer shows the once-a-second `performance` WebSocket frame as a captured message.
 - Recording a runtime performance sample no longer copies the whole 256-sample buffer once it is full. Every tool call and HTTP request used to allocate about 70 KB for this; recording is now O(1) with no allocation.
 - A slow or locked capture database no longer delays tool calls or HTTP responses. Traffic entries are stored by one bounded background writer (10,000 entries, 64 MiB; overflow is dropped and counted), and performance samples are merged in memory and written every 5 seconds. `/api/performance/runtime` store stats now include `capture_queued` and `capture_dropped`.
