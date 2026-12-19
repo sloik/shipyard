@@ -13,7 +13,7 @@
 - Performance view (`#/performance`, new tab next to Profiling): health, KPI tiles with sparklines (memory, goroutines, calls per second, p95 latency, error rate, capture queue), trend charts for latency, traffic and memory over 15 min, 1 h or 24 h, active alerts, slowest and most-failing tools, and alert history. Live over the WebSocket, hand-drawn SVG, dark and light themes.
 - Kiosk mode for wall screens: `#/performance?kiosk=1` (optional `theme=dark|light`, `window=15m|1h|24h`). Esc leaves it.
 - The test stub child (`internal/teststubchild`) has two more tools: `slow` (answers after `arguments.ms`) and `fail` (answers with a JSON-RPC error).
-- Non-interference gate: `TestObservabilityDoesNotInterfereWithToolCalls` checks that tool calls keep their latency while the store is stalled and the dashboard and MCP queries are under load.
+- Non-interference gate: `TestObservabilityDoesNotInterfereWithToolCalls` checks that tool calls keep their latency while the store is stalled and the dashboard and MCP queries are under load, that goroutines stay bounded during the load (peak at most 32 above the start; a per-request goroutine reached 1,156) and that none are left behind.
 
 ### Changed
 - Capture retention policy (SPEC-SHIPYD-001): `traffic` rows older than 60 days are pruned at startup and every 6 hours in bounded batches; session-linked rows, `sessions`, `schema_snapshots` and `schema_changes` are never pruned.

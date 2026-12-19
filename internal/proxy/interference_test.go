@@ -185,16 +185,37 @@ func TestObservabilityDoesNotInterfereWithToolCalls(t *testing.T) {
 		}
 	}()
 
+	// Peak goroutines during the load. The load itself adds 7 (4 HTTP, 2 MCP,
+	// 1 ticker), the monitor 1, this sampler 1 and the single-flight payload
+	// lookup 1; anything growing per request (the 70 -> 16,000 regression
+	// fixed in e6e7a1b) goes far past the bound.
+	var peak atomic.Int64
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		for loadCtx.Err() == nil {
+			if n := int64(runtime.NumGoroutine()); n > peak.Load() {
+				peak.Store(n)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
 	time.Sleep(50 * time.Millisecond) // let the load ramp up
 	loaded := measure(200)
 	stopLoad()
 	wg.Wait()
+	<-sampled
 	release()
 
-	t.Logf("idle p50=%v p95=%v max=%v; loaded p50=%v p95=%v max=%v; %d dashboard/MCP requests (%d MCP)",
+	t.Logf("idle p50=%v p95=%v max=%v; loaded p50=%v p95=%v max=%v; %d dashboard/MCP requests (%d MCP); goroutines %d before, peak %d",
 		idle[len(idle)/2], p95(idle), idle[len(idle)-1],
-		loaded[len(loaded)/2], p95(loaded), loaded[len(loaded)-1], requests.Load(), mcpRequests.Load())
+		loaded[len(loaded)/2], p95(loaded), loaded[len(loaded)-1], requests.Load(), mcpRequests.Load(),
+		goroutinesBefore, peak.Load())
 
+	if limit := int64(goroutinesBefore + 32); peak.Load() > limit {
+		t.Fatalf("goroutines peaked at %d under load (before %d, limit %d): something grows per request", peak.Load(), goroutinesBefore, limit)
+	}
 	if requests.Load() < 100 || mcpRequests.Load() < 50 {
 		t.Fatalf("only %d dashboard/MCP requests (%d MCP) ran; the load did not happen", requests.Load(), mcpRequests.Load())
 	}
