@@ -20,7 +20,7 @@ jobs:
           check-latest: true
 
       - name: Install Wails v3
-        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0
 
       - name: Build desktop binary
         run: wails3 task build
